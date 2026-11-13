@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Filter-into-join: fold a post-join `Filter` that references *both* join
 //! inputs into the join's residual `filter` slot.

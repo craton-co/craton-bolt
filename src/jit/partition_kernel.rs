@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Hash-partition pass-1 kernel (Tier 2 of the GROUP BY perf plan).
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! `ASOF JOIN ... MATCH_CONDITION (...) [ON ...]`: each left row matched
 //! with the closest right row by time, within equal keys.

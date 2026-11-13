@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Tier-2.1 **MIN / MAX over Float32 / Float64** executor.
 //!

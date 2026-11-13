@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Correctness of the Tier-1 shared-memory GROUP BY SUM across key / value
 //! dtypes (`Int32` / `Int64` keys × `Float64` / `Int64` / `Int32` values) and

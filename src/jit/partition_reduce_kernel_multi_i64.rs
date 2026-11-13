@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Per-partition shared-memory reduce kernel — **i64-key, multi-value
 //! SUM**. The intersection of `partition_reduce_kernel_multi` (i32-key,

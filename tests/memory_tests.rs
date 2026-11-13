@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! CUDA-Oxide memory-safety tests. These prove that Rust's borrow checker
 //! makes the obvious GPU-memory foot-guns impossible.

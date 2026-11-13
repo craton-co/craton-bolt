@@ -41,6 +41,6 @@ This Code of Conduct is adapted from the [Contributor Covenant](https://www.cont
 ## License
 
 This Code of Conduct is itself distributed under the same license as the
-project — see [`LICENSE`](LICENSE) (Apache License, Version 2.0). The
+project — see [`LICENSE`](LICENSE) (AGPL-3.0-only). The
 underlying Contributor Covenant 2.1 is available under the Creative
 Commons Attribution 4.0 International license.

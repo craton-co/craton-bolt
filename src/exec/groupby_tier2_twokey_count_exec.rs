@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! **Two-key COUNT(*) at Tier 2.1** — high-cardinality
 //! `SELECT a, b, COUNT(*) FROM x GROUP BY a, b` executor.

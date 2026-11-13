@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Test scaffolding for Tier 1 of the GROUP BY perf plan: a per-block
 //! shared-memory pre-aggregation kernel.

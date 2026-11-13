@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! PTX code generation and module loading: one emitter per kernel family,
 //! plus the in-process and disk PTX caches.

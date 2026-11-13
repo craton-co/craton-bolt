@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Device-resident operator pipelines (`exec::device_pipeline`): a join of
 //! two fused projection kernels runs on the device and hands its columns to

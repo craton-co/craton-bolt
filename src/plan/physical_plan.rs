@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Physical plan: column-ordinal-resolved, register-machine IR for GPU codegen.
 

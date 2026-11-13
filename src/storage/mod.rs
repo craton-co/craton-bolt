@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Storage layer: tables whose data lives outside the engine's in-memory
 //! store, their statistics, and scan pruning.
 //!

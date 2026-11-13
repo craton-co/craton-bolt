@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Out-of-core execution: partitioned GROUP BY / DISTINCT, grace hash join,
 //! external sort, host-budget scans, and device-residency eviction. Results

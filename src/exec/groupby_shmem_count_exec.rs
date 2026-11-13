@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Tier-1 **COUNT(*) GROUP BY** executor — shared-memory pre-aggregation
 //! for low-cardinality `SELECT key, COUNT(*) FROM x GROUP BY key`.

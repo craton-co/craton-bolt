@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Execution: the [`Engine`](engine::Engine) query front door, the per-shape
 //! GPU / host executors, and the device-table, dictionary and streaming

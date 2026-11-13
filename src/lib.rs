@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 #![allow(
     clippy::doc_lazy_continuation,
     clippy::doc_overindented_list_items,

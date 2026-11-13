@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Device columns for non-primitive dtypes: `Bool` and `Utf8`.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Pinned-host-buffer + async H2D/D2H copy helpers used by the executors to overlap transfers with compute.
 //!

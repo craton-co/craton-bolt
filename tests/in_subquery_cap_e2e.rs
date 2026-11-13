@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! End-to-end guard for the `IN (SELECT …)` host-set size cap.
 //!

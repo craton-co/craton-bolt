@@ -4,6 +4,12 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-12
+
+### Changed
+
+- Relicensed the project from Apache-2.0 to AGPL-3.0-only.
+
 ## [0.11.0] - 2026-10-30
 
 Closes the engine reports filed by an embedder (`docs/issues/`,

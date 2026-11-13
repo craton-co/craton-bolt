@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! GPU-side ORDER BY: sort key columns on the device (stable LSD radix for
 //! supported Int32/Int64 keys, bitonic otherwise), gather every other column

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! PTX codegen for a **single-pass 4-bit-radix sort** kernel.
 //!

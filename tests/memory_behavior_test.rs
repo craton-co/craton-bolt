@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! `PhysicalPlan::memory_behavior` / `memory_profile`: how each operator's
 //! state grows with its input (host-only: plans are lowered, not run).

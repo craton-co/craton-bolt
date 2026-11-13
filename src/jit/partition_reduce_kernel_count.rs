@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Per-partition shared-memory GROUP BY **COUNT(*)** kernel — Tier 2.1
 //! companion to `partition_reduce_kernel_multi`.

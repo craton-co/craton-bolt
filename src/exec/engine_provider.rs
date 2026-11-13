@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Planner-facing adapters over the engine's registered tables, lifted out
 //! of `exec::engine` (pure reorganization; no behavior change).

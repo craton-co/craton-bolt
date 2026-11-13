@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Per-partition shared-memory **float MIN / MAX** kernel — Tier 2.1
 //! variant for `Float32` and `Float64` value dtypes.

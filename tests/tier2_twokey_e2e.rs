@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // CPU reference model for the two-key (Int32, Int32) Tier-2 GROUP BY SUM
 // path, plus host-only correctness tests.

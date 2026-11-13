@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! SQL NULL semantics for the fused GPU kernels.
 //!
 //! The kernel IR computes values only: a NULL row holds an arbitrary value

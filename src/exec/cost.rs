@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Cost-based CPU / GPU tier selection.
 //!
 //! A GPU operator can be faster in isolation and still lose end to end: a

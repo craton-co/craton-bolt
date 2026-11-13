@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Device-resident operator pipelines: operators that hand their results to
 //! the next GPU operator as device columns instead of a host batch.
 //!

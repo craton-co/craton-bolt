@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Tier-1 **MIN / MAX** GROUP BY executor (low-cardinality integer
 //! MIN/MAX over `n_groups <= BLOCK_GROUPS`).

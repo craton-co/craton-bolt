@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! SQL statements that change tables: `CREATE TABLE [AS]`, `CREATE EXTERNAL
 //! TABLE`, `INSERT`, `DROP TABLE`, `TRUNCATE`, `COPY`, `ANALYZE`, plus the
 //! read-only `SHOW TABLES` / `DESCRIBE` and the catalog-maintenance

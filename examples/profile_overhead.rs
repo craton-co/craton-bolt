@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 //! Per-query overhead profiler for the compute_benchmarks queries.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Reserved sibling module for the join execution / dispatch methods of
 //! [`crate::exec::engine::Engine`].

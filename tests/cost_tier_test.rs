@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Cost-based tier selection: statements the cost model sends to the host
 //! tier return exactly what the GPU path returns.

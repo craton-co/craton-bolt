@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Per-block shared-memory **AVG** executor (Tier 1 fast path, AVG flavour).
 //!

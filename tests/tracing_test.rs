@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! End-to-end check that the v0.6 / M5 tracing instrumentation actually
 //! emits the documented spans across the parse → lower → codegen → ptx_load

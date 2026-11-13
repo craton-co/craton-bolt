@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! v0.5 / M2 — SQL-standard case folding for identifiers.
 //!

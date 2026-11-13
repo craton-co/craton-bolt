@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Executor for the fully-GPU `SELECT LENGTH(<utf8_col>)` projection
 //! ([`crate::plan::physical_plan::PhysicalPlan::StringLength`]).

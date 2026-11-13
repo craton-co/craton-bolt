@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! GPU e2e regression baseline for **high-cardinality Tier-2 GROUP BY
 //! MIN / MAX over FLOAT values**.

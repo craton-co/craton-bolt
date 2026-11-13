@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! v0.6 / M3 stretch: end-to-end tests for the nested-loop non-equi join
 //! fallback.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! GPU e2e regression coverage for the **Tier-2 high-cardinality GROUP BY
 //! COUNT** path.

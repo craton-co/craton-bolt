@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row and schema changes: `DELETE`, `UPDATE` and `ALTER TABLE`.
 //!
 //! Tables are columnar and their files immutable, so a change is a rewrite:

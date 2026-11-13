@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Launch-parameter auto-tuner for the per-block shared-memory GROUP BY
 //! kernel (Tier 1 of the GROUP BY performance plan).

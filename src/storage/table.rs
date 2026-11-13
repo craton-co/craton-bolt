@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The storage-table contract and the in-memory implementation.
 
 use std::collections::BTreeSet;

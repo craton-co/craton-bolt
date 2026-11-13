@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Scatter kernel for Tier-2 hash-partitioned GROUP BY — **i64-key sibling**.
 //!

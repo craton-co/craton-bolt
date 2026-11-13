@@ -92,7 +92,7 @@ Signed-off-by: Your Name <you@example.com>
 ```
 
 The DCO is a lightweight alternative to a CLA: by signing off you certify
-that you have the right to submit the work under the project's Apache-2.0
+that you have the right to submit the work under the project's AGPL-3.0-only
 license. See the [`DCO`](DCO) file at the repo root for the full text.
 
 ## What to work on
@@ -105,19 +105,19 @@ your PR if you want to tackle one.
 
 ## Licensing of contributions
 
-Craton Bolt is licensed under the [Apache License, Version 2.0](LICENSE). By
+Craton Bolt is licensed under the [GNU Affero General Public License, version 3 only](LICENSE). By
 submitting a pull request, issue, or patch, you confirm that you have the
 right to license the contribution under those terms and that you agree to
 do so. No separate Contributor License Agreement (CLA) is required —
 the standard inbound = outbound model applies: contributions are licensed
-to the project under the same Apache-2.0 terms that the project itself
+to the project under the same AGPL-3.0-only terms that the project itself
 ships under.
 
 If you're contributing source code, please include the standard SPDX
 header as the first line of any new `.rs` file:
 
 ```rust
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 ```
 
 Followed by a blank line and then the existing module-level `//!` docs or
@@ -125,7 +125,7 @@ Followed by a blank line and then the existing module-level `//!` docs or
 file's terms without parsing the LICENSE file.
 
 If your contribution incorporates code from a third-party project, make
-sure that project's license is compatible with Apache-2.0 and that any
+sure that project's license is compatible with AGPL-3.0-only and that any
 required attribution lands in [`NOTICE`](NOTICE).
 
 ## Reporting bugs

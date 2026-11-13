@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Top-level engine: dispatches per-shape executors (scalar agg, GROUP BY, etc.);
 //! performs GPU prefix-scan + gather compaction for filter outputs, or a host-side

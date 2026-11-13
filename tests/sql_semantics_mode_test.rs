@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! `EngineBuilder::sql_semantics`: the default [`SqlSemantics::Ieee`] keeps
 //! IEEE float comparisons, wrapping integer arithmetic and `NULLS FIRST` for

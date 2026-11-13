@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Regression tests for the embedder-filed engine reports
 //! (`craton-bolt-003` .. `craton-bolt-010`, and the extension pages that

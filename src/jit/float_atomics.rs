@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! PTX codegen for GROUP BY `MIN` / `MAX` aggregates over floating-point
 //! inputs.

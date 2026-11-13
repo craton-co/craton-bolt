@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Per-table unregistration (`Engine::deregister_table` / `drop_table` /
 //! `DROP TABLE`): dropping one table releases its host, dictionary and

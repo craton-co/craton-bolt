@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Shared PTX-emission helpers for `partition_reduce_kernel*` `_with_spill`
 //! variants.

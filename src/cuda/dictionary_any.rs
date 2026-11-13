@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Unified wrapper over the i32- and i64-indexed dictionary variants.
 //!

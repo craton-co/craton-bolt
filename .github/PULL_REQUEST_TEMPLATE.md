@@ -30,7 +30,7 @@ whether it was exercised on a real device or only against the
 
 By submitting this pull request, I certify that:
 
-- My contribution is licensed under the project's **Apache License, Version 2.0**
+- My contribution is licensed under the project's **GNU Affero General Public License, version 3 only (AGPL-3.0-only)**
   (see [`LICENSE`](../LICENSE) and [`NOTICE`](../NOTICE)).
 - I agree to the **Developer Certificate of Origin** (DCO) v1.1 —
   https://developercertificate.org — and my commits are signed off with

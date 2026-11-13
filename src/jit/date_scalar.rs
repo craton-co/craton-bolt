@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! PTX codegen + host reference math for the date/time scalar functions
 //! `EXTRACT(field FROM ts)` and `DATE_TRUNC(unit, ts)`.

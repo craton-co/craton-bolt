@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // FULL-PTX golden snapshot tests for the `partition_reduce_kernel_*` emitter
 // family. These exist specifically to make the upcoming jit-dedup refactor

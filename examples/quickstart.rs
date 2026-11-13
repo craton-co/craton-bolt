@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Craton Bolt quickstart: build a RecordBatch, register it, run a SELECT.
 //!
 //! Run with:

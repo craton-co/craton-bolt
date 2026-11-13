@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Dictionary-aware extended string operations: `CONCAT`, `SUBSTRING`,
 //! `CONCAT_WS`.

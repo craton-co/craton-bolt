@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! PTX codegen for the **adjacent-distinct flag** kernel used by the
 //! sort-based GPU DISTINCT path.

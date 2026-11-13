@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Test scaffolding for Tier 2 of the GROUP BY perf plan: hash-partitioned
 //! two-pass aggregation, designed for the high-cardinality regime

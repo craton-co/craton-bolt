@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Built-in logical-plan optimizer: a fixed pipeline of [`PlanRewrite`] passes
 //! the engine runs by default before lowering to the physical plan.

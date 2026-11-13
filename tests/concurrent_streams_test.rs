@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Multi-engine + stream-pool stability stress (`src/cuda/stream_pool.rs`,
 //! `src/exec/module_cache.rs`, `src/jit/jit_compiler.rs`).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Deterministic value-column scatter using a precomputed `dest_idx[n_rows]`
 //! buffer.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! E2E pin for the "did you mean...?" suggestions surfaced by the SQL
 //! frontend when an identifier (column, table qualifier, or aggregate

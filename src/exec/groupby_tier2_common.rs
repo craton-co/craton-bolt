@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! dedup (tier2/shmem): single home for the genuinely-identical host-side
 //! eligibility-gate helpers shared by the Tier-1 (shmem) and Tier-2

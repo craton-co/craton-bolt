@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! `MERGE`: update, delete and insert a table's rows from a source relation.
 //!
 //! For `MERGE INTO t USING s ON <cond> WHEN ... THEN <action> ...`, the

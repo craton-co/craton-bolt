@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Predicate pushdown: move `WHERE` conjuncts as close to the data source as
 //! correctness allows.
