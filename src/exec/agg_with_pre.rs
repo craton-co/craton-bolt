@@ -51,7 +51,6 @@ use crate::cuda::GpuVec;
 use crate::error::{BoltError, BoltResult};
 use crate::exec::aggregate::{null_scalar_array, stddev_to_array};
 use crate::exec::expr_agg;
-use crate::exec::gpu_compact::{gather_one, prefix_scan_mask, GatheredCol, ScanResult};
 use crate::exec::gpu_table::{GpuColumnData, GpuTable};
 use crate::exec::launch::CudaStream;
 use crate::exec::module_cache;
@@ -61,6 +60,9 @@ use crate::jit::agg_kernels::{
     REDUCTION_KERNEL_ENTRY,
 };
 use crate::jit::compile_ptx;
+use crate::jit::ptx_gen::{
+    compile_fused_scalar_agg_kernel, FusedScalarAgg, FUSED_SCALAR_BLOCK_SIZE,
+};
 use crate::plan::logical_plan::{AggregateExpr, DataType, Expr, Field, Literal, Schema};
 use crate::plan::physical_plan::{AggregateSpec, KernelSpec, PhysicalPlan};
 
@@ -207,7 +209,9 @@ pub fn try_execute_resident(
         return Ok(None);
     }
     // The resident kernels take no validity parameters; `IS NULL` needs them.
-    if pre_spec.input_has_validity.iter().any(|&v| v) {
+    if pre_spec.input_has_validity.iter().any(|&v| v)
+        || pre_spec.output_has_validity.iter().any(|&v| v)
+    {
         return Ok(None);
     }
     let n_rows = resident.n_rows;
@@ -215,6 +219,9 @@ pub fn try_execute_resident(
         // Degenerate: let the host path return the typed NULL.
         return Ok(None);
     }
+    let Ok(mut n_rows_u32) = u32::try_from(n_rows) else {
+        return Ok(None);
+    };
 
     // -- (1) Resolve resident input device pointers. Bail to the host path on
     //        NULLs, a missing column, or a non-plain-numeric dtype.
@@ -241,19 +248,15 @@ pub fn try_execute_resident(
             GpuColumnData::I32 { .. }
             | GpuColumnData::I64 { .. }
             | GpuColumnData::F32 { .. }
-            | GpuColumnData::F64 { .. } => {}
+            | GpuColumnData::F64 { .. }
+            | GpuColumnData::Bool(_) => {}
             _ => return Ok(None),
         }
         input_ptrs.push(col.data.device_ptr());
     }
 
-    // -- (2) Pre-resolve every aggregate to (output ordinal, op) BEFORE any
-    //        launch, so a fallback costs nothing. Only bare-column
-    //        SUM/MIN/MAX/COUNT are accelerated here.
-    enum FastAgg {
-        Reduce(usize, ReduceOp),
-        Count,
-    }
+    // -- (2) Pre-resolve every aggregate BEFORE compiling/launching, so a
+    //        fallback costs nothing. Supports SUM/MIN/MAX/COUNT/AVG.
     let out_ordinal = |expr: &Expr| -> Option<usize> {
         let name = expr_agg::try_bare_column(expr)?;
         pre_spec.outputs.iter().position(|o| o.name == name)
@@ -261,7 +264,7 @@ pub fn try_execute_resident(
     if aggregate.output_schema.fields.len() != aggregate.aggregates.len() {
         return Ok(None);
     }
-    let mut plans: Vec<FastAgg> = Vec::with_capacity(aggregate.aggregates.len());
+    let mut plans: Vec<FusedScalarAgg> = Vec::with_capacity(aggregate.aggregates.len());
     for (i, agg) in aggregate.aggregates.iter().enumerate() {
         let out_dtype = aggregate.output_schema.fields[i].dtype;
         let fa = match agg {
@@ -269,74 +272,181 @@ pub fn try_execute_resident(
                 let Some(idx) = out_ordinal(e) else {
                     return Ok(None);
                 };
-                // No accumulator widening on this path: the reduce reads the
-                // pre-output buffer as its own dtype, so the result dtype must
-                // match (e.g. SUM(Int32)->Int64 widening stays on host).
-                if pre_spec.outputs[idx].dtype != out_dtype {
+                let in_dtype = pre_spec.outputs[idx].dtype;
+                let op = ReduceOp::from_agg(agg)?;
+                let supported = match (op, in_dtype, out_dtype) {
+                    (ReduceOp::Sum, DataType::Int32 | DataType::Int64, DataType::Int64)
+                    | (ReduceOp::Sum, DataType::Int32, DataType::Int32)
+                    | (
+                        ReduceOp::Sum,
+                        DataType::Float32 | DataType::Float64,
+                        DataType::Float32 | DataType::Float64,
+                    ) => true,
+                    (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32, d)
+                        if d == in_dtype =>
+                    {
+                        true
+                    }
+                    (
+                        ReduceOp::Min | ReduceOp::Max,
+                        DataType::Int64 | DataType::Timestamp(_, _),
+                        d,
+                    ) if d == in_dtype => true,
+                    (ReduceOp::Min | ReduceOp::Max, DataType::Float32, DataType::Float32)
+                    | (ReduceOp::Min | ReduceOp::Max, DataType::Float64, DataType::Float64) => true,
+                    _ => false,
+                };
+                if !supported {
                     return Ok(None);
                 }
-                FastAgg::Reduce(idx, ReduceOp::from_agg(agg)?)
+                FusedScalarAgg::Reduce {
+                    out_col: idx,
+                    op,
+                    in_dtype,
+                    out_dtype,
+                }
+            }
+            AggregateExpr::Avg(e) => {
+                let Some(idx) = out_ordinal(e) else {
+                    return Ok(None);
+                };
+                let in_dtype = pre_spec.outputs[idx].dtype;
+                if out_dtype != DataType::Float64
+                    || !matches!(
+                        in_dtype,
+                        DataType::Int32
+                            | DataType::Int64
+                            | DataType::Float32
+                            | DataType::Float64
+                            | DataType::Bool
+                    )
+                {
+                    return Ok(None);
+                }
+                FusedScalarAgg::Avg {
+                    out_col: idx,
+                    in_dtype,
+                }
             }
             AggregateExpr::Count(e) => {
-                // Bare-column COUNT over a no-NULL input — and COUNT(*), which
-                // the frontend lowers to COUNT(<non-NULL literal>) — is just
-                // the (surviving) row count.
                 let counts_rows = matches!(e, Expr::Literal(l) if !matches!(l, Literal::Null));
                 if !counts_rows && out_ordinal(e).is_none() {
                     return Ok(None);
                 }
-                FastAgg::Count
+                FusedScalarAgg::Count
             }
             _ => return Ok(None),
         };
         plans.push(fa);
     }
 
-    // -- (3) Allocate device output buffers (no validity) and run the pre
-    //        kernel. The no-validity `KernelSpec` hashes to the SAME module
-    //        cache key the host no-NULL path uses, so the PTX is reused warm.
-    let mut output_cols: Vec<PreCol> = Vec::with_capacity(pre_spec.outputs.len());
-    for io in &pre_spec.outputs {
-        output_cols.push(PreCol::alloc_zeros(io.dtype, n_rows, false)?);
-    }
-    let pre_spec_for_ptx = KernelSpec {
+    // -- (3) Single-pass fused kernel: WHERE + pre-projection + block-reduce.
+    const FUSED_SCALAR_ENTRY: &str = "bolt_fused_scalar_agg";
+    let pre_spec_no_val = KernelSpec {
         input_has_validity: vec![false; pre_spec.inputs.len()],
         output_has_validity: vec![false; pre_spec.outputs.len()],
         ..pre_spec.clone()
     };
     let module = module_cache::get_or_build_module(
         module_path!(),
-        format!("pre_kernel:{}:{:?}", PRE_KERNEL_ENTRY, pre_spec_for_ptx),
+        format!(
+            "fused_scalar:{}:{:?}:{:?}",
+            FUSED_SCALAR_ENTRY, pre_spec_no_val, plans
+        ),
         None,
-        || compile_ptx(&pre_spec_for_ptx, PRE_KERNEL_ENTRY),
+        || compile_fused_scalar_agg_kernel(&pre_spec_no_val, &plans, FUSED_SCALAR_ENTRY),
     )?;
-    let function = module.function(PRE_KERNEL_ENTRY)?;
+    let function = module.function(FUSED_SCALAR_ENTRY)?;
 
-    let mut device_ptrs: Vec<CUdeviceptr> =
-        Vec::with_capacity(input_ptrs.len() + output_cols.len());
-    device_ptrs.extend_from_slice(&input_ptrs);
-    for c in &output_cols {
-        device_ptrs.push(c.device_ptr());
+    let stream = CudaStream::null();
+    let grid_x = crate::exec::launch::grid_x_for(n_rows_u32, FUSED_SCALAR_BLOCK_SIZE).min(1024);
+    let n_blocks = grid_x as usize;
+
+    enum PartialBuf {
+        None,
+        I32(GpuVec<i32>),
+        I64(GpuVec<i64>),
+        F32(GpuVec<f32>),
+        F64(GpuVec<f64>),
     }
-    let mut n_rows_u32: u32 = n_rows_to_u32(n_rows)?;
+    impl PartialBuf {
+        fn ptr(&self) -> Option<CUdeviceptr> {
+            match self {
+                PartialBuf::None => None,
+                PartialBuf::I32(v) => Some(v.device_ptr()),
+                PartialBuf::I64(v) => Some(v.device_ptr()),
+                PartialBuf::F32(v) => Some(v.device_ptr()),
+                PartialBuf::F64(v) => Some(v.device_ptr()),
+            }
+        }
+    }
+
+    let surv_partials = GpuVec::<u64>::zeros_async(n_blocks, stream.raw())?;
+    let mut partial_bufs: Vec<PartialBuf> = Vec::with_capacity(plans.len());
+    for fa in &plans {
+        let buf = match *fa {
+            FusedScalarAgg::Count => PartialBuf::None,
+            FusedScalarAgg::Avg { .. } => {
+                PartialBuf::F64(GpuVec::<f64>::zeros_async(n_blocks, stream.raw())?)
+            }
+            FusedScalarAgg::Reduce {
+                op,
+                in_dtype,
+                out_dtype,
+                ..
+            } => match (op, in_dtype, out_dtype) {
+                (ReduceOp::Sum, DataType::Int32 | DataType::Int64, DataType::Int64) => {
+                    PartialBuf::I64(GpuVec::<i64>::zeros_async(n_blocks, stream.raw())?)
+                }
+                (ReduceOp::Sum, DataType::Int32, DataType::Int32) => {
+                    PartialBuf::I32(GpuVec::<i32>::zeros_async(n_blocks, stream.raw())?)
+                }
+                (
+                    ReduceOp::Sum,
+                    DataType::Float32 | DataType::Float64,
+                    DataType::Float32 | DataType::Float64,
+                ) => PartialBuf::F64(GpuVec::<f64>::zeros_async(n_blocks, stream.raw())?),
+                (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32, _) => {
+                    PartialBuf::I32(GpuVec::<i32>::zeros_async(n_blocks, stream.raw())?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Int64 | DataType::Timestamp(_, _), _) => {
+                    PartialBuf::I64(GpuVec::<i64>::zeros_async(n_blocks, stream.raw())?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Float32, _) => {
+                    PartialBuf::F32(GpuVec::<f32>::zeros_async(n_blocks, stream.raw())?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Float64, _) => {
+                    PartialBuf::F64(GpuVec::<f64>::zeros_async(n_blocks, stream.raw())?)
+                }
+                _ => return Ok(None),
+            },
+        };
+        partial_bufs.push(buf);
+    }
+
+    let mut device_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(input_ptrs.len() + 1 + plans.len());
+    device_ptrs.extend_from_slice(&input_ptrs);
+    device_ptrs.push(surv_partials.device_ptr());
+    for pb in &partial_bufs {
+        if let Some(p) = pb.ptr() {
+            device_ptrs.push(p);
+        }
+    }
     let mut kernel_params: Vec<*mut c_void> = Vec::with_capacity(device_ptrs.len() + 1);
     for p in device_ptrs.iter_mut() {
         kernel_params.push(p as *mut CUdeviceptr as *mut c_void);
     }
     kernel_params.push(&mut n_rows_u32 as *mut u32 as *mut c_void);
 
-    let stream = CudaStream::null();
-    let grid_x = crate::exec::launch::grid_x_for(n_rows_u32, PRE_BLOCK_SIZE);
     // SAFETY: `function` is borrowed from a live module; every param slot
-    // points into `device_ptrs` (resident input ptrs + owned output buffers)
-    // or `n_rows_u32`, all of which outlive the launch + synchronize below.
+    // points into `device_ptrs` or `n_rows_u32`, all outliving the launch + sync.
     unsafe {
         cuda_sys::check(cuda_sys::cuLaunchKernel(
             function.raw(),
             grid_x,
             1,
             1,
-            PRE_BLOCK_SIZE,
+            FUSED_SCALAR_BLOCK_SIZE,
             1,
             1,
             0,
@@ -346,70 +456,81 @@ pub fn try_execute_resident(
         ))?;
     }
     stream.synchronize()?;
+    drop(kernel_params);
     drop(device_ptrs);
 
-    // -- (3b) Optional WHERE predicate: build the survivor mask on the device
-    //         and prefix-scan it, exactly as the host path's predicate kernel
-    //         does (same module cache key → warm reuse) but WITHOUT downloading
-    //         the mask. The `_mask` buffer is bound here so it outlives every
-    //         `gather_one` below (the `ScanResult` borrows its device pointer).
-    let scan: Option<(GpuVec<u8>, ScanResult)> = if pre_spec.predicate.is_some() {
-        let pred_module = module_cache::get_or_build_module(
-            module_path!(),
-            format!("predicate_kernel:{}:{:?}", PRE_PREDICATE_ENTRY, pre_spec),
-            None,
-            || crate::jit::scan_kernel::compile_predicate_kernel(pre_spec, PRE_PREDICATE_ENTRY),
-        )?;
-        let pred_function = pred_module.function(PRE_PREDICATE_ENTRY)?;
-        let mask = crate::exec::compact::alloc_mask_buffer(n_rows)?;
-        // No-validity path (we gated on no-NULL inputs above), so the predicate
-        // kernel takes the legacy no-validity param layout — empty slice.
-        let validity_ptrs: Vec<CUdeviceptr> = Vec::new();
-        crate::exec::compact::launch_predicate_kernel(
-            pred_function,
-            &input_ptrs,
-            mask.device_ptr(),
-            &validity_ptrs,
-            n_rows_to_u32(n_rows)?,
-            &stream,
-        )?;
-        let sr = prefix_scan_mask(mask.device_ptr(), n_rows, &stream)?;
-        Some((mask, sr))
-    } else {
-        None
-    };
+    let survivors: u64 = surv_partials.to_vec()?.into_iter().sum();
 
-    // -- (4) Reduce each aggregate on the device; assemble the one-row batch.
-    //        With a predicate we gather the survivors on-device first; without
-    //        one we reduce the dense pre-output buffer in place.
+    // -- (4) Finish tiny cross-block reduction (<= 1024 elements) on host.
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(plans.len());
     for (i, fa) in plans.iter().enumerate() {
         let out_field = &aggregate.output_schema.fields[i];
         let out_dtype = out_field.dtype;
-        // Inputs carry no NULLs here (gated above), so the survivor count is
-        // the non-NULL count: zero survivors means SUM/MIN/MAX are NULL.
-        let survivors = scan.as_ref().map_or(n_rows, |(_, sr)| sr.total_count);
-        let array = match fa {
-            FastAgg::Reduce(..) if out_field.nullable && survivors == 0 => {
-                null_scalar_array(out_dtype)?
+        let array = match *fa {
+            FusedScalarAgg::Count => scalar_to_array(Scalar::I64(survivors as i64), out_dtype)?,
+            _ if out_field.nullable && survivors == 0 => null_scalar_array(out_dtype)?,
+            FusedScalarAgg::Avg { .. } => {
+                let PartialBuf::F64(buf) = &partial_bufs[i] else {
+                    unreachable!();
+                };
+                let sum = neumaier_sum_f64(buf.to_vec()?);
+                scalar_to_array(Scalar::F64(sum / (survivors as f64)), out_dtype)?
             }
-            FastAgg::Reduce(idx, op) => {
-                let scalar = match &scan {
-                    Some((_mask, sr)) => {
-                        let gathered = gather_one(
-                            output_cols[*idx].device_ptr(),
-                            n_rows,
-                            sr,
-                            out_dtype,
-                            &stream,
-                        )?;
-                        reduce_gathered(*op, &gathered)?
+            FusedScalarAgg::Reduce { op, .. } => {
+                let scalar = match &partial_bufs[i] {
+                    PartialBuf::I32(buf) => {
+                        let v = buf.to_vec()?;
+                        let val = match op {
+                            ReduceOp::Sum => v.into_iter().fold(0i32, |a, b| a.wrapping_add(b)),
+                            ReduceOp::Min => v.into_iter().fold(i32::MAX, i32::min),
+                            ReduceOp::Max => v.into_iter().fold(i32::MIN, i32::max),
+                            ReduceOp::Count => unreachable!(),
+                        };
+                        Scalar::I32(val)
                     }
-                    None => output_cols[*idx].reduce_ondevice(*op, n_rows)?,
+                    PartialBuf::I64(buf) => {
+                        let v = buf.to_vec()?;
+                        let val = match op {
+                            ReduceOp::Sum => v.into_iter().fold(0i64, |a, b| a.wrapping_add(b)),
+                            ReduceOp::Min => v.into_iter().fold(i64::MAX, i64::min),
+                            ReduceOp::Max => v.into_iter().fold(i64::MIN, i64::max),
+                            ReduceOp::Count => unreachable!(),
+                        };
+                        Scalar::I64(val)
+                    }
+                    PartialBuf::F32(buf) => {
+                        let v = buf.to_vec()?;
+                        let val = match op {
+                            ReduceOp::Min => v.into_iter().fold(f32::INFINITY, f32::min),
+                            ReduceOp::Max => v.into_iter().fold(f32::NEG_INFINITY, f32::max),
+                            _ => unreachable!(),
+                        };
+                        Scalar::F32(val)
+                    }
+                    PartialBuf::F64(buf) => {
+                        let v = buf.to_vec()?;
+                        match op {
+                            ReduceOp::Sum => {
+                                let sum = neumaier_sum_f64(v);
+                                if out_dtype == DataType::Float32 {
+                                    Scalar::F32(sum as f32)
+                                } else {
+                                    Scalar::F64(sum)
+                                }
+                            }
+                            ReduceOp::Min => {
+                                Scalar::F64(v.into_iter().fold(f64::INFINITY, f64::min))
+                            }
+                            ReduceOp::Max => {
+                                Scalar::F64(v.into_iter().fold(f64::NEG_INFINITY, f64::max))
+                            }
+                            ReduceOp::Count => unreachable!(),
+                        }
+                    }
+                    PartialBuf::None => unreachable!(),
                 };
                 scalar_to_array(scalar, out_dtype)?
             }
-            FastAgg::Count => scalar_to_array(Scalar::I64(survivors as i64), out_dtype)?,
         };
         arrays.push(array);
     }
@@ -420,35 +541,6 @@ pub fn try_execute_resident(
         ))
     })?;
     Ok(Some(batch))
-}
-
-/// Reduce a device-resident [`GatheredCol`] (compacted survivors) in place,
-/// reading it as its own element type. Used by [`try_execute_resident`]'s
-/// predicate branch. The caller emits NULL for an empty gather, so the
-/// identity `reduce_gpu_vec` returns for `len == 0` never reaches a result.
-fn reduce_gathered(op: ReduceOp, gathered: &GatheredCol) -> BoltResult<Scalar> {
-    let n = gathered.len();
-    match gathered {
-        GatheredCol::I32(v) => reduce_gpu_vec::<i32>(op, DataType::Int32, v, n),
-        GatheredCol::I64(v) => reduce_gpu_vec::<i64>(op, DataType::Int64, v, n),
-        GatheredCol::F32(v) => reduce_f32_gpu_vec(op, v, n),
-        GatheredCol::F64(v) => reduce_gpu_vec::<f64>(op, DataType::Float64, v, n),
-        GatheredCol::Bool(_) | GatheredCol::BoolNullable { .. } => Err(BoltError::Other(
-            "resident on-device aggregate: cannot reduce a Bool gathered column".into(),
-        )),
-        // F6: Date32 reduces as i32, Timestamp as i64 (MIN/MAX/COUNT are
-        // integer ops at the dtype's byte width; SUM over temporal is rejected
-        // upstream). The on-device layout is identical to I32/I64.
-        GatheredCol::Date32(v) => reduce_gpu_vec::<i32>(op, DataType::Int32, v, n),
-        GatheredCol::Timestamp { values, .. } => {
-            reduce_gpu_vec::<i64>(op, DataType::Int64, values, n)
-        }
-        // Decimal128 has no scalar reduce in this resident path (16-byte rows
-        // are not a primitive GpuVec element); host fallback handles it.
-        GatheredCol::Decimal128 { .. } => Err(BoltError::Other(
-            "resident on-device aggregate: cannot reduce a Decimal128 gathered column".into(),
-        )),
-    }
 }
 
 /// Materialised, host-side, post-filter output of the pre kernel: one host
@@ -1254,17 +1346,6 @@ where
     reduce_gpu_vec::<T>(op, dtype, &dev, host.len())
 }
 
-/// Reduce a device-resident Float32 column. `SUM` runs the widening kernel
-/// (f64 accumulator, W8-B-007) so the total is rounded to f32 only once, in
-/// `scalar_to_array`; MIN/MAX/COUNT reduce at f32.
-fn reduce_f32_gpu_vec(op: ReduceOp, input: &GpuVec<f32>, n_rows: usize) -> BoltResult<Scalar> {
-    if op == ReduceOp::Sum {
-        reduce_gpu_vec_acc::<f32, f64>(op, DataType::Float32, input, n_rows)
-    } else {
-        reduce_gpu_vec::<f32>(op, DataType::Float32, input, n_rows)
-    }
-}
-
 /// Launch the per-block reduction kernel against `input` and finish the
 /// reduction on the host. Returns the final scalar as a `Scalar`.
 fn reduce_gpu_vec<T>(
@@ -1547,22 +1628,6 @@ impl PreCol {
             self.valid_mask = Some(GpuVec::<u8>::from_slice(&vec![1u8; n_rows])?);
         }
         Ok(())
-    }
-
-    /// Reduce this device buffer **in place** (no host round-trip), reading it
-    /// as its own element type. Used by the resident on-device aggregate fast
-    /// path, where the pre kernel has already written the values to the device
-    /// and there is no validity bitmap to honour (the caller gates on
-    /// no-NULL inputs). Returns the reduction as a [`Scalar`] at the buffer's
-    /// native dtype.
-    fn reduce_ondevice(&self, op: ReduceOp, n_rows: usize) -> BoltResult<Scalar> {
-        match &self.values {
-            PreColValues::I32(v) => reduce_gpu_vec::<i32>(op, DataType::Int32, v, n_rows),
-            PreColValues::I64(v) => reduce_gpu_vec::<i64>(op, DataType::Int64, v, n_rows),
-            PreColValues::F32(v) => reduce_f32_gpu_vec(op, v, n_rows),
-            PreColValues::F64(v) => reduce_gpu_vec::<f64>(op, DataType::Float64, v, n_rows),
-            PreColValues::Dec128(_) => Err(decimal_output_err()),
-        }
     }
 
     /// Download the column to host and verify the length matches `n_rows`.
