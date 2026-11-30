@@ -117,7 +117,7 @@ pub const REDUCTION_KERNEL_ENTRY: &str = "bolt_reduce";
 pub const REDUCTION_KERNEL_WITH_VALIDITY_ENTRY: &str = "bolt_reduce_with_validity";
 
 /// Reduction operator the codegen needs to emit identity + combine for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReduceOp {
     /// `SUM` — identity 0, combine `add`.
     Sum,
