@@ -304,7 +304,97 @@ pub fn try_execute_groupby_resident(
     resident: &crate::exec::gpu_table::GpuTable,
     batch: &RecordBatch,
 ) -> Option<BoltResult<RecordBatch>> {
-    crate::exec::groupby_shmem_exec::try_execute_resident(plan, resident, batch)
+    if let Some(res) = crate::exec::groupby_shmem_exec::try_execute_resident(plan, resident, batch)
+    {
+        return Some(res);
+    }
+    if std::env::var("BOLT_DEVICE_PIPELINE").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let PhysicalPlan::Aggregate {
+        pre: None,
+        aggregate,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    if aggregate.group_by.is_empty() {
+        return None;
+    }
+
+    // Collect only the input columns referenced by group_by keys or aggregates
+    // so the fused kernel never touches unreferenced columns.
+    let mut used_names: Vec<String> = Vec::new();
+    let mut push_name = |name: &str| {
+        if !used_names.iter().any(|n| n == name) {
+            used_names.push(name.to_string());
+        }
+    };
+    for &ord in &aggregate.group_by {
+        let io = aggregate.inputs.get(ord)?;
+        push_name(&io.name);
+    }
+    for agg in &aggregate.aggregates {
+        match agg {
+            AggregateExpr::Count(e) => {
+                if let Some(name) = crate::exec::expr_agg::try_bare_column(e) {
+                    push_name(name);
+                } else if !matches!(
+                    e,
+                    crate::plan::logical_plan::Expr::Literal(l)
+                        if !matches!(l, crate::plan::logical_plan::Literal::Null)
+                ) {
+                    return None;
+                }
+            }
+            AggregateExpr::Sum(e)
+            | AggregateExpr::Min(e)
+            | AggregateExpr::Max(e)
+            | AggregateExpr::Avg(e) => {
+                let name = crate::exec::expr_agg::try_bare_column(e)?;
+                push_name(name);
+            }
+            _ => return None,
+        }
+    }
+
+    let mut cols: Vec<crate::plan::physical_plan::ColumnIO> = Vec::with_capacity(used_names.len());
+    let mut ops: Vec<crate::plan::physical_plan::Op> = Vec::with_capacity(used_names.len() * 2);
+    for (idx, name) in used_names.iter().enumerate() {
+        let io = aggregate.inputs.iter().find(|c| &c.name == name)?;
+        cols.push(io.clone());
+        let reg = crate::plan::physical_plan::Reg(idx as u32);
+        ops.push(crate::plan::physical_plan::Op::LoadColumn {
+            dst: reg,
+            col_idx: idx,
+            dtype: io.dtype,
+        });
+        ops.push(crate::plan::physical_plan::Op::Store {
+            src: reg,
+            col_idx: idx,
+            dtype: io.dtype,
+        });
+    }
+    let identity_spec = crate::plan::physical_plan::KernelSpec {
+        inputs: cols.clone(),
+        outputs: cols,
+        ops,
+        predicate: None,
+        register_count: used_names.len() as u32,
+        input_has_validity: vec![false; used_names.len()],
+        output_has_validity: vec![false; used_names.len()],
+    };
+    match crate::exec::groupby_with_pre::try_execute_fused_resident(
+        &identity_spec,
+        aggregate,
+        resident,
+        &|_| None,
+    ) {
+        Ok(Some(b)) => Some(Ok(b)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
 }
 
 /// Execute a GROUP BY aggregate plan against a host-side `RecordBatch`.
