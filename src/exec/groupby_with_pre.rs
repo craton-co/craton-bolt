@@ -832,7 +832,7 @@ pub(crate) fn try_execute_fused_resident(
         let Ok(mut k_u32) = u32::try_from(k) else {
             return Ok(None);
         };
-        let mut max_probes_u32 = if k < max_k { k.min(256) as u32 } else { k_u32 };
+        let mut max_probes_u32 = if k < max_k { k.min(64) as u32 } else { k_u32 };
 
         let mut kt = GpuVec::<i64>::zeros_async(k, stream.raw())?;
         fill_device_b64(&mut kt, I64_EMPTY_SENTINEL as u64, k, &stream)?;
@@ -949,7 +949,11 @@ pub(crate) fn try_execute_fused_resident(
         if k >= max_k {
             return Ok(None);
         }
-        k = (k.saturating_mul(8)).min(max_k);
+        k = if k == 65_536 && max_k >= 2_097_152 {
+            2_097_152
+        } else {
+            (k.saturating_mul(8)).min(max_k)
+        };
     };
 
     // 5. Download hash table & accumulators, filter populated slots, pack RecordBatch.
@@ -964,7 +968,11 @@ pub(crate) fn try_execute_fused_resident(
         .enumerate()
         .filter_map(|(slot, &kv)| (kv != I64_EMPTY_SENTINEL).then_some((kv, slot)))
         .collect();
-    groups.sort_unstable_by_key(|(kv, _)| *kv);
+    // Preserve deterministic key order for small/medium group counts; high-cardinality
+    // GROUP BY without ORDER BY skips the O(G log G) CPU sort.
+    if groups.len() <= 65_536 {
+        groups.sort_unstable_by_key(|(kv, _)| *kv);
+    }
 
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(n_keys + fused_aggs.len());
     arrays.extend(build_key_arrays_from_keys(

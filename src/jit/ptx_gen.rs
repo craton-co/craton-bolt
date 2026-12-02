@@ -1354,14 +1354,25 @@ pub(crate) fn compile_fused_groupby_kernel(
     emit_fmt!(b, "cvt.u32.u64 {}, {};", slot, rl_h)?;
     emit_fmt!(b, "and.b32 {}, {}, {};", slot, slot, mask)?;
 
-    // Linear-probe CAS loop.
+    // Linear-probe loop: read with `.cg` (L2-coherent) first so already-inserted
+    // keys never issue an atomic CAS, and bail early if another block already
+    // flagged overflow on a speculative (smaller) table size.
+    let ov_early = b.alloc.alloc("r");
+    let p_early = b.alloc.alloc("p");
+    emit_fmt!(b, "ld.global.cg.u32 {}, [{}];", ov_early, overflow_ptr)?;
+    emit_fmt!(b, "setp.ne.u32 {}, {}, 0;", p_early, ov_early)?;
+    emit_fmt!(b, "@{} bra DONE;", p_early)?;
+
     let probe = b.alloc.alloc("r");
     let p_ov = b.alloc.alloc("p");
     let p_empty = b.alloc.alloc("p");
     let p_same = b.alloc.alloc("p");
     let p_found = b.alloc.alloc("p");
+    let p_cur_same = b.alloc.alloc("p");
+    let p_cur_empty = b.alloc.alloc("p");
     let kt_off = b.alloc.alloc("rd");
     let kt_addr = b.alloc.alloc("rd");
+    let cur_key = b.alloc.alloc("rl");
     let old_key = b.alloc.alloc("rl");
     emit_fmt!(b, "mov.u32 {}, 0;", probe)?;
     b.emit_label("PROBE_LOOP")?;
@@ -1370,6 +1381,17 @@ pub(crate) fn compile_fused_groupby_kernel(
     emit_fmt!(b, "@{} bra OVERFLOW;", p_ov)?;
     emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", kt_off, slot)?;
     emit_fmt!(b, "add.s64 {}, {}, {};", kt_addr, keys_table_ptr, kt_off)?;
+    emit_fmt!(b, "ld.global.cg.s64 {}, [{}];", cur_key, kt_addr)?;
+    emit_fmt!(b, "setp.eq.s64 {}, {}, {};", p_cur_same, cur_key, key_i64)?;
+    emit_fmt!(b, "@{} bra PROBE_FOUND;", p_cur_same)?;
+    emit_fmt!(
+        b,
+        "setp.eq.s64 {}, {}, {};",
+        p_cur_empty,
+        cur_key,
+        empty_sentinel
+    )?;
+    emit_fmt!(b, "@!{} bra PROBE_NEXT;", p_cur_empty)?;
     emit_fmt!(
         b,
         "atom.global.cas.b64 {}, [{}], {}, {};",
@@ -1388,18 +1410,13 @@ pub(crate) fn compile_fused_groupby_kernel(
     emit_fmt!(b, "setp.eq.s64 {}, {}, {};", p_same, old_key, key_i64)?;
     emit_fmt!(b, "or.pred {}, {}, {};", p_found, p_empty, p_same)?;
     emit_fmt!(b, "@{} bra PROBE_FOUND;", p_found)?;
+    b.emit_label("PROBE_NEXT")?;
     emit_fmt!(b, "add.u32 {}, {}, 1;", slot, slot)?;
     emit_fmt!(b, "and.b32 {}, {}, {};", slot, slot, mask)?;
     emit_fmt!(b, "bra PROBE_LOOP;")?;
 
     b.emit_label("OVERFLOW")?;
-    let ov_dummy = b.alloc.alloc("r");
-    emit_fmt!(
-        b,
-        "atom.global.add.u32 {}, [{}], 1;",
-        ov_dummy,
-        overflow_ptr
-    )?;
+    emit_fmt!(b, "st.global.u32 [{}], 1;", overflow_ptr)?;
     emit_fmt!(b, "bra DONE;")?;
 
     b.emit_label("PROBE_FOUND")?;
