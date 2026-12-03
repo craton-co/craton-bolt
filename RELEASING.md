@@ -27,14 +27,17 @@ git tag -a vX.Y.Z -m "vX.Y.Z — <one-line release summary>"
 git push origin vX.Y.Z
 ```
 
-The current workflow does not trigger on tags. Before creating the tag,
-confirm the exact commit is green on `dev`/`main`; after pushing the tag,
-verify it resolves to that already-green commit. Release automation is not
-implied by the tag.
+Pushing a `v*` tag triggers `.github/workflows/release.yml`, which publishes
+the crate to crates.io and creates a GitHub Release with the packaged `.crate`
+artifact attached.
 
-## 3. Publishing to crates.io
+Before creating the tag, confirm the exact commit is green on `dev`/`main`.
+Ensure the `CRATES_IO_TOKEN` repository secret is configured before tagging.
 
-**Credentials needed:** a crates.io account with publish rights on `craton-bolt`.
+## 3. Manual publishing (fallback)
+
+If automated tag publishing cannot be used, a maintainer with publish rights
+can publish manually:
 
 ```bash
 cargo publish

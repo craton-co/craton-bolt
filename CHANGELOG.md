@@ -4,6 +4,13 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-03
+
+### Changed
+
+- **Single-pass fused `agg_with_pre` & `groupby_with_pre` resident kernels**: eliminated intermediate pre-projection, predicate-mask, prefix-scan, and compaction buffers by compiling `WHERE` + expressions + block/hash-table aggregation into a single PTX kernel.
+- **Resident single-pass high-cardinality & multi-column `GROUP BY`**: routed resident multi-aggregate, multi-column, `AVG`, and 1M-group queries through the fused single-pass hash-table path with L2-coherent read-before-CAS probing and early overflow abort.
+
 ## [0.13.0] - 2026-11-27
 
 ### Added
