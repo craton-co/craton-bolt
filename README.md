@@ -192,44 +192,40 @@ For the long form, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs
 
 ## Performance
 
-All GPU numbers below were measured on an **NVIDIA GeForce RTX 2060**
-(driver 610.88, CUDA 13.3 toolkit) on the 0.9 release line — the h2o.ai table
-at commit `059b454` — and verified end-to-end equivalent against Polars 0.42
-and DuckDB 1.2 before timing. They describe the build that produced them, not
-every later commit: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) carries the
-per-table provenance, the methodology, and the reproducibility manifest every
-bench run now writes.
+All GPU numbers below were measured on an **NVIDIA L40S** (49,140 MiB VRAM, CUDA 12.6, driver 595.91.07, 12-vCPU AMD EPYC 9224) at `craton-bolt` `0.13.1` (`dd1f497`) on an idle host. See [`benchmark.md`](benchmark.md) for the full baremetal numbers across all four Criterion suites and the 14-column Sales Q1–Q7 benchmark.
 
-**CPU-side overhead** (plan + lower + codegen, no GPU needed) is **sub-25 µs** per
-query regardless of dataset size — JIT-compiling every query has negligible cost.
+**CPU-side overhead** (plan + lower + codegen, no GPU needed) is **sub-25 µs** per query regardless of dataset size — JIT-compiling every query has negligible cost.
 
-The tables below are illustrative; see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
-for the canonical numbers and methodology.
+### Compute-Bound CUDA Kernels (10 M rows, Float64, NVIDIA L40S)
 
-### Heavy-arithmetic OLAP (50 M rows, fused multi-operator, RTX 2060)
+| Query | Craton Bolt (GPU) | HeavyDB (Baremetal) | DuckDB 1.5.6 (12T) | PostgreSQL 18.7 (12T) | Speedup vs PG (12T) |
+|---|---:|---:|---:|---:|---:|
+| `c1_fma_sum` | **0.414 ms** | 12.00 ms | 20.04 ms | 266.58 ms | **644×** |
+| `c2_poly4_sum` | **0.127 ms** | 12.00 ms | 28.90 ms | 326.88 ms | **2,577×** |
+| `c3_sphere_filter_sum` | **0.336 ms** | 12.00 ms | 37.09 ms | 260.12 ms | **774×** |
+| `c4_weighted_sum` | **0.426 ms** | 11.00 ms | 38.44 ms | 305.03 ms | **717×** |
+| `c5_filtered_fma_sum` | **0.417 ms** | 10.00 ms | 31.87 ms | 212.08 ms | **509×** |
+| `c6_poly12_sum` | **0.290 ms** | 17.00 ms | 97.13 ms | 449.22 ms | **1,549×** |
 
-| Query | Polars (CPU MT) | Craton Bolt (GPU) | Speedup |
-|---|---|---|---|
-| 11-op arithmetic chain (50 M rows) | 3.39 s | **185.7 ms** | **18.3×** |
-| Filter + 4-op arithmetic (50 M rows) | 358.2 ms | **110.0 ms** | **3.3×** |
+### h2o.ai db-benchmark GROUP BY subset (10 M rows, NVIDIA L40S)
 
-### h2o.ai db-benchmark GROUP BY subset (10 M rows, RTX 2060)
+| Query | Craton Bolt (GPU) | HeavyDB (Baremetal) | DuckDB 1.5.6 (12T) | PostgreSQL 18.7 (12T) |
+|---|---:|---:|---:|---:|
+| `q1_low_card_sum` (100 groups) | **3.79 ms** | 12.00 ms | 12.68 ms | 319.26 ms |
+| `q2_med_card_2sum` (10K groups) | **6.47 ms** | 87.00 ms | 57.98 ms | 372.92 ms |
+| `q3_two_key_sum` (1M groups) | 51.71 ms | **14.00 ms** | 51.84 ms | 2,313.74 ms |
+| `q4_low_card_3avg` (100 groups) | **11.83 ms** | 13.00 ms | 16.95 ms | 433.68 ms |
+| `q5_high_card_sum` (1M groups) | 106.59 ms | **10.00 ms** | 367.98 ms | 3,609.90 ms |
 
-| Query | DuckDB | Polars | Craton Bolt | Notes |
-|---|---|---|---|---|
-| q1 low-card SUM (100 groups) | 7.1 ms | 19.9 ms | **4.1 ms** ⭐ | Craton Bolt fastest |
-| q2 med-card 2-SUM (10 K groups) | 62.0 ms | 104.7 ms | 110.3 ms | DuckDB wins |
-| q3 two-key SUM (~1 M groups) | 496.9 ms | 459.9 ms | **126.7 ms** ⭐ | Craton Bolt fastest |
-| q4 low-card 3-AVG (100 groups) | 12.5 ms | 97.6 ms | 54.4 ms | DuckDB wins |
-| q5 high-card SUM (1 M groups) | 508.7 ms | 363.2 ms | **213.3 ms** ⭐ | Craton Bolt fastest |
+### Heavy-arithmetic OLAP (50 M rows, fused multi-operator, NVIDIA L40S)
 
-Craton Bolt wins outright on three workloads (q1, q3, q5) where GPU parallelism
-and hash-partitioning outpace CPU engines. CPU-native engines remain faster on
-q2 and q4. See [`docs/BENCHMARKS.md §honest read`](docs/BENCHMARKS.md#the-honest-read)
-for the full analysis.
+| Query | Craton Bolt (GPU) | DuckDB 1.5.6 (12T) | PostgreSQL 18.7 (12T) | Speedup vs PG (12T) |
+|---|---:|---:|---:|---:|
+| 11-op arithmetic chain (`arith`) | **689.88 ms** | 2,573.99 ms | 10,345.39 ms | **15.0×** |
+| Filter + 4-op arithmetic (`filtered`) | **168.55 ms** | 406.19 ms | 3,332.76 ms | **19.8×** |
 
 ```bash
-cargo bench                              # CPU-only (plan, codegen, CPU ref, Polars)
+cargo bench                              # CPU-only (plan, codegen, CPU ref)
 BOLT_BENCH_GPU=1 cargo bench            # add the GPU engine path
 ```
 

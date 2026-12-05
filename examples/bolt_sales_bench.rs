@@ -43,6 +43,19 @@ const QUERIES: &[(&str, &str)] = &[
         "SELECT customer_id, SUM(quantity * price - discount) AS lifetime_spend \
          FROM sales WHERE order_day >= 730 GROUP BY customer_id",
     ),
+    (
+        "q6_geo_distance_agg",
+        "SELECT region_id, COUNT(*) AS nearby_orders, \
+                SUM(((store_lat - 37.7749) * (store_lat - 37.7749)) + ((store_lon + 122.4194) * (store_lon + 122.4194)) * 0.625) AS dist_sq_sum \
+         FROM sales \
+         WHERE ((store_lat - 37.7749) * (store_lat - 37.7749)) + ((store_lon + 122.4194) * (store_lon + 122.4194)) * 0.625 < 25.0 \
+         GROUP BY region_id ORDER BY region_id",
+    ),
+    (
+        "q7_decimal_settlement",
+        "SELECT SUM(unit_margin * quantity) AS margin_total \
+         FROM sales WHERE unit_margin > 1.5000",
+    ),
 ];
 
 fn load_parquet(path: &str) -> RecordBatch {
