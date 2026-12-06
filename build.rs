@@ -278,48 +278,55 @@ fn cuda_lib_candidates(
     use std::path::PathBuf;
 
     let mut paths = Vec::new();
-    let push_root = |paths: &mut Vec<PathBuf>, root: &std::path::Path| {
+    let mut stubs = Vec::new();
+    let push_root = |paths: &mut Vec<PathBuf>, stubs: &mut Vec<PathBuf>, root: &std::path::Path| {
         match target_arch {
             "x86_64" => {
                 paths.push(root.join("targets/x86_64-linux/lib"));
-                paths.push(root.join("targets/x86_64-linux/lib/stubs"));
+                stubs.push(root.join("targets/x86_64-linux/lib/stubs"));
             }
             "aarch64" => {
                 // Grace Hopper / Grace Blackwell / DGX Spark (SBSA)
                 paths.push(root.join("targets/sbsa-linux/lib"));
-                paths.push(root.join("targets/sbsa-linux/lib/stubs"));
+                stubs.push(root.join("targets/sbsa-linux/lib/stubs"));
                 // Jetson Orin / Thor (L4T / JetPack)
                 paths.push(root.join("targets/aarch64-linux/lib"));
-                paths.push(root.join("targets/aarch64-linux/lib/stubs"));
+                stubs.push(root.join("targets/aarch64-linux/lib/stubs"));
             }
             _ => {}
         }
         paths.push(root.join("lib64"));
-        paths.push(root.join("lib64/stubs"));
+        stubs.push(root.join("lib64/stubs"));
         paths.push(root.join("lib"));
     };
 
     if let Some(root) = cuda_root {
-        push_root(&mut paths, root);
+        push_root(&mut paths, &mut stubs, root);
     } else {
-        push_root(&mut paths, std::path::Path::new("/usr/local/cuda"));
+        push_root(
+            &mut paths,
+            &mut stubs,
+            std::path::Path::new("/usr/local/cuda"),
+        );
         match target_arch {
             "x86_64" => {
                 paths.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
-                paths.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/stubs"));
+                stubs.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/stubs"));
             }
             "aarch64" => {
                 // On Ubuntu L4T (JetPack), libcuda.so.1 lives inside tegra/.
                 paths.push(PathBuf::from("/usr/lib/aarch64-linux-gnu/tegra"));
                 paths.push(PathBuf::from("/usr/lib/aarch64-linux-gnu"));
-                paths.push(PathBuf::from("/usr/lib/aarch64-linux-gnu/stubs"));
+                stubs.push(PathBuf::from("/usr/lib/aarch64-linux-gnu/stubs"));
                 paths.push(PathBuf::from("/usr/lib64"));
             }
             _ => {}
         }
         paths.push(PathBuf::from("/opt/cuda/lib64"));
-        paths.push(PathBuf::from("/opt/cuda/lib64/stubs"));
+        stubs.push(PathBuf::from("/opt/cuda/lib64/stubs"));
     }
 
+    // Search real driver libraries before toolkit stubs so stubs never shadow libcuda.so.
+    paths.extend(stubs);
     paths
 }
