@@ -819,7 +819,7 @@ type StreamFenceFn = fn(CUstream) -> crate::cuda::cuda_sys::CUresult;
 /// "could not fence" and logs, which is the correct conservative behaviour
 /// for a build with no GPU.
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // handle forwarded, not deref'd
-fn real_stream_fence(stream: CUstream) -> crate::cuda::cuda_sys::CUresult {
+pub(crate) fn real_stream_fence(stream: CUstream) -> crate::cuda::cuda_sys::CUresult {
     unsafe { cuda_sys::cuStreamSynchronize(stream) }
 }
 
@@ -829,7 +829,7 @@ fn real_stream_fence(stream: CUstream) -> crate::cuda::cuda_sys::CUresult {
 ///
 /// The set is already deduped by [`StreamSet::insert`], so each distinct
 /// stream is fenced exactly once.
-fn fence_all_streams(streams: &StreamSet, fence: StreamFenceFn) {
+pub(crate) fn fence_all_streams(streams: &StreamSet, fence: StreamFenceFn) {
     let mut any_failed = false;
     for &stream in &streams.streams {
         let rc = fence(stream);

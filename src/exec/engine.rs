@@ -1292,6 +1292,10 @@ pub struct Engine {
     persistent_cache_path: Option<std::path::PathBuf>,
     /// Builder knob: whether tracing was enabled by the builder.
     tracing_enabled: bool,
+    /// Builder knob: unified/coherent vs. discrete memory mode (`BOLT_MEMORY_MODE`).
+    memory_mode: crate::cuda::MemoryMode,
+    /// Probed device capability & memory topology snapshot.
+    device_capabilities: crate::cuda::DeviceCapabilities,
     /// Test-only: run the built-in logical optimizer before lowering.
     /// Defaults to `true` (the production behaviour); flipped to `false`
     /// only via [`EngineBuilder::without_optimizer`] so the
@@ -1430,6 +1434,7 @@ pub struct EngineBuilder {
     sql_semantics: crate::plan::SqlSemantics,
     cost_model: Option<Arc<dyn crate::exec::cost::CostModel>>,
     view_rewrite: bool,
+    memory_mode: Option<crate::cuda::MemoryMode>,
     /// Persistent catalog directory to open (see [`EngineBuilder::database`]).
     #[cfg(feature = "storage")]
     database: Option<std::path::PathBuf>,
@@ -1464,6 +1469,7 @@ impl EngineBuilder {
             sql_semantics: crate::plan::SqlSemantics::Ieee,
             cost_model: None,
             view_rewrite: true,
+            memory_mode: None,
             #[cfg(feature = "storage")]
             database: None,
             #[cfg(feature = "storage")]
@@ -1518,6 +1524,13 @@ impl EngineBuilder {
     /// has the same plan (default on). See [`crate::exec::engine_views`].
     pub fn view_rewrite(mut self, enabled: bool) -> Self {
         self.view_rewrite = enabled;
+        self
+    }
+
+    /// Override how host Arrow buffers are ingested (`Auto`, `ForceDiscreteCopy`,
+    /// or `PreferZeroCopy`). Defaults to `BOLT_MEMORY_MODE` or `MemoryMode::Auto`.
+    pub fn memory_mode(mut self, mode: crate::cuda::MemoryMode) -> Self {
+        self.memory_mode = Some(mode);
         self
     }
 
@@ -1690,6 +1703,21 @@ impl EngineBuilder {
             )));
         }
         let ctx = CudaContext::new(device_idx)?;
+        let dev = cuda_sys::device_get(device_idx)?;
+        let device_capabilities = crate::cuda::DeviceCapabilities::probe(dev)?;
+        let memory_mode = self
+            .memory_mode
+            .unwrap_or_else(crate::cuda::MemoryMode::from_env);
+        log::info!(
+            "craton-bolt: device {} sm_{}{}, driver={}, page_size={}B, topology={:?}, mode={:?}",
+            device_idx,
+            device_capabilities.compute_capability.0,
+            device_capabilities.compute_capability.1,
+            device_capabilities.driver_version,
+            device_capabilities.host_page_size,
+            device_capabilities.topology,
+            memory_mode,
+        );
         let pool_stats_interval = pool_stats_interval_from_env();
 
         // thread the builder's `persistent_cache(path)` knob
@@ -1764,6 +1792,8 @@ impl EngineBuilder {
             memory_budget_bytes: self.memory_budget_bytes,
             persistent_cache_path: self.persistent_cache_path,
             tracing_enabled: self.enable_tracing,
+            memory_mode,
+            device_capabilities,
             // Optimizer ON unless the test-only `without_optimizer()` knob
             // flipped it. Every production path leaves `disable_optimizer`
             // false, so this is `true` for all stable callers.
@@ -1909,6 +1939,21 @@ impl Engine {
     /// that produced this engine.
     pub fn tracing_enabled(&self) -> bool {
         self.tracing_enabled
+    }
+
+    /// Memory mode active on this engine (`Auto`, `ForceDiscreteCopy`, or `PreferZeroCopy`).
+    pub fn memory_mode(&self) -> crate::cuda::MemoryMode {
+        self.memory_mode
+    }
+
+    /// Detected hardware memory topology for this engine's CUDA device.
+    pub fn memory_topology(&self) -> crate::cuda::MemoryTopology {
+        self.device_capabilities.topology
+    }
+
+    /// Probed device capabilities (compute capability, driver version, page size, topology).
+    pub fn device_capabilities(&self) -> crate::cuda::DeviceCapabilities {
+        self.device_capabilities
     }
 
     /// Register a user-supplied [`PlanRewrite`] on this engine.
