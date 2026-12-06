@@ -730,7 +730,14 @@ pub const fn align_host_range_to_page(
 ) -> (usize, usize, usize) {
     let aligned_addr = align_down(addr, page_size);
     let offset = addr - aligned_addr;
-    let aligned_len = align_up(offset + byte_len, page_size);
+    let total = offset
+        .checked_add(byte_len)
+        .expect("align_host_range_to_page byte_len overflow");
+    assert!(
+        total.checked_add(page_size - 1).is_some(),
+        "align_host_range_to_page alignment overflow"
+    );
+    let aligned_len = align_up(total, page_size);
     (aligned_addr, aligned_len, offset)
 }
 

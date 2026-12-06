@@ -56,11 +56,11 @@ impl MemoryTopology {
 
     /// Query the CUDA driver attributes for `dev` and classify its memory topology.
     pub fn detect(dev: CUdevice) -> BoltResult<Self> {
-        let pageable = device_attribute(dev, CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS)? == 1;
-        let host_tables = device_attribute(
+        let pageable = optional_device_attr(dev, CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS);
+        let host_tables = optional_device_attr(
             dev,
             CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
-        )? == 1;
+        );
         let integrated = device_attribute(dev, CU_DEVICE_ATTRIBUTE_INTEGRATED)? == 1;
         let can_map = device_attribute(dev, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY)? == 1;
         Ok(Self::from_attributes(
@@ -69,6 +69,16 @@ impl MemoryTopology {
             integrated,
             can_map,
         ))
+    }
+}
+
+fn optional_device_attr(dev: CUdevice, attrib: crate::cuda::cuda_sys::CUdevice_attribute) -> bool {
+    match device_attribute(dev, attrib) {
+        Ok(v) => v == 1,
+        Err(e) => {
+            log::debug!("craton-bolt: device attribute {attrib} unavailable ({e}), assuming false");
+            false
+        }
     }
 }
 
@@ -141,13 +151,100 @@ pub struct RegisteredHostSlice<'a, T: Pod> {
     aligned_dptr: CUdeviceptr,
     offset: usize,
     len: usize,
-    // Boxed so the Mutex address stays stable if RegisteredHostSlice moves.
-    used_streams: Box<Mutex<StreamSet>>,
+    used_streams: Mutex<StreamSet>,
     _borrow: PhantomData<&'a [T]>,
 }
 
 // SAFETY: `aligned_ptr` is pinned read-only for `'a` and `used_streams` is a Mutex.
 unsafe impl<'a, T: Pod> Send for RegisteredHostSlice<'a, T> {}
+
+/// Selected host-to-GPU ingestion path for a typed buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IngestionStrategy {
+    Coherent,
+    Register,
+    DiscreteCopy,
+}
+
+/// Choose how a host slice at `addr` (`byte_len` bytes, element alignment `align`)
+/// should be exposed to CUDA kernels under `topology` and `mode`.
+#[inline]
+pub(crate) fn select_ingestion_strategy(
+    addr: usize,
+    byte_len: usize,
+    align: usize,
+    topology: MemoryTopology,
+    mode: MemoryMode,
+) -> IngestionStrategy {
+    if byte_len == 0 || mode == MemoryMode::ForceDiscreteCopy {
+        return IngestionStrategy::DiscreteCopy;
+    }
+    match topology {
+        MemoryTopology::HardwareCoherentSystem => {
+            if addr % align == 0 {
+                IngestionStrategy::Coherent
+            } else {
+                IngestionStrategy::DiscreteCopy
+            }
+        }
+        MemoryTopology::IntegratedZeroCopy => {
+            // Below one OS page in Auto mode, page-pinning syscalls and 64 KB
+            // page-sharing collisions cost more than copying a small slice.
+            if mode == MemoryMode::Auto && byte_len < host_page_size() {
+                IngestionStrategy::DiscreteCopy
+            } else {
+                IngestionStrategy::Register
+            }
+        }
+        MemoryTopology::DiscretePcie => {
+            if mode == MemoryMode::PreferZeroCopy {
+                IngestionStrategy::Register
+            } else {
+                IngestionStrategy::DiscreteCopy
+            }
+        }
+    }
+}
+
+/// Page-align `[addr, addr + byte_len)` and register it with `DEVICEMAP | READ_ONLY`.
+///
+/// Returns `(aligned_ptr, aligned_dptr, offset_from_aligned)`.
+///
+/// # Safety
+/// `[addr, addr + byte_len)` must remain valid and immutable until the caller
+/// unregisters `aligned_ptr` via `mem_host_unregister`.
+pub(crate) unsafe fn register_host_range(
+    addr: usize,
+    byte_len: usize,
+) -> BoltResult<(*mut c_void, CUdeviceptr, usize)> {
+    let ps = host_page_size();
+    let (aligned_addr, aligned_len, offset) = align_host_range_to_page(addr, byte_len, ps);
+    let aligned_ptr = aligned_addr as *mut c_void;
+
+    mem_host_register(
+        aligned_ptr,
+        aligned_len,
+        CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_READ_ONLY,
+    )?;
+    match mem_host_get_device_pointer(aligned_ptr) {
+        Ok(dptr) => Ok((aligned_ptr, dptr, offset)),
+        Err(e) => {
+            let _ = mem_host_unregister(aligned_ptr);
+            Err(e)
+        }
+    }
+}
+
+/// Whether `cuMemHostRegister_v2` failure should fall back to an H2D copy.
+#[inline]
+pub(crate) fn is_registration_fallback_error(err: &BoltError) -> bool {
+    matches!(
+        err,
+        BoltError::CudaWithCode { code, .. }
+            if *code == CUDA_ERROR_NOT_SUPPORTED
+                || *code == CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED
+    )
+}
 
 impl<'a, T: Pod> RegisteredHostSlice<'a, T> {
     /// Page-align `slice` to [`host_page_size()`] and register it with `DEVICEMAP | READ_ONLY`.
@@ -162,32 +259,15 @@ impl<'a, T: Pod> RegisteredHostSlice<'a, T> {
             ));
         }
 
-        let ps = host_page_size();
-        let (aligned_addr, aligned_len, offset) =
-            align_host_range_to_page(slice.as_ptr() as usize, byte_len, ps);
-        let aligned_ptr = aligned_addr as *mut c_void;
-
-        unsafe {
-            mem_host_register(
-                aligned_ptr,
-                aligned_len,
-                CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_READ_ONLY,
-            )?;
-        }
-        let aligned_dptr = match unsafe { mem_host_get_device_pointer(aligned_ptr) } {
-            Ok(dptr) => dptr,
-            Err(e) => {
-                let _ = unsafe { mem_host_unregister(aligned_ptr) };
-                return Err(e);
-            }
-        };
+        let (aligned_ptr, aligned_dptr, offset) =
+            unsafe { register_host_range(slice.as_ptr() as usize, byte_len)? };
 
         Ok(Self {
             aligned_ptr,
             aligned_dptr,
             offset,
             len: slice.len(),
-            used_streams: Box::new(Mutex::new(StreamSet::default())),
+            used_streams: Mutex::new(StreamSet::default()),
             _borrow: PhantomData,
         })
     }
@@ -201,8 +281,8 @@ impl<'a, T: Pod> RegisteredHostSlice<'a, T> {
     /// Borrow an immutable [`GpuView`] over the registered host slice.
     #[inline]
     pub fn view(&self) -> GpuView<'_, T> {
-        let streams_ref: *const Mutex<StreamSet> = &*self.used_streams;
-        // SAFETY: `self.used_streams` is boxed and outlives the returned view.
+        let streams_ref: *const Mutex<StreamSet> = &self.used_streams;
+        // SAFETY: `self` is borrowed for the lifetime of the returned view.
         unsafe { GpuView::from_raw_parts(self.device_ptr(), self.len, streams_ref) }
     }
 }
@@ -224,7 +304,7 @@ impl<T: Pod> Drop for RegisteredHostSlice<'_, T> {
 pub struct CoherentHostSlice<'a, T: Pod> {
     dptr: CUdeviceptr,
     len: usize,
-    used_streams: Box<Mutex<StreamSet>>,
+    used_streams: Mutex<StreamSet>,
     _borrow: PhantomData<&'a [T]>,
 }
 
@@ -241,8 +321,8 @@ impl<'a, T: Pod> CoherentHostSlice<'a, T> {
     /// Borrow an immutable [`GpuView`] over the coherent host slice.
     #[inline]
     pub fn view(&self) -> GpuView<'_, T> {
-        let streams_ref: *const Mutex<StreamSet> = &*self.used_streams;
-        // SAFETY: `used_streams` is boxed and outlives the returned view.
+        let streams_ref: *const Mutex<StreamSet> = &self.used_streams;
+        // SAFETY: `self` is borrowed for the lifetime of the returned view.
         unsafe { GpuView::from_raw_parts(self.dptr, self.len, streams_ref) }
     }
 }
@@ -277,43 +357,30 @@ impl<'a, T: Pod> DeviceColumnSource<'a, T> {
         if slice.is_empty() {
             return Ok(Self::OwnedDevice(GpuVec::empty()));
         }
-        if mode == MemoryMode::ForceDiscreteCopy {
-            return Ok(Self::OwnedDevice(GpuVec::from_slice(slice)?));
-        }
-
-        match topology {
-            MemoryTopology::HardwareCoherentSystem => {
-                let addr = slice.as_ptr() as usize;
-                if addr % align_of::<T>() != 0 {
-                    return Ok(Self::OwnedDevice(GpuVec::from_slice(slice)?));
-                }
-                Ok(Self::CoherentHost(CoherentHostSlice {
-                    dptr: addr as CUdeviceptr,
-                    len: slice.len(),
-                    used_streams: Box::new(Mutex::new(StreamSet::default())),
-                    _borrow: PhantomData,
-                }))
+        let byte_len = std::mem::size_of_val(slice);
+        let addr = slice.as_ptr() as usize;
+        match select_ingestion_strategy(addr, byte_len, align_of::<T>(), topology, mode) {
+            IngestionStrategy::Coherent => Ok(Self::CoherentHost(CoherentHostSlice {
+                dptr: addr as CUdeviceptr,
+                len: slice.len(),
+                used_streams: Mutex::new(StreamSet::default()),
+                _borrow: PhantomData,
+            })),
+            IngestionStrategy::Register => {
+                Self::try_register_or_copy_with(slice, RegisteredHostSlice::new, GpuVec::from_slice)
             }
-            MemoryTopology::IntegratedZeroCopy => Self::try_register_or_copy(slice),
-            MemoryTopology::DiscretePcie => {
-                if mode == MemoryMode::PreferZeroCopy {
-                    Self::try_register_or_copy(slice)
-                } else {
-                    Ok(Self::OwnedDevice(GpuVec::from_slice(slice)?))
-                }
-            }
+            IngestionStrategy::DiscreteCopy => Ok(Self::OwnedDevice(GpuVec::from_slice(slice)?)),
         }
     }
 
-    fn try_register_or_copy(slice: &'a [T]) -> BoltResult<Self> {
-        match RegisteredHostSlice::new(slice) {
+    fn try_register_or_copy_with(
+        slice: &'a [T],
+        register_fn: impl FnOnce(&'a [T]) -> BoltResult<RegisteredHostSlice<'a, T>>,
+        copy_fn: impl FnOnce(&'a [T]) -> BoltResult<GpuVec<T>>,
+    ) -> BoltResult<Self> {
+        match register_fn(slice) {
             Ok(reg) => Ok(Self::RegisteredHost(reg)),
-            Err(BoltError::CudaWithCode { code, .. })
-                if code == CUDA_ERROR_NOT_SUPPORTED
-                    || code == CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED =>
-            {
-                Ok(Self::OwnedDevice(GpuVec::from_slice(slice)?))
-            }
+            Err(e) if is_registration_fallback_error(&e) => Ok(Self::OwnedDevice(copy_fn(slice)?)),
             Err(e) => Err(e),
         }
     }
@@ -399,5 +466,119 @@ mod tests {
         .expect("empty slice should not call driver");
         assert!(src.view().is_empty());
         assert_eq!(src.device_ptr(), 0);
+    }
+
+    #[test]
+    fn integrated_zero_copy_skips_small_slices_in_auto_mode() {
+        let ps = host_page_size();
+        assert_eq!(
+            select_ingestion_strategy(
+                0x1000,
+                ps / 2,
+                4,
+                MemoryTopology::IntegratedZeroCopy,
+                MemoryMode::Auto,
+            ),
+            IngestionStrategy::DiscreteCopy
+        );
+        assert_eq!(
+            select_ingestion_strategy(
+                0x1000,
+                ps,
+                4,
+                MemoryTopology::IntegratedZeroCopy,
+                MemoryMode::Auto,
+            ),
+            IngestionStrategy::Register
+        );
+        assert_eq!(
+            select_ingestion_strategy(
+                0x1000,
+                64,
+                4,
+                MemoryTopology::IntegratedZeroCopy,
+                MemoryMode::PreferZeroCopy,
+            ),
+            IngestionStrategy::Register
+        );
+        assert_eq!(
+            select_ingestion_strategy(
+                0x1000,
+                4096,
+                4,
+                MemoryTopology::HardwareCoherentSystem,
+                MemoryMode::ForceDiscreteCopy,
+            ),
+            IngestionStrategy::DiscreteCopy
+        );
+        assert_eq!(
+            select_ingestion_strategy(
+                0x1002,
+                4096,
+                4,
+                MemoryTopology::HardwareCoherentSystem,
+                MemoryMode::Auto,
+            ),
+            IngestionStrategy::DiscreteCopy
+        );
+        assert_eq!(
+            select_ingestion_strategy(
+                0x1000,
+                4096,
+                4,
+                MemoryTopology::DiscretePcie,
+                MemoryMode::Auto,
+            ),
+            IngestionStrategy::DiscreteCopy
+        );
+        assert_eq!(
+            select_ingestion_strategy(
+                0x1000,
+                4096,
+                4,
+                MemoryTopology::DiscretePcie,
+                MemoryMode::PreferZeroCopy,
+            ),
+            IngestionStrategy::Register
+        );
+    }
+
+    #[test]
+    fn try_register_or_copy_falls_back_on_712_and_801() {
+        let data = [1i32, 2, 3, 4];
+        for code in [
+            CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED,
+            CUDA_ERROR_NOT_SUPPORTED,
+        ] {
+            let mut copied = false;
+            let res = DeviceColumnSource::try_register_or_copy_with(
+                &data,
+                |_| {
+                    Err(BoltError::CudaWithCode {
+                        code,
+                        message: "simulated".into(),
+                    })
+                },
+                |_| {
+                    copied = true;
+                    Ok(GpuVec::empty())
+                },
+            )
+            .expect("fallback should succeed");
+            assert!(copied, "expected copy fallback for code {code}");
+            assert!(matches!(res, DeviceColumnSource::OwnedDevice(_)));
+        }
+
+        let err = DeviceColumnSource::try_register_or_copy_with(
+            &data,
+            |_| {
+                Err(BoltError::CudaWithCode {
+                    code: 1,
+                    message: "invalid value".into(),
+                })
+            },
+            |_| Ok(GpuVec::empty()),
+        );
+        assert!(err.is_err());
     }
 }
