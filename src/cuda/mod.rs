@@ -11,10 +11,14 @@ pub mod dictionary;
 pub mod dictionary_any;
 pub mod dictionary_i64;
 pub mod mem_pool;
+pub mod memory;
 pub mod smart_ptrs;
 pub mod stream_pool;
 
 pub use async_copy::{download_async, sync, upload_async, PinnedBuffer};
 pub use buffer::{primitive_to_gpu, GpuBuffer, PinnedHostBuffer};
 pub use cuda_sys::{CUdevice, CUdeviceptr, CUfunction, CUmodule, CUresult, CUstream, CudaContext};
+pub use memory::{
+    DeviceCapabilities, DeviceColumnSource, MemoryMode, MemoryTopology, RegisteredHostSlice,
+};
 pub use smart_ptrs::{GpuVec, GpuView, GpuViewMut};

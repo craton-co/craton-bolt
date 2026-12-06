@@ -711,10 +711,11 @@ impl CudaModule {
 
         if let Err(e) = cuda_sys::check(code) {
             let ptxas_msg = decode_log(&error_buf);
+            let ctx_info = jit_device_context_summary();
             let detail = if ptxas_msg.is_empty() {
-                inner_msg(&e)
+                format!("{} ({})", inner_msg(&e), ctx_info)
             } else {
-                format!("{}; ptxas log: {}", inner_msg(&e), ptxas_msg)
+                format!("{} ({}); ptxas log: {}", inner_msg(&e), ctx_info, ptxas_msg)
             };
             // Stage 5 (M3L5): preserve the raw `CUresult` integer from
             // the underlying `check()` call so downstream pattern-match
@@ -862,6 +863,18 @@ fn inner_code(e: &BoltError) -> Option<i32> {
 fn decode_log(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Format target `sm_XX` capability and CUDA driver version for JIT error messages.
+fn jit_device_context_summary() -> String {
+    let sm = cuda_sys::current_device()
+        .and_then(cuda_sys::device_compute_capability)
+        .map(|(maj, min)| format!("sm_{}{}", maj, min))
+        .unwrap_or_else(|_| "sm_unknown".to_string());
+    let drv = cuda_sys::driver_version()
+        .map(|v| format!("{v}"))
+        .unwrap_or_else(|_| "unknown".to_string());
+    format!("{sm}, driver={drv}")
 }
 
 // ---------------------------------------------------------------------------
