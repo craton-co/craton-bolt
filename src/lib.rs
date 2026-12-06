@@ -65,7 +65,7 @@ pub use error::{BoltError, BoltResult};
 /// query pipeline and the recommended subscriber-installation snippet.
 pub use ::tracing;
 
-pub use cuda::{GpuBuffer, GpuVec, GpuView, GpuViewMut};
+pub use cuda::{GpuBuffer, GpuVec, GpuView, GpuViewMut, MemoryMode, MemoryTopology};
 pub use exec::cancel::{CancelReason, CancellationToken};
 pub use exec::cost::{
     CostInputs, CostModel, DefaultCostModel, OperatorCost, OperatorKind, TierPolicy,

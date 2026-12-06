@@ -476,3 +476,38 @@ jobs:
           BOLT_BENCH_GPU=1 cargo test --no-default-features --features cudarc,substrait --test substrait_e2e -- --ignored --test-threads=1
         env:
           RUSTFLAGS: ""
+
+  arm64-check:
+    name: build & test (ubuntu-24.04-arm, cuda-stub)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: arm64-cargo-stable-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            arm64-cargo-stable-
+
+      - name: clippy (aarch64, strict)
+        run: cargo clippy --lib --tests --features cuda-stub,storage --no-default-features -- -D warnings
+
+      - name: cargo check --features cudarc (aarch64)
+        run: cargo check --lib --features cudarc --no-default-features
+        env:
+          RUSTFLAGS: ""
+
+      - name: cargo test (aarch64, lib + integration)
+        run: cargo test --lib --tests --features cuda-stub,storage --no-default-features

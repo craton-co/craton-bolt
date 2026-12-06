@@ -278,6 +278,28 @@ pub struct GpuView<'a, T: Pod> {
 }
 
 impl<'a, T: Pod> GpuView<'a, T> {
+    /// Construct a `GpuView` from a raw device pointer, element count, and
+    /// parent stream-set reference.
+    ///
+    /// # Safety
+    /// `ptr` must remain valid for `'a`, point to at least `len` elements of `T`
+    /// (unless `len == 0`), and `streams` must be null or point to a live
+    /// `Mutex<StreamSet>` whose owner outlives `'a` and fences all recorded
+    /// streams before releasing `ptr`.
+    #[inline]
+    pub(crate) unsafe fn from_raw_parts(
+        ptr: CUdeviceptr,
+        len: usize,
+        streams: StreamSetRef,
+    ) -> Self {
+        Self {
+            ptr,
+            len,
+            streams,
+            _marker: PhantomData,
+        }
+    }
+
     /// Number of `T` elements in the view.
     #[inline]
     pub fn len(&self) -> usize {

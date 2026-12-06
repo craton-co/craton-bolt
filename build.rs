@@ -68,32 +68,30 @@ fn main() {
     // malicious import libraries), so we do not attempt to sandbox or validate
     // it beyond the exists() gating below — securing the build environment is a
     // prerequisite, not something build.rs can enforce.
+    let target_os =
+        std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| std::env::consts::OS.to_string());
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH")
+        .unwrap_or_else(|_| std::env::consts::ARCH.to_string());
+
     if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
         let path = std::path::PathBuf::from(cuda_path);
-        if cfg!(target_os = "windows") {
+        if target_os == "windows" {
             let lib_path = path.join("lib").join("x64");
             if lib_path.exists() {
                 println!("cargo:rustc-link-search=native={}", lib_path.display());
                 cuda_lib_found = true;
             }
         } else {
-            let lib64_path = path.join("lib64");
-            let lib_path = path.join("lib");
-            if lib64_path.exists() {
-                println!("cargo:rustc-link-search=native={}", lib64_path.display());
-                cuda_lib_found = true;
-                let stubs_path = lib64_path.join("stubs");
-                if stubs_path.exists() {
-                    println!("cargo:rustc-link-search=native={}", stubs_path.display());
+            for candidate in cuda_lib_candidates(Some(&path), &target_arch) {
+                if candidate.exists() {
+                    println!("cargo:rustc-link-search=native={}", candidate.display());
+                    cuda_lib_found = true;
                 }
-            } else if lib_path.exists() {
-                println!("cargo:rustc-link-search=native={}", lib_path.display());
-                cuda_lib_found = true;
             }
         }
     } else {
         // Fallbacks if CUDA_PATH is not set.
-        if cfg!(target_os = "windows") {
+        if target_os == "windows" {
             // Check default installation directory structure.
             // On Windows, the standard path is C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\vX.Y\lib\x64.
             // Collect all matching entries and sort by version descending so the
@@ -134,20 +132,10 @@ fn main() {
                 }
             }
         } else {
-            // Standard Linux/macOS paths. Also search `stubs/` subdirectories
-            // because NVIDIA's toolkit ships libcuda.so there on installs
-            // without a real driver (common in CI / docs.rs builders).
-            for path in &[
-                "/usr/local/cuda/lib64",
-                "/usr/local/cuda/lib64/stubs",
-                "/usr/local/cuda/lib",
-                "/usr/lib/x86_64-linux-gnu",
-                "/usr/lib/x86_64-linux-gnu/stubs",
-                "/opt/cuda/lib64",
-                "/opt/cuda/lib64/stubs",
-            ] {
-                if std::path::Path::new(path).exists() {
-                    println!("cargo:rustc-link-search=native={}", path);
+            // Standard Linux/Unix paths (x86_64, SBSA server ARM64, L4T/Tegra).
+            for candidate in cuda_lib_candidates(None, &target_arch) {
+                if candidate.exists() {
+                    println!("cargo:rustc-link-search=native={}", candidate.display());
                     cuda_lib_found = true;
                 }
             }
@@ -281,4 +269,57 @@ fn emit_codegen_fingerprint() {
         "cargo:rustc-env=BOLT_CODEGEN_FINGERPRINT={:016x}{:016x}",
         hi, lo
     );
+}
+
+fn cuda_lib_candidates(
+    cuda_root: Option<&std::path::Path>,
+    target_arch: &str,
+) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    let mut paths = Vec::new();
+    let push_root = |paths: &mut Vec<PathBuf>, root: &std::path::Path| {
+        match target_arch {
+            "x86_64" => {
+                paths.push(root.join("targets/x86_64-linux/lib"));
+                paths.push(root.join("targets/x86_64-linux/lib/stubs"));
+            }
+            "aarch64" => {
+                // Grace Hopper / Grace Blackwell / DGX Spark (SBSA)
+                paths.push(root.join("targets/sbsa-linux/lib"));
+                paths.push(root.join("targets/sbsa-linux/lib/stubs"));
+                // Jetson Orin / Thor (L4T / JetPack)
+                paths.push(root.join("targets/aarch64-linux/lib"));
+                paths.push(root.join("targets/aarch64-linux/lib/stubs"));
+            }
+            _ => {}
+        }
+        paths.push(root.join("lib64"));
+        paths.push(root.join("lib64/stubs"));
+        paths.push(root.join("lib"));
+    };
+
+    if let Some(root) = cuda_root {
+        push_root(&mut paths, root);
+    } else {
+        push_root(&mut paths, std::path::Path::new("/usr/local/cuda"));
+        match target_arch {
+            "x86_64" => {
+                paths.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
+                paths.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/stubs"));
+            }
+            "aarch64" => {
+                // On Ubuntu L4T (JetPack), libcuda.so.1 lives inside tegra/.
+                paths.push(PathBuf::from("/usr/lib/aarch64-linux-gnu/tegra"));
+                paths.push(PathBuf::from("/usr/lib/aarch64-linux-gnu"));
+                paths.push(PathBuf::from("/usr/lib/aarch64-linux-gnu/stubs"));
+                paths.push(PathBuf::from("/usr/lib64"));
+            }
+            _ => {}
+        }
+        paths.push(PathBuf::from("/opt/cuda/lib64"));
+        paths.push(PathBuf::from("/opt/cuda/lib64/stubs"));
+    }
+
+    paths
 }

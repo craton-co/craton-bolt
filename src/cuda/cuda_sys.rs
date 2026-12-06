@@ -65,6 +65,34 @@ pub const CUDA_SUCCESS: CUresult = 0;
 /// whether to reclaim a block now or defer it. Mirrors the C enum value.
 pub const CUDA_ERROR_NOT_READY: CUresult = 600;
 
+/// `CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED` (712): returned by
+/// `cuMemHostRegister_v2` when the host memory range is already pinned/registered.
+pub const CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: CUresult = 712;
+
+/// `CUDA_ERROR_NOT_SUPPORTED` (801): returned by driver calls unsupported on the
+/// current device or OS configuration (e.g. `cuMemHostRegister_v2` on certain
+/// mmap/sub-sliced ranges).
+pub const CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
+
+/// `CU_DEVICE_ATTRIBUTE_INTEGRATED` (18): 1 if device is an integrated (shared-DRAM) GPU.
+pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: CUdevice_attribute = 18;
+/// `CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY` (19): 1 if device can map host memory.
+pub const CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY: CUdevice_attribute = 19;
+/// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR` (75).
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: CUdevice_attribute = 75;
+/// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR` (76).
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: CUdevice_attribute = 76;
+/// `CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS` (88): 1 if device can coherently access pageable memory.
+pub const CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS: CUdevice_attribute = 88;
+/// `CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES` (100): 1 if ATS / HMM shares host page tables.
+pub const CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES: CUdevice_attribute =
+    100;
+
+/// `cuMemHostRegister_v2` flags.
+pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
+pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
+pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x08;
+
 /// `CU_EVENT_DISABLE_TIMING`: create an event with timing data disabled.
 /// Cheaper to record and query than a default (timing-enabled) event, and the
 /// deferred-free pool never measures elapsed time — it only asks "is this
@@ -88,6 +116,7 @@ pub const CUDA_ERROR_STUB: CUresult = 100_000;
 #[cfg_attr(not(target_os = "windows"), link(name = "cuda"))]
 extern "C" {
     pub fn cuInit(flags: c_uint) -> CUresult;
+    pub fn cuDriverGetVersion(driver_version: *mut c_int) -> CUresult;
     pub fn cuDeviceGetCount(count: *mut c_int) -> CUresult;
     pub fn cuDeviceGet(device: *mut CUdevice, ordinal: c_int) -> CUresult;
     pub fn cuDeviceGetName(name: *mut c_char, len: c_int, dev: CUdevice) -> CUresult;
@@ -125,6 +154,13 @@ extern "C" {
     /// portable / write-combined pinned memory for async H2D/D2H DMA.
     pub fn cuMemHostAlloc(pp: *mut *mut c_void, bytesize: usize, flags: c_uint) -> CUresult;
     pub fn cuMemFreeHost(p: *mut c_void) -> CUresult;
+    pub fn cuMemHostRegister_v2(p: *mut c_void, bytesize: usize, flags: c_uint) -> CUresult;
+    pub fn cuMemHostUnregister(p: *mut c_void) -> CUresult;
+    pub fn cuMemHostGetDevicePointer_v2(
+        pdptr: *mut CUdeviceptr,
+        p: *mut c_void,
+        flags: c_uint,
+    ) -> CUresult;
     pub fn cuMemcpyHtoD_v2(dst: CUdeviceptr, src: *const c_void, bytes: usize) -> CUresult;
     pub fn cuMemcpyDtoH_v2(dst: *mut c_void, src: CUdeviceptr, bytes: usize) -> CUresult;
     /// Synchronous device-to-device copy. Added for the incremental
@@ -242,6 +278,9 @@ mod stubs {
     pub unsafe fn cuInit(_flags: c_uint) -> CUresult {
         CUDA_ERROR_STUB
     }
+    pub unsafe fn cuDriverGetVersion(_driver_version: *mut c_int) -> CUresult {
+        CUDA_ERROR_STUB
+    }
     pub unsafe fn cuDeviceGetCount(_count: *mut c_int) -> CUresult {
         CUDA_ERROR_STUB
     }
@@ -302,6 +341,23 @@ mod stubs {
         CUDA_ERROR_STUB
     }
     pub unsafe fn cuMemFreeHost(_p: *mut c_void) -> CUresult {
+        CUDA_ERROR_STUB
+    }
+    pub unsafe fn cuMemHostRegister_v2(
+        _p: *mut c_void,
+        _bytesize: usize,
+        _flags: c_uint,
+    ) -> CUresult {
+        CUDA_ERROR_STUB
+    }
+    pub unsafe fn cuMemHostUnregister(_p: *mut c_void) -> CUresult {
+        CUDA_ERROR_STUB
+    }
+    pub unsafe fn cuMemHostGetDevicePointer_v2(
+        _pdptr: *mut CUdeviceptr,
+        _p: *mut c_void,
+        _flags: c_uint,
+    ) -> CUresult {
         CUDA_ERROR_STUB
     }
     pub unsafe fn cuMemcpyHtoD_v2(
@@ -595,6 +651,87 @@ pub fn device_get(ordinal: i32) -> BoltResult<CUdevice> {
     let mut dev: CUdevice = 0;
     check(unsafe { cuDeviceGet(&mut dev, ordinal as c_int) })?;
     Ok(dev)
+}
+
+/// Return the CUDA driver version as `major * 1000 + minor * 10` (e.g. `12060` for 12.6).
+pub fn driver_version() -> BoltResult<i32> {
+    let mut ver: c_int = 0;
+    check(unsafe { cuDriverGetVersion(&mut ver) })?;
+    Ok(ver as i32)
+}
+
+/// Query a single `CUdevice_attribute` for `dev`.
+pub fn device_attribute(dev: CUdevice, attrib: CUdevice_attribute) -> BoltResult<i32> {
+    let mut val: c_int = 0;
+    check(unsafe { cuDeviceGetAttribute(&mut val, attrib, dev) })?;
+    Ok(val as i32)
+}
+
+/// Return `(major, minor)` compute capability for `dev`.
+pub fn device_compute_capability(dev: CUdevice) -> BoltResult<(i32, i32)> {
+    let major = device_attribute(dev, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+    let minor = device_attribute(dev, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+    Ok((major, minor))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PAGE_SIZE_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Return the OS page size in bytes (cached via `OnceLock`).
+///
+/// Never hardcodes `4096` on Unix, so 64 KB ARM64 kernels (`GH200`, `GB200`,
+/// `DGX Spark`, `Jetson Thor`) align host registrations accurately.
+pub fn host_page_size() -> usize {
+    #[cfg(test)]
+    if let Some(override_ps) = TEST_PAGE_SIZE_OVERRIDE.with(|c| c.get()) {
+        return override_ps;
+    }
+
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            assert!(
+                ps > 0 && (ps as usize).is_power_of_two(),
+                "invalid OS page size: {ps}"
+            );
+            ps as usize
+        }
+        #[cfg(not(unix))]
+        {
+            4096
+        }
+    })
+}
+
+/// Align `addr` down to a power-of-two `align` boundary.
+#[inline]
+pub const fn align_down(addr: usize, align: usize) -> usize {
+    addr & !(align - 1)
+}
+
+/// Align `len` up to a power-of-two `align` boundary.
+#[inline]
+pub const fn align_up(len: usize, align: usize) -> usize {
+    (len + align - 1) & !(align - 1)
+}
+
+/// Page-align `[addr, addr + byte_len)` to `page_size` boundaries.
+///
+/// Returns `(aligned_addr, aligned_len, offset_from_aligned)`.
+#[inline]
+pub const fn align_host_range_to_page(
+    addr: usize,
+    byte_len: usize,
+    page_size: usize,
+) -> (usize, usize, usize) {
+    let aligned_addr = align_down(addr, page_size);
+    let offset = addr - aligned_addr;
+    let aligned_len = align_up(offset + byte_len, page_size);
+    (aligned_addr, aligned_len, offset)
 }
 
 /// Total global memory available on `dev`, in bytes. Wraps
@@ -1152,6 +1289,38 @@ pub unsafe fn mem_free_host(p: *mut c_void) -> BoltResult<()> {
     // free targets the context that registered them.
     ensure_ctx_current()?;
     check(cuMemFreeHost(p))
+}
+
+/// Page-lock an existing host memory range via `cuMemHostRegister_v2`.
+///
+/// # Safety
+/// `[p, p + bytesize)` must be valid, page-aligned to [`host_page_size`], and
+/// remain mapped until [`mem_host_unregister`] is called.
+pub unsafe fn mem_host_register(p: *mut c_void, bytesize: usize, flags: c_uint) -> BoltResult<()> {
+    ensure_ctx_current()?;
+    check(cuMemHostRegister_v2(p, bytesize, flags))
+}
+
+/// Unregister a host memory range previously registered with [`mem_host_register`].
+///
+/// # Safety
+/// `p` must be the exact base pointer passed to [`mem_host_register`], and all
+/// GPU work referencing it must have completed.
+pub unsafe fn mem_host_unregister(p: *mut c_void) -> BoltResult<()> {
+    ensure_ctx_current()?;
+    check(cuMemHostUnregister(p))
+}
+
+/// Query the device-accessible pointer for a `DEVICEMAP`-registered host pointer.
+///
+/// # Safety
+/// `p` must be registered with `CU_MEMHOSTREGISTER_DEVICEMAP` or allocated with
+/// `CU_MEMHOSTALLOC_DEVICEMAP`.
+pub unsafe fn mem_host_get_device_pointer(p: *mut c_void) -> BoltResult<CUdeviceptr> {
+    ensure_ctx_current()?;
+    let mut dptr: CUdeviceptr = 0;
+    check(cuMemHostGetDevicePointer_v2(&mut dptr, p, 0))?;
+    Ok(dptr)
 }
 
 /// Synchronously set `count` bytes at device pointer `ptr` to the byte `value`.
@@ -1760,5 +1929,32 @@ mod tests {
         stream.synchronize().expect("sync after D2H");
 
         assert_eq!(host_in.as_slice(), host_out.as_slice());
+    }
+
+    #[test]
+    fn host_page_size_is_valid_power_of_two() {
+        let ps = host_page_size();
+        assert!(ps >= 4096 && ps.is_power_of_two(), "page size = {ps}");
+    }
+
+    #[test]
+    fn page_alignment_64k_simulation() {
+        TEST_PAGE_SIZE_OVERRIDE.with(|c| c.set(Some(65536)));
+        assert_eq!(host_page_size(), 65536);
+
+        let ps = host_page_size();
+        // Unaligned host slice inside a 64K page
+        let (aligned_addr, aligned_len, offset) = align_host_range_to_page(0x10_0040, 128, ps);
+        assert_eq!(aligned_addr, 0x10_0000);
+        assert_eq!(offset, 0x40);
+        assert_eq!(aligned_len, 65536);
+
+        // Slice straddling a 64K page boundary
+        let (aligned_addr2, aligned_len2, offset2) = align_host_range_to_page(0x10_FFF0, 64, ps);
+        assert_eq!(aligned_addr2, 0x10_0000);
+        assert_eq!(offset2, 0xFFF0);
+        assert_eq!(aligned_len2, 2 * 65536);
+
+        TEST_PAGE_SIZE_OVERRIDE.with(|c| c.set(None));
     }
 }
