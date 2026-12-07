@@ -2220,7 +2220,11 @@ impl Engine {
         self.bump_table_full_replace(&name, &batch);
         let table_rev = self.host_revisions[&name].table_revision;
         // Build a GPU-resident copy so execution can query in place.
-        let mut gpu_table = crate::exec::gpu_table::GpuTable::from_record_batch(&batch)?;
+        let mut gpu_table = crate::exec::gpu_table::GpuTable::from_record_batch_with_memory(
+            &batch,
+            self.device_capabilities.topology,
+            self.memory_mode,
+        )?;
         gpu_table.last_uploaded_revision = table_rev;
         for col in gpu_table.columns.iter_mut() {
             col.host_revision = table_rev;
@@ -2580,7 +2584,11 @@ impl Engine {
         // Extended columns are stored in the form the executors run on.
         let (batch, staged) = self.extended.get_mut().ingest(&name, &batch, false)?;
         // Build the new GPU table first (upload may fail).
-        let mut new_gpu_table = crate::exec::gpu_table::GpuTable::from_record_batch(&batch)?;
+        let mut new_gpu_table = crate::exec::gpu_table::GpuTable::from_record_batch_with_memory(
+            &batch,
+            self.device_capabilities.topology,
+            self.memory_mode,
+        )?;
         let base_schema = arrow_schema_to_plan_schema(batch.schema().as_ref())?;
         // Re-register the dictionaries for the new batch. This is the LAST
         // fallible step, and it is itself transactional w.r.t. the old dicts:
@@ -2852,7 +2860,11 @@ impl Engine {
             Some(existing) => self.incremental_rebuild(existing, &concatenated, host.as_ref())?,
             None => {
                 // Slot absent or dirty (None): full upload.
-                let mut full = crate::exec::gpu_table::GpuTable::from_record_batch(&concatenated)?;
+                let mut full = crate::exec::gpu_table::GpuTable::from_record_batch_with_memory(
+                    &concatenated,
+                    self.device_capabilities.topology,
+                    self.memory_mode,
+                )?;
                 if let Some(h) = host.as_ref() {
                     full.last_uploaded_revision = h.table_revision;
                     for col in full.columns.iter_mut() {
@@ -2915,7 +2927,11 @@ impl Engine {
         let host = match host {
             Some(h) => h,
             None => {
-                let table = crate::exec::gpu_table::GpuTable::from_record_batch(concatenated)?;
+                let table = crate::exec::gpu_table::GpuTable::from_record_batch_with_memory(
+                    concatenated,
+                    self.device_capabilities.topology,
+                    self.memory_mode,
+                )?;
                 #[cfg(test)]
                 self.gpu_table_load_count
                     .fetch_add(table.columns.len(), std::sync::atomic::Ordering::SeqCst);
@@ -2957,7 +2973,10 @@ impl Engine {
                     // (n_rows grew), try the prefix-preserving path; else
                     // fall through to a full re-upload.
                     let prev_rows = column_storage_rows(&prev.data);
-                    if prev_rows > 0 && prev_rows < n_rows_total {
+                    let prefer_zero_copy_rebind = self.device_capabilities.topology
+                        == crate::cuda::MemoryTopology::HardwareCoherentSystem
+                        && self.memory_mode != crate::cuda::MemoryMode::ForceDiscreteCopy;
+                    if !prefer_zero_copy_rebind && prev_rows > 0 && prev_rows < n_rows_total {
                         match try_extend_column(prev, concatenated, idx, n_rows_total) {
                             Ok(Some(mut extended)) => {
                                 extended.host_revision = host_col_rev;
@@ -2968,12 +2987,13 @@ impl Engine {
                             }
                             Ok(None) => {
                                 // Variant not extensible — full re-upload.
-                                let mut fresh =
-                                    crate::exec::gpu_table::GpuTable::upload_column_from_batch(
-                                        concatenated,
-                                        field,
-                                        idx,
-                                    )?;
+                                let mut fresh = crate::exec::gpu_table::GpuTable::upload_column_from_batch_with_memory(
+                                    concatenated,
+                                    field,
+                                    idx,
+                                    self.device_capabilities.topology,
+                                    self.memory_mode,
+                                )?;
                                 fresh.host_revision = host_col_rev;
                                 #[cfg(test)]
                                 self.gpu_table_load_count
@@ -2984,13 +3004,16 @@ impl Engine {
                         }
                     } else {
                         // Either previous column was empty / replaced (not
-                        // an append) — full re-upload.
+                        // an append) or coherent zero-copy rebinds in place.
                         drop(prev);
-                        let mut fresh = crate::exec::gpu_table::GpuTable::upload_column_from_batch(
-                            concatenated,
-                            field,
-                            idx,
-                        )?;
+                        let mut fresh =
+                            crate::exec::gpu_table::GpuTable::upload_column_from_batch_with_memory(
+                                concatenated,
+                                field,
+                                idx,
+                                self.device_capabilities.topology,
+                                self.memory_mode,
+                            )?;
                         fresh.host_revision = host_col_rev;
                         #[cfg(test)]
                         self.gpu_table_load_count
@@ -3000,11 +3023,14 @@ impl Engine {
                 }
                 None => {
                     // Column not in the previous cache — full upload.
-                    let mut fresh = crate::exec::gpu_table::GpuTable::upload_column_from_batch(
-                        concatenated,
-                        field,
-                        idx,
-                    )?;
+                    let mut fresh =
+                        crate::exec::gpu_table::GpuTable::upload_column_from_batch_with_memory(
+                            concatenated,
+                            field,
+                            idx,
+                            self.device_capabilities.topology,
+                            self.memory_mode,
+                        )?;
                     fresh.host_revision = host_col_rev;
                     #[cfg(test)]
                     self.gpu_table_load_count
