@@ -147,6 +147,18 @@ pub(crate) unsafe fn tag_stream_set(cell: StreamSetRef, stream: CUstream) {
     (*cell).lock().insert(stream);
 }
 
+enum BufferBacking {
+    /// Device pool allocation (`alloc_bytes == 0` when empty).
+    DevicePool,
+    /// Hardware-coherent host memory (`_keep_alive` keeps the Arrow buffer alive).
+    CoherentHost { _keep_alive: arrow_buffer::Buffer },
+    /// Page-locked and device-mapped host memory (`cuMemHostRegister_v2`).
+    RegisteredHost {
+        aligned_ptr: *mut libc::c_void,
+        _keep_alive: arrow_buffer::Buffer,
+    },
+}
+
 /// Raw, untyped GPU memory region. Arrow-aligned. Owns the allocation.
 ///
 /// This is a low-level primitive. `GpuVec<T>` (Step 3) is the typed,
@@ -160,6 +172,8 @@ pub struct GpuBuffer<T: Pod> {
     /// Rounded-up byte size we actually own. Needed so `Drop` returns the
     /// block to the correct pool bucket.
     alloc_bytes: usize,
+    /// Backing storage kind (pooled device memory vs. zero-copy host memory).
+    backing: BufferBacking,
     /// The set of streams this buffer has been enqueued on (via
     /// [`mark_stream_use`](GpuBuffer::mark_stream_use)). Empty if the buffer
     /// has only ever been touched synchronously, in which case `Drop` skips
@@ -207,6 +221,7 @@ impl<T: Pod> GpuBuffer<T> {
             len: 0,
             capacity: 0,
             alloc_bytes: 0,
+            backing: BufferBacking::DevicePool,
             used_streams: Mutex::new(StreamSet::default()),
             _t: PhantomData,
         }
@@ -251,6 +266,7 @@ impl<T: Pod> GpuBuffer<T> {
             len: 0,
             capacity,
             alloc_bytes,
+            backing: BufferBacking::DevicePool,
             used_streams: Mutex::new(StreamSet::default()),
             _t: PhantomData,
         })
@@ -530,8 +546,69 @@ impl<T: Pod> GpuBuffer<T> {
             len: 0,
             capacity: 0,
             alloc_bytes,
+            backing: BufferBacking::DevicePool,
             used_streams: Mutex::new(StreamSet::default()),
             _t: PhantomData,
+        }
+    }
+
+    /// Whether this buffer is backed by read-only zero-copy host memory.
+    #[inline]
+    pub(crate) fn is_read_only(&self) -> bool {
+        !matches!(self.backing, BufferBacking::DevicePool)
+    }
+
+    /// Expose an Arrow-backed host slice to CUDA using `topology` and `mode`.
+    pub(crate) fn from_arrow_slice(
+        keep_alive: &arrow_buffer::Buffer,
+        slice: &[T],
+        topology: crate::cuda::MemoryTopology,
+        mode: crate::cuda::MemoryMode,
+    ) -> BoltResult<Self> {
+        if slice.is_empty() {
+            return Ok(Self::empty());
+        }
+        let byte_len = std::mem::size_of_val(slice);
+        let addr = slice.as_ptr() as usize;
+        match crate::cuda::memory::select_ingestion_strategy(
+            addr,
+            byte_len,
+            std::mem::align_of::<T>(),
+            topology,
+            mode,
+        ) {
+            crate::cuda::memory::IngestionStrategy::Coherent => Ok(Self {
+                ptr: addr as CUdeviceptr,
+                len: slice.len(),
+                capacity: slice.len(),
+                alloc_bytes: 0,
+                backing: BufferBacking::CoherentHost {
+                    _keep_alive: keep_alive.clone(),
+                },
+                used_streams: Mutex::new(StreamSet::default()),
+                _t: PhantomData,
+            }),
+            crate::cuda::memory::IngestionStrategy::Register => {
+                match unsafe { crate::cuda::memory::register_host_range(addr, byte_len) } {
+                    Ok((aligned_ptr, aligned_dptr, offset)) => Ok(Self {
+                        ptr: aligned_dptr + offset as u64,
+                        len: slice.len(),
+                        capacity: slice.len(),
+                        alloc_bytes: 0,
+                        backing: BufferBacking::RegisteredHost {
+                            aligned_ptr,
+                            _keep_alive: keep_alive.clone(),
+                        },
+                        used_streams: Mutex::new(StreamSet::default()),
+                        _t: PhantomData,
+                    }),
+                    Err(e) if crate::cuda::memory::is_registration_fallback_error(&e) => {
+                        Self::from_slice(slice)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            crate::cuda::memory::IngestionStrategy::DiscreteCopy => Self::from_slice(slice),
         }
     }
 
@@ -607,6 +684,11 @@ impl<T: Pod> GpuBuffer<T> {
     // outer fn `unsafe` would be a major API break for no real safety win.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn copy_from_async(&mut self, src: &[T], stream: CUstream) -> BoltResult<()> {
+        if self.is_read_only() {
+            return Err(BoltError::Memory(
+                "cannot copy into read-only zero-copy GpuBuffer".into(),
+            ));
+        }
         let _span = tracing::info_span!(
             "transfer",
             direction = "h2d",
@@ -1257,40 +1339,34 @@ impl<T: Pod> Drop for GpuBuffer<T> {
         if self.ptr == 0 {
             return;
         }
-        // `Drop` runs with exclusive ownership of `self`, so no other
-        // `&self` method (which is what locks the set in `mark_stream_use`)
-        // can be executing concurrently — the lock is therefore uncontended
-        // here. We still take it through the `Mutex` (finding P1) so the
-        // access is synchronized at the type level rather than relying on
-        // that ownership argument. `parking_lot` returns the guard directly
-        // (no poisoning), and the reclaim call below borrows the set but
-        // never re-enters the lock, so there is no deadlock.
         let streams = self.used_streams.lock();
-        if streams.is_empty() {
-            drop(streams);
-            // Fast path: the buffer was never enqueued on any stream (only
-            // ever touched synchronously, if at all), so nothing can still be
-            // referencing it. Return it to the pool directly with no fence and
-            // no event bookkeeping. The pool's `drain` (run on process
-            // shutdown via `Drop` on the static) eventually hands it back to
-            // `cuMemFree_v2` — via the cudarc backend under `--features
-            // cudarc`, or the hand-rolled FFI otherwise; the call site is
-            // backend-agnostic because the pool stores raw `CUdeviceptr`s.
-            crate::cuda::mem_pool::POOL.free(self.ptr, self.alloc_bytes);
-            return;
+        match &self.backing {
+            BufferBacking::DevicePool => {
+                if streams.is_empty() {
+                    drop(streams);
+                    crate::cuda::mem_pool::POOL.free(self.ptr, self.alloc_bytes);
+                    return;
+                }
+                let reclaim = current_drop_reclaim();
+                reclaim(self.ptr, self.alloc_bytes, &streams);
+                drop(streams);
+            }
+            BufferBacking::CoherentHost { .. } => {
+                if !streams.is_empty() {
+                    fence_all_streams(&streams, current_drop_fence());
+                }
+            }
+            BufferBacking::RegisteredHost { aligned_ptr, .. } => {
+                if !streams.is_empty() {
+                    fence_all_streams(&streams, current_drop_fence());
+                }
+                let aligned_ptr = *aligned_ptr;
+                drop(streams);
+                if let Err(e) = unsafe { cuda_sys::mem_host_unregister(aligned_ptr) } {
+                    log::warn!("craton-bolt: cuMemHostUnregister failed on drop: {e}");
+                }
+            }
         }
-        // At least one stream touched this block. Reclaim it safely WITHOUT a
-        // synchronous blanket stall on the common path: record a CUDA event on
-        // each recorded stream and either free inline (all events already
-        // complete) or defer the free until they do. A block can re-enter the
-        // allocatable pool ONLY after every recorded stream drains past its
-        // event — the same no-premature-reuse guarantee the old blanket sync
-        // gave, minus the stall. See [`real_drop_reclaim`] for the full safety
-        // argument and the blanket-sync fallback used when events are
-        // unavailable (cuda-stub) or event create/record fails.
-        let reclaim = current_drop_reclaim();
-        reclaim(self.ptr, self.alloc_bytes, &streams);
-        drop(streams);
     }
 }
 
@@ -1309,6 +1385,24 @@ where
     P::Native: Pod,
 {
     GpuBuffer::<P::Native>::from_slice(arr.values().as_ref())
+}
+
+/// Expose an Arrow primitive array's value buffer to CUDA according to `topology` and `mode`.
+pub(crate) fn primitive_to_gpu_with_memory<P>(
+    arr: &arrow_array::PrimitiveArray<P>,
+    topology: crate::cuda::MemoryTopology,
+    mode: crate::cuda::MemoryMode,
+) -> BoltResult<GpuBuffer<P::Native>>
+where
+    P: arrow_array::types::ArrowPrimitiveType,
+    P::Native: Pod,
+{
+    GpuBuffer::<P::Native>::from_arrow_slice(
+        arr.values().inner(),
+        arr.values().as_ref(),
+        topology,
+        mode,
+    )
 }
 
 // PinnedHostBuffer<T>
@@ -2496,5 +2590,45 @@ mod stream_set_tests {
             record_defer_events(&set).is_none(),
             "no driver/events available -> must fall back, never a partial set"
         );
+    }
+
+    #[test]
+    fn coherent_arrow_buffer_is_read_only_and_fences_on_drop() {
+        let arrow_buf = arrow_buffer::Buffer::from_slice_ref([10i32, 20, 30, 40]);
+        let slice: &[i32] = bytemuck::cast_slice(arrow_buf.as_slice());
+        let mut gpu = GpuBuffer::from_arrow_slice(
+            &arrow_buf,
+            slice,
+            crate::cuda::MemoryTopology::HardwareCoherentSystem,
+            crate::cuda::MemoryMode::Auto,
+        )
+        .expect("coherent Arrow buffer should not hit driver");
+        assert!(gpu.is_read_only());
+        assert_eq!(gpu.device_ptr(), slice.as_ptr() as usize as CUdeviceptr);
+        assert_eq!(gpu.len(), 4);
+        assert!(gpu.copy_from_async(slice, std::ptr::null_mut()).is_err());
+
+        FENCED.with(|f| f.borrow_mut().clear());
+        gpu.mark_stream_use(fake_stream(0xA));
+        drop_fence_with(recording_fence, || {
+            drop(gpu);
+        });
+        FENCED.with(|f| assert_eq!(*f.borrow(), vec![fake_stream(0xA)]));
+    }
+
+    #[test]
+    #[should_panic(expected = "read-only zero-copy")]
+    fn coherent_gpu_vec_rejects_view_mut() {
+        let arrow_buf = arrow_buffer::Buffer::from_slice_ref([1i64, 2, 3]);
+        let slice: &[i64] = bytemuck::cast_slice(arrow_buf.as_slice());
+        let buf = GpuBuffer::from_arrow_slice(
+            &arrow_buf,
+            slice,
+            crate::cuda::MemoryTopology::HardwareCoherentSystem,
+            crate::cuda::MemoryMode::Auto,
+        )
+        .unwrap();
+        let mut vec = crate::cuda::GpuVec::from_buffer(buf);
+        let _ = vec.view_mut();
     }
 }

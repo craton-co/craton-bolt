@@ -192,6 +192,10 @@ impl<T: Pod> GpuVec<T> {
     /// stream with [`GpuViewMut::mark_launch_use`].
     #[inline]
     pub fn view_mut(&mut self) -> GpuViewMut<'_, T> {
+        assert!(
+            !self.buffer.is_read_only(),
+            "cannot mutably borrow read-only zero-copy GpuVec"
+        );
         GpuViewMut {
             ptr: self.buffer.device_ptr(),
             len: self.buffer.len(),
