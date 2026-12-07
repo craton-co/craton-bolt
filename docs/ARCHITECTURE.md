@@ -237,6 +237,7 @@ Generated from each file's `//!` summary line by `tests/doc_consistency_test.rs`
 | `src/cuda/dictionary_any.rs` | Unified wrapper over the i32- and i64-indexed dictionary variants. |
 | `src/cuda/dictionary_i64.rs` | Host-side string dictionary paired with on-device **i64** indices. |
 | `src/cuda/mem_pool.rs` | Process-wide device-memory pool / arena allocator. |
+| `src/cuda/memory.rs` | Capability-driven CUDA memory topology detection and zero-copy host ingestion. |
 | `src/cuda/mod.rs` | CUDA layer: raw driver bindings plus higher-level RAII wrappers. |
 | `src/cuda/smart_ptrs.rs` | Lifetime-tracked typed handles to GPU memory ("CUDA-Oxide"). |
 | `src/cuda/stream_pool.rs` | Process-global pool of owned CUDA streams. |

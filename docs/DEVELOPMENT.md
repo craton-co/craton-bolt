@@ -90,6 +90,7 @@ Generated from `.github/workflows/*.yml` by `tests/doc_consistency_test.rs`
 | `ci.yml` | push, pull_request, schedule, workflow_dispatch | `cargo-deny` | cargo deny (advisories + licenses + bans) | `ubuntu-latest` |
 | `ci.yml` | push, pull_request, schedule, workflow_dispatch | `cargo-deny-all-features` | cargo deny (all-features, blocking) | `ubuntu-latest` |
 | `ci.yml` | push, pull_request, schedule, workflow_dispatch | `gpu-integration` | gpu integration (self-hosted NVIDIA GPU) | `[self-hosted, gpu]` |
+| `ci.yml` | push, pull_request, schedule, workflow_dispatch | `arm64-check` | build & test (ubuntu-24.04-arm, cuda-stub) | `ubuntu-24.04-arm` |
 | `dco.yml` | pull_request | `dco-check` | DCO Sign-off Check | `ubuntu-latest` |
 | `release.yml` | push | `release` | release (publish to crates.io and GitHub Releases) | `ubuntu-latest` |
 <!-- ci-matrix:end -->
