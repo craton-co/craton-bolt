@@ -1,4 +1,4 @@
-﻿pub mod craton_bolt
+pub mod craton_bolt
 pub use craton_bolt::tracing
 pub mod craton_bolt::cuda
 pub mod craton_bolt::cuda::async_copy
@@ -79,14 +79,28 @@ pub fn craton_bolt::cuda::cuda_sys::CudaContext::set_current(&self) -> craton_bo
 impl core::marker::Send for craton_bolt::cuda::cuda_sys::CudaContext
 impl core::ops::drop::Drop for craton_bolt::cuda::cuda_sys::CudaContext
 pub fn craton_bolt::cuda::cuda_sys::CudaContext::drop(&mut self)
+pub const craton_bolt::cuda::cuda_sys::CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: craton_bolt::cuda::cuda_sys::CUresult
 pub const craton_bolt::cuda::cuda_sys::CUDA_ERROR_NOT_READY: craton_bolt::cuda::cuda_sys::CUresult
+pub const craton_bolt::cuda::cuda_sys::CUDA_ERROR_NOT_SUPPORTED: craton_bolt::cuda::cuda_sys::CUresult
 pub const craton_bolt::cuda::cuda_sys::CUDA_ERROR_STUB: craton_bolt::cuda::cuda_sys::CUresult
 pub const craton_bolt::cuda::cuda_sys::CUDA_SUCCESS: craton_bolt::cuda::cuda_sys::CUresult
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_INTEGRATED: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES: craton_bolt::cuda::cuda_sys::CUdevice_attribute
 pub const craton_bolt::cuda::cuda_sys::CU_EVENT_DISABLE_TIMING: core::ffi::primitives::c_uint
 pub const craton_bolt::cuda::cuda_sys::CU_MEMHOSTALLOC_DEVICEMAP: core::ffi::primitives::c_uint
 pub const craton_bolt::cuda::cuda_sys::CU_MEMHOSTALLOC_PORTABLE: core::ffi::primitives::c_uint
 pub const craton_bolt::cuda::cuda_sys::CU_MEMHOSTALLOC_WRITECOMBINED: core::ffi::primitives::c_uint
+pub const craton_bolt::cuda::cuda_sys::CU_MEMHOSTREGISTER_DEVICEMAP: core::ffi::primitives::c_uint
+pub const craton_bolt::cuda::cuda_sys::CU_MEMHOSTREGISTER_PORTABLE: core::ffi::primitives::c_uint
+pub const craton_bolt::cuda::cuda_sys::CU_MEMHOSTREGISTER_READ_ONLY: core::ffi::primitives::c_uint
 pub const craton_bolt::cuda::cuda_sys::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: u32
+pub const fn craton_bolt::cuda::cuda_sys::align_down(usize, usize) -> usize
+pub const fn craton_bolt::cuda::cuda_sys::align_host_range_to_page(usize, usize, usize) -> (usize, usize, usize)
+pub const fn craton_bolt::cuda::cuda_sys::align_up(usize, usize) -> usize
 pub fn craton_bolt::cuda::cuda_sys::check(craton_bolt::cuda::cuda_sys::CUresult) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::cuda_sys::ctx_get_current() -> craton_bolt::BoltResult<core::option::Option<craton_bolt::cuda::cuda_sys::CUcontext>>
 pub unsafe fn craton_bolt::cuda::cuda_sys::ctx_set_current(craton_bolt::cuda::cuda_sys::CUcontext) -> craton_bolt::BoltResult<()>
@@ -101,6 +115,7 @@ pub unsafe fn craton_bolt::cuda::cuda_sys::cuDeviceGetAttribute(*mut core::ffi::
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuDeviceGetCount(*mut core::ffi::primitives::c_int) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuDeviceGetName(*mut core::ffi::primitives::c_char, core::ffi::primitives::c_int, craton_bolt::cuda::cuda_sys::CUdevice) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuDeviceTotalMem_v2(*mut usize, craton_bolt::cuda::cuda_sys::CUdevice) -> craton_bolt::cuda::cuda_sys::CUresult
+pub unsafe fn craton_bolt::cuda::cuda_sys::cuDriverGetVersion(*mut core::ffi::primitives::c_int) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuEventCreate(*mut craton_bolt::cuda::cuda_sys::CUevent, core::ffi::primitives::c_uint) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuEventDestroy_v2(craton_bolt::cuda::cuda_sys::CUevent) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuEventQuery(craton_bolt::cuda::cuda_sys::CUevent) -> craton_bolt::cuda::cuda_sys::CUresult
@@ -120,6 +135,9 @@ pub unsafe fn craton_bolt::cuda::cuda_sys::cuMemFreeHost(*mut core::ffi::c_void)
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuMemFree_v2(craton_bolt::cuda::cuda_sys::CUdeviceptr) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuMemGetInfo_v2(*mut usize, *mut usize) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuMemHostAlloc(*mut *mut core::ffi::c_void, usize, core::ffi::primitives::c_uint) -> craton_bolt::cuda::cuda_sys::CUresult
+pub unsafe fn craton_bolt::cuda::cuda_sys::cuMemHostGetDevicePointer_v2(*mut craton_bolt::cuda::cuda_sys::CUdeviceptr, *mut core::ffi::c_void, core::ffi::primitives::c_uint) -> craton_bolt::cuda::cuda_sys::CUresult
+pub unsafe fn craton_bolt::cuda::cuda_sys::cuMemHostRegister_v2(*mut core::ffi::c_void, usize, core::ffi::primitives::c_uint) -> craton_bolt::cuda::cuda_sys::CUresult
+pub unsafe fn craton_bolt::cuda::cuda_sys::cuMemHostUnregister(*mut core::ffi::c_void) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuMemcpyDtoD_v2(craton_bolt::cuda::cuda_sys::CUdeviceptr, craton_bolt::cuda::cuda_sys::CUdeviceptr, usize) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuMemcpyDtoHAsync_v2(*mut core::ffi::c_void, craton_bolt::cuda::cuda_sys::CUdeviceptr, usize, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuMemcpyDtoH_v2(*mut core::ffi::c_void, craton_bolt::cuda::cuda_sys::CUdeviceptr, usize) -> craton_bolt::cuda::cuda_sys::CUresult
@@ -136,15 +154,19 @@ pub unsafe fn craton_bolt::cuda::cuda_sys::cuStreamCreate(*mut craton_bolt::cuda
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuStreamDestroy_v2(craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuStreamEndCapture(craton_bolt::cuda::cuda_sys::CUstream, *mut craton_bolt::cuda::cuda_sys::CUgraph) -> craton_bolt::cuda::cuda_sys::CUresult
 pub unsafe fn craton_bolt::cuda::cuda_sys::cuStreamSynchronize(craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::cuda::cuda_sys::CUresult
+pub fn craton_bolt::cuda::cuda_sys::device_attribute(craton_bolt::cuda::cuda_sys::CUdevice, craton_bolt::cuda::cuda_sys::CUdevice_attribute) -> craton_bolt::BoltResult<i32>
+pub fn craton_bolt::cuda::cuda_sys::device_compute_capability(craton_bolt::cuda::cuda_sys::CUdevice) -> craton_bolt::BoltResult<(i32, i32)>
 pub fn craton_bolt::cuda::cuda_sys::device_count() -> craton_bolt::BoltResult<i32>
 pub fn craton_bolt::cuda::cuda_sys::device_get(i32) -> craton_bolt::BoltResult<craton_bolt::cuda::cuda_sys::CUdevice>
 pub fn craton_bolt::cuda::cuda_sys::device_name(craton_bolt::cuda::cuda_sys::CUdevice) -> craton_bolt::BoltResult<alloc::string::String>
 pub fn craton_bolt::cuda::cuda_sys::device_total_mem(craton_bolt::cuda::cuda_sys::CUdevice) -> craton_bolt::BoltResult<usize>
+pub fn craton_bolt::cuda::cuda_sys::driver_version() -> craton_bolt::BoltResult<i32>
 pub fn craton_bolt::cuda::cuda_sys::event_create() -> craton_bolt::BoltResult<craton_bolt::cuda::cuda_sys::CUevent>
 pub unsafe fn craton_bolt::cuda::cuda_sys::event_destroy(craton_bolt::cuda::cuda_sys::CUevent) -> craton_bolt::BoltResult<()>
 pub unsafe fn craton_bolt::cuda::cuda_sys::event_query(craton_bolt::cuda::cuda_sys::CUevent) -> craton_bolt::BoltResult<bool>
 pub unsafe fn craton_bolt::cuda::cuda_sys::event_record(craton_bolt::cuda::cuda_sys::CUevent, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
 pub unsafe fn craton_bolt::cuda::cuda_sys::event_synchronize(craton_bolt::cuda::cuda_sys::CUevent) -> craton_bolt::BoltResult<()>
+pub fn craton_bolt::cuda::cuda_sys::host_page_size() -> usize
 pub fn craton_bolt::cuda::cuda_sys::init() -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::cuda_sys::mem_alloc(usize) -> craton_bolt::BoltResult<craton_bolt::cuda::cuda_sys::CUdeviceptr>
 pub unsafe fn craton_bolt::cuda::cuda_sys::mem_alloc_host(usize) -> craton_bolt::BoltResult<*mut core::ffi::c_void>
@@ -152,6 +174,9 @@ pub unsafe fn craton_bolt::cuda::cuda_sys::mem_free(craton_bolt::cuda::cuda_sys:
 pub unsafe fn craton_bolt::cuda::cuda_sys::mem_free_host(*mut core::ffi::c_void) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::cuda_sys::mem_get_info() -> craton_bolt::BoltResult<(usize, usize)>
 pub unsafe fn craton_bolt::cuda::cuda_sys::mem_host_alloc(usize, core::ffi::primitives::c_uint) -> craton_bolt::BoltResult<*mut core::ffi::c_void>
+pub unsafe fn craton_bolt::cuda::cuda_sys::mem_host_get_device_pointer(*mut core::ffi::c_void) -> craton_bolt::BoltResult<craton_bolt::cuda::cuda_sys::CUdeviceptr>
+pub unsafe fn craton_bolt::cuda::cuda_sys::mem_host_register(*mut core::ffi::c_void, usize, core::ffi::primitives::c_uint) -> craton_bolt::BoltResult<()>
+pub unsafe fn craton_bolt::cuda::cuda_sys::mem_host_unregister(*mut core::ffi::c_void) -> craton_bolt::BoltResult<()>
 pub unsafe fn craton_bolt::cuda::cuda_sys::memcpy_d2d<T>(craton_bolt::cuda::cuda_sys::CUdeviceptr, craton_bolt::cuda::cuda_sys::CUdeviceptr, usize) -> craton_bolt::BoltResult<()>
 pub unsafe fn craton_bolt::cuda::cuda_sys::memcpy_d2h<T>(*mut T, craton_bolt::cuda::cuda_sys::CUdeviceptr, usize) -> craton_bolt::BoltResult<()>
 pub unsafe fn craton_bolt::cuda::cuda_sys::memcpy_h2d<T>(craton_bolt::cuda::cuda_sys::CUdeviceptr, *const T, usize) -> craton_bolt::BoltResult<()>
@@ -237,6 +262,51 @@ pub fn craton_bolt::cuda::mem_pool::pool_register_owning_ctx(craton_bolt::cuda::
 pub fn craton_bolt::cuda::mem_pool::pool_stats() -> craton_bolt::cuda::mem_pool::PoolStats
 pub fn craton_bolt::cuda::mem_pool::pool_watcher_invalidate_ctx(craton_bolt::cuda::cuda_sys::CUcontext)
 pub fn craton_bolt::cuda::mem_pool::pool_watcher_retry_context_capture()
+pub mod craton_bolt::cuda::memory
+pub enum craton_bolt::cuda::memory::DeviceColumnSource<'a, T: bytemuck::pod::Pod>
+pub craton_bolt::cuda::memory::DeviceColumnSource::CoherentHost(craton_bolt::cuda::memory::CoherentHostSlice<'a, T>)
+pub craton_bolt::cuda::memory::DeviceColumnSource::OwnedDevice(craton_bolt::cuda::smart_ptrs::GpuVec<T>)
+pub craton_bolt::cuda::memory::DeviceColumnSource::RegisteredHost(craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>)
+impl<'a, T: bytemuck::pod::Pod> craton_bolt::cuda::memory::DeviceColumnSource<'a, T>
+pub fn craton_bolt::cuda::memory::DeviceColumnSource<'a, T>::device_ptr(&self) -> craton_bolt::cuda::cuda_sys::CUdeviceptr
+pub fn craton_bolt::cuda::memory::DeviceColumnSource<'a, T>::from_slice(&'a [T], craton_bolt::cuda::memory::MemoryTopology, craton_bolt::cuda::memory::MemoryMode) -> craton_bolt::BoltResult<Self>
+pub fn craton_bolt::cuda::memory::DeviceColumnSource<'a, T>::view(&self) -> craton_bolt::cuda::smart_ptrs::GpuView<'_, T>
+pub enum craton_bolt::cuda::memory::MemoryMode
+pub craton_bolt::cuda::memory::MemoryMode::Auto
+pub craton_bolt::cuda::memory::MemoryMode::ForceDiscreteCopy
+pub craton_bolt::cuda::memory::MemoryMode::PreferZeroCopy
+impl craton_bolt::cuda::memory::MemoryMode
+pub fn craton_bolt::cuda::memory::MemoryMode::from_env() -> Self
+pub fn craton_bolt::cuda::memory::MemoryMode::parse(&str) -> Self
+pub enum craton_bolt::cuda::memory::MemoryTopology
+pub craton_bolt::cuda::memory::MemoryTopology::DiscretePcie
+pub craton_bolt::cuda::memory::MemoryTopology::HardwareCoherentSystem
+pub craton_bolt::cuda::memory::MemoryTopology::IntegratedZeroCopy
+impl craton_bolt::cuda::memory::MemoryTopology
+pub fn craton_bolt::cuda::memory::MemoryTopology::detect(craton_bolt::cuda::cuda_sys::CUdevice) -> craton_bolt::BoltResult<Self>
+pub const fn craton_bolt::cuda::memory::MemoryTopology::from_attributes(bool, bool, bool, bool) -> Self
+pub struct craton_bolt::cuda::memory::CoherentHostSlice<'a, T: bytemuck::pod::Pod>
+impl<'a, T: bytemuck::pod::Pod> craton_bolt::cuda::memory::CoherentHostSlice<'a, T>
+pub fn craton_bolt::cuda::memory::CoherentHostSlice<'a, T>::device_ptr(&self) -> craton_bolt::cuda::cuda_sys::CUdeviceptr
+pub fn craton_bolt::cuda::memory::CoherentHostSlice<'a, T>::view(&self) -> craton_bolt::cuda::smart_ptrs::GpuView<'_, T>
+impl<'a, T: bytemuck::pod::Pod> core::marker::Send for craton_bolt::cuda::memory::CoherentHostSlice<'a, T>
+impl<T: bytemuck::pod::Pod> core::ops::drop::Drop for craton_bolt::cuda::memory::CoherentHostSlice<'_, T>
+pub fn craton_bolt::cuda::memory::CoherentHostSlice<'_, T>::drop(&mut self)
+pub struct craton_bolt::cuda::memory::DeviceCapabilities
+pub craton_bolt::cuda::memory::DeviceCapabilities::compute_capability: (i32, i32)
+pub craton_bolt::cuda::memory::DeviceCapabilities::driver_version: i32
+pub craton_bolt::cuda::memory::DeviceCapabilities::host_page_size: usize
+pub craton_bolt::cuda::memory::DeviceCapabilities::topology: craton_bolt::cuda::memory::MemoryTopology
+impl craton_bolt::cuda::memory::DeviceCapabilities
+pub fn craton_bolt::cuda::memory::DeviceCapabilities::probe(craton_bolt::cuda::cuda_sys::CUdevice) -> craton_bolt::BoltResult<Self>
+pub struct craton_bolt::cuda::memory::RegisteredHostSlice<'a, T: bytemuck::pod::Pod>
+impl<'a, T: bytemuck::pod::Pod> craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>
+pub fn craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>::device_ptr(&self) -> craton_bolt::cuda::cuda_sys::CUdeviceptr
+pub fn craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>::new(&'a [T]) -> craton_bolt::BoltResult<Self>
+pub fn craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>::view(&self) -> craton_bolt::cuda::smart_ptrs::GpuView<'_, T>
+impl<'a, T: bytemuck::pod::Pod> core::marker::Send for craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>
+impl<T: bytemuck::pod::Pod> core::ops::drop::Drop for craton_bolt::cuda::memory::RegisteredHostSlice<'_, T>
+pub fn craton_bolt::cuda::memory::RegisteredHostSlice<'_, T>::drop(&mut self)
 pub mod craton_bolt::cuda::smart_ptrs
 pub struct craton_bolt::cuda::smart_ptrs::GpuVec<T: bytemuck::pod::Pod>
 impl<T: bytemuck::pod::Pod> craton_bolt::cuda::smart_ptrs::GpuVec<T>
@@ -277,6 +347,28 @@ pub fn craton_bolt::cuda::smart_ptrs::GpuViewMut<'a, T>::mark_launch_use(&self, 
 impl<'a, T: bytemuck::pod::Pod> core::marker::Send for craton_bolt::cuda::smart_ptrs::GpuViewMut<'a, T>
 pub mod craton_bolt::cuda::stream_pool
 pub fn craton_bolt::cuda::stream_pool::drain()
+pub enum craton_bolt::cuda::DeviceColumnSource<'a, T: bytemuck::pod::Pod>
+pub craton_bolt::cuda::DeviceColumnSource::CoherentHost(craton_bolt::cuda::memory::CoherentHostSlice<'a, T>)
+pub craton_bolt::cuda::DeviceColumnSource::OwnedDevice(craton_bolt::cuda::smart_ptrs::GpuVec<T>)
+pub craton_bolt::cuda::DeviceColumnSource::RegisteredHost(craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>)
+impl<'a, T: bytemuck::pod::Pod> craton_bolt::cuda::memory::DeviceColumnSource<'a, T>
+pub fn craton_bolt::cuda::memory::DeviceColumnSource<'a, T>::device_ptr(&self) -> craton_bolt::cuda::cuda_sys::CUdeviceptr
+pub fn craton_bolt::cuda::memory::DeviceColumnSource<'a, T>::from_slice(&'a [T], craton_bolt::cuda::memory::MemoryTopology, craton_bolt::cuda::memory::MemoryMode) -> craton_bolt::BoltResult<Self>
+pub fn craton_bolt::cuda::memory::DeviceColumnSource<'a, T>::view(&self) -> craton_bolt::cuda::smart_ptrs::GpuView<'_, T>
+pub enum craton_bolt::cuda::MemoryMode
+pub craton_bolt::cuda::MemoryMode::Auto
+pub craton_bolt::cuda::MemoryMode::ForceDiscreteCopy
+pub craton_bolt::cuda::MemoryMode::PreferZeroCopy
+impl craton_bolt::cuda::memory::MemoryMode
+pub fn craton_bolt::cuda::memory::MemoryMode::from_env() -> Self
+pub fn craton_bolt::cuda::memory::MemoryMode::parse(&str) -> Self
+pub enum craton_bolt::cuda::MemoryTopology
+pub craton_bolt::cuda::MemoryTopology::DiscretePcie
+pub craton_bolt::cuda::MemoryTopology::HardwareCoherentSystem
+pub craton_bolt::cuda::MemoryTopology::IntegratedZeroCopy
+impl craton_bolt::cuda::memory::MemoryTopology
+pub fn craton_bolt::cuda::memory::MemoryTopology::detect(craton_bolt::cuda::cuda_sys::CUdevice) -> craton_bolt::BoltResult<Self>
+pub const fn craton_bolt::cuda::memory::MemoryTopology::from_attributes(bool, bool, bool, bool) -> Self
 pub struct craton_bolt::cuda::CudaContext
 impl craton_bolt::cuda::cuda_sys::CudaContext
 pub fn craton_bolt::cuda::cuda_sys::CudaContext::new(i32) -> craton_bolt::BoltResult<Self>
@@ -285,6 +377,13 @@ pub fn craton_bolt::cuda::cuda_sys::CudaContext::set_current(&self) -> craton_bo
 impl core::marker::Send for craton_bolt::cuda::cuda_sys::CudaContext
 impl core::ops::drop::Drop for craton_bolt::cuda::cuda_sys::CudaContext
 pub fn craton_bolt::cuda::cuda_sys::CudaContext::drop(&mut self)
+pub struct craton_bolt::cuda::DeviceCapabilities
+pub craton_bolt::cuda::DeviceCapabilities::compute_capability: (i32, i32)
+pub craton_bolt::cuda::DeviceCapabilities::driver_version: i32
+pub craton_bolt::cuda::DeviceCapabilities::host_page_size: usize
+pub craton_bolt::cuda::DeviceCapabilities::topology: craton_bolt::cuda::memory::MemoryTopology
+impl craton_bolt::cuda::memory::DeviceCapabilities
+pub fn craton_bolt::cuda::memory::DeviceCapabilities::probe(craton_bolt::cuda::cuda_sys::CUdevice) -> craton_bolt::BoltResult<Self>
 pub struct craton_bolt::cuda::GpuBuffer<T: bytemuck::pod::Pod>
 impl craton_bolt::cuda::buffer::GpuBuffer<u8>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<u8>::from_arrow_bytes(&arrow_buffer::buffer::immutable::Buffer) -> craton_bolt::BoltResult<craton_bolt::cuda::buffer::GpuBuffer<u8>>
@@ -384,6 +483,14 @@ pub unsafe fn craton_bolt::cuda::buffer::PinnedHostBuffer<T>::set_len(&mut self,
 impl<T: bytemuck::pod::Pod> core::marker::Send for craton_bolt::cuda::buffer::PinnedHostBuffer<T>
 impl<T: bytemuck::pod::Pod> core::ops::drop::Drop for craton_bolt::cuda::buffer::PinnedHostBuffer<T>
 pub fn craton_bolt::cuda::buffer::PinnedHostBuffer<T>::drop(&mut self)
+pub struct craton_bolt::cuda::RegisteredHostSlice<'a, T: bytemuck::pod::Pod>
+impl<'a, T: bytemuck::pod::Pod> craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>
+pub fn craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>::device_ptr(&self) -> craton_bolt::cuda::cuda_sys::CUdeviceptr
+pub fn craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>::new(&'a [T]) -> craton_bolt::BoltResult<Self>
+pub fn craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>::view(&self) -> craton_bolt::cuda::smart_ptrs::GpuView<'_, T>
+impl<'a, T: bytemuck::pod::Pod> core::marker::Send for craton_bolt::cuda::memory::RegisteredHostSlice<'a, T>
+impl<T: bytemuck::pod::Pod> core::ops::drop::Drop for craton_bolt::cuda::memory::RegisteredHostSlice<'_, T>
+pub fn craton_bolt::cuda::memory::RegisteredHostSlice<'_, T>::drop(&mut self)
 pub fn craton_bolt::cuda::download_async<T: bytemuck::pod::Pod>(&crate::exec::launch::CudaStream, &mut craton_bolt::cuda::async_copy::PinnedBuffer<T>, &craton_bolt::cuda::smart_ptrs::GpuView<'_, T>) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::primitive_to_gpu<P>(&arrow_array::array::primitive_array::PrimitiveArray<P>) -> craton_bolt::BoltResult<craton_bolt::cuda::buffer::GpuBuffer<<P as arrow_array::types::ArrowPrimitiveType>::Native>> where P: arrow_array::types::ArrowPrimitiveType, <P as arrow_array::types::ArrowPrimitiveType>::Native: bytemuck::pod::Pod
 pub fn craton_bolt::cuda::sync(&crate::exec::launch::CudaStream) -> craton_bolt::BoltResult<()>
@@ -500,11 +607,14 @@ pub fn craton_bolt::exec::engine::Engine::savepoint(&mut self, &str) -> craton_b
 impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::builder() -> craton_bolt::exec::engine::EngineBuilder
 pub fn craton_bolt::exec::engine::Engine::device(&self) -> i32
+pub fn craton_bolt::exec::engine::Engine::device_capabilities(&self) -> craton_bolt::cuda::memory::DeviceCapabilities
 pub fn craton_bolt::exec::engine::Engine::execute(&self, &PhysicalPlan) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::host_memory_budget_bytes(&self) -> core::option::Option<usize>
 pub fn craton_bolt::exec::engine::Engine::memory_budget_bytes(&self) -> core::option::Option<usize>
 pub fn craton_bolt::exec::engine::Engine::memory_governor(&self) -> &alloc::sync::Arc<craton_bolt::exec::memory::MemoryGovernor>
+pub fn craton_bolt::exec::engine::Engine::memory_mode(&self) -> craton_bolt::cuda::memory::MemoryMode
 pub fn craton_bolt::exec::engine::Engine::memory_stats(&self) -> craton_bolt::exec::memory::MemoryStats
+pub fn craton_bolt::exec::engine::Engine::memory_topology(&self) -> craton_bolt::cuda::memory::MemoryTopology
 pub fn craton_bolt::exec::engine::Engine::morsel_plan_for_table(&self, &str) -> craton_bolt::BoltResult<craton_bolt::exec::streaming::MorselPlan>
 pub fn craton_bolt::exec::engine::Engine::new() -> craton_bolt::BoltResult<Self>
 pub fn craton_bolt::exec::engine::Engine::new_with_device(i32) -> craton_bolt::BoltResult<Self>
@@ -557,6 +667,7 @@ pub fn craton_bolt::exec::engine::EngineBuilder::device(self, i32) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::enable_tracing(self) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::host_memory_budget(self, usize) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::memory_budget(self, usize) -> Self
+pub fn craton_bolt::exec::engine::EngineBuilder::memory_mode(self, craton_bolt::cuda::memory::MemoryMode) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::new() -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::persistent_cache(self, std::path::PathBuf) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::persistent_cache_key(self, [u8; 32]) -> Self
@@ -1196,11 +1307,14 @@ pub fn craton_bolt::exec::engine::Engine::savepoint(&mut self, &str) -> craton_b
 impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::builder() -> craton_bolt::exec::engine::EngineBuilder
 pub fn craton_bolt::exec::engine::Engine::device(&self) -> i32
+pub fn craton_bolt::exec::engine::Engine::device_capabilities(&self) -> craton_bolt::cuda::memory::DeviceCapabilities
 pub fn craton_bolt::exec::engine::Engine::execute(&self, &PhysicalPlan) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::host_memory_budget_bytes(&self) -> core::option::Option<usize>
 pub fn craton_bolt::exec::engine::Engine::memory_budget_bytes(&self) -> core::option::Option<usize>
 pub fn craton_bolt::exec::engine::Engine::memory_governor(&self) -> &alloc::sync::Arc<craton_bolt::exec::memory::MemoryGovernor>
+pub fn craton_bolt::exec::engine::Engine::memory_mode(&self) -> craton_bolt::cuda::memory::MemoryMode
 pub fn craton_bolt::exec::engine::Engine::memory_stats(&self) -> craton_bolt::exec::memory::MemoryStats
+pub fn craton_bolt::exec::engine::Engine::memory_topology(&self) -> craton_bolt::cuda::memory::MemoryTopology
 pub fn craton_bolt::exec::engine::Engine::morsel_plan_for_table(&self, &str) -> craton_bolt::BoltResult<craton_bolt::exec::streaming::MorselPlan>
 pub fn craton_bolt::exec::engine::Engine::new() -> craton_bolt::BoltResult<Self>
 pub fn craton_bolt::exec::engine::Engine::new_with_device(i32) -> craton_bolt::BoltResult<Self>
@@ -1253,6 +1367,7 @@ pub fn craton_bolt::exec::engine::EngineBuilder::device(self, i32) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::enable_tracing(self) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::host_memory_budget(self, usize) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::memory_budget(self, usize) -> Self
+pub fn craton_bolt::exec::engine::EngineBuilder::memory_mode(self, craton_bolt::cuda::memory::MemoryMode) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::new() -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::persistent_cache(self, std::path::PathBuf) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::persistent_cache_key(self, [u8; 32]) -> Self
@@ -3516,6 +3631,20 @@ pub fn craton_bolt::plan::physical_plan::MemoryBehavior::max(self, craton_bolt::
 pub enum craton_bolt::MemoryKind
 pub craton_bolt::MemoryKind::Device
 pub craton_bolt::MemoryKind::Host
+pub enum craton_bolt::MemoryMode
+pub craton_bolt::MemoryMode::Auto
+pub craton_bolt::MemoryMode::ForceDiscreteCopy
+pub craton_bolt::MemoryMode::PreferZeroCopy
+impl craton_bolt::cuda::memory::MemoryMode
+pub fn craton_bolt::cuda::memory::MemoryMode::from_env() -> Self
+pub fn craton_bolt::cuda::memory::MemoryMode::parse(&str) -> Self
+pub enum craton_bolt::MemoryTopology
+pub craton_bolt::MemoryTopology::DiscretePcie
+pub craton_bolt::MemoryTopology::HardwareCoherentSystem
+pub craton_bolt::MemoryTopology::IntegratedZeroCopy
+impl craton_bolt::cuda::memory::MemoryTopology
+pub fn craton_bolt::cuda::memory::MemoryTopology::detect(craton_bolt::cuda::cuda_sys::CUdevice) -> craton_bolt::BoltResult<Self>
+pub const fn craton_bolt::cuda::memory::MemoryTopology::from_attributes(bool, bool, bool, bool) -> Self
 pub enum craton_bolt::MorselPlan
 pub craton_bolt::MorselPlan::Morsels
 pub craton_bolt::MorselPlan::Morsels::morsel_rows: usize
@@ -3646,11 +3775,14 @@ pub fn craton_bolt::exec::engine::Engine::savepoint(&mut self, &str) -> craton_b
 impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::builder() -> craton_bolt::exec::engine::EngineBuilder
 pub fn craton_bolt::exec::engine::Engine::device(&self) -> i32
+pub fn craton_bolt::exec::engine::Engine::device_capabilities(&self) -> craton_bolt::cuda::memory::DeviceCapabilities
 pub fn craton_bolt::exec::engine::Engine::execute(&self, &PhysicalPlan) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::host_memory_budget_bytes(&self) -> core::option::Option<usize>
 pub fn craton_bolt::exec::engine::Engine::memory_budget_bytes(&self) -> core::option::Option<usize>
 pub fn craton_bolt::exec::engine::Engine::memory_governor(&self) -> &alloc::sync::Arc<craton_bolt::exec::memory::MemoryGovernor>
+pub fn craton_bolt::exec::engine::Engine::memory_mode(&self) -> craton_bolt::cuda::memory::MemoryMode
 pub fn craton_bolt::exec::engine::Engine::memory_stats(&self) -> craton_bolt::exec::memory::MemoryStats
+pub fn craton_bolt::exec::engine::Engine::memory_topology(&self) -> craton_bolt::cuda::memory::MemoryTopology
 pub fn craton_bolt::exec::engine::Engine::morsel_plan_for_table(&self, &str) -> craton_bolt::BoltResult<craton_bolt::exec::streaming::MorselPlan>
 pub fn craton_bolt::exec::engine::Engine::new() -> craton_bolt::BoltResult<Self>
 pub fn craton_bolt::exec::engine::Engine::new_with_device(i32) -> craton_bolt::BoltResult<Self>
@@ -3703,6 +3835,7 @@ pub fn craton_bolt::exec::engine::EngineBuilder::device(self, i32) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::enable_tracing(self) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::host_memory_budget(self, usize) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::memory_budget(self, usize) -> Self
+pub fn craton_bolt::exec::engine::EngineBuilder::memory_mode(self, craton_bolt::cuda::memory::MemoryMode) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::new() -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::persistent_cache(self, std::path::PathBuf) -> Self
 pub fn craton_bolt::exec::engine::EngineBuilder::persistent_cache_key(self, [u8; 32]) -> Self

@@ -58,6 +58,7 @@ PTX-cache directory, are not configuration knobs and are omitted.)
 | `BOLT_HASH_ALGO`                 | linear-probe         | `robin_hood` / `rh` | Select the GROUP BY keys hash kernel    |
 | `BOLT_HASH_PROBE_TILED`          | off                  | `1`         | Opt into the tiled SoA hash-join probe kernel   |
 | `BOLT_SORT_USE_GRAPH`            | off                  | `1`         | Opt into CUDA-graph capture for bitonic sort    |
+| `BOLT_MEMORY_MODE`               | `auto`               | `auto` / `force_copy` / `prefer_zero_copy` | Control zero-copy vs. H2D copy for host Arrow buffers |
 | `BOLT_BENCH_GPU`                 | off                  | `1`         | Enable GPU paths in `cargo bench`               |
 | `BOLT_BENCH_THRESHOLD`           | off                  | `1`         | Enable the Utf8-sort threshold bench            |
 | `BOLT_SCALING_ROWS`              | bounded sweep        | CSV rows    | Override real-GPU scaling row counts            |
