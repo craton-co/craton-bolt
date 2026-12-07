@@ -4,6 +4,12 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-07
+
+### Added
+
+- **ARM64 CUDA support:** discover the CUDA driver on AArch64, align for 64 KiB pages, and use unified/coherent and registered host memory for zero-copy buffers and tables.
+
 ## [0.13.1] - 2026-12-03
 
 ### Changed
