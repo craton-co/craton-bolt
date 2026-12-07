@@ -1,6 +1,6 @@
 [package]
 name = "craton-bolt"
-version = "0.13.1"
+version = "0.14.0"
 edition = "2021"
 description = "JIT-compiled GPU SQL engine — runtime PTX codegen with Rust-tracked CUDA memory safety"
 license = "AGPL-3.0-only"
