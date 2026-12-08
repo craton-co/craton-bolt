@@ -67,6 +67,13 @@ impl<T: Pod> GpuVec<T> {
         })
     }
 
+    /// Allocate `len` uninitialized `Pod` elements from the device pool without `memset`.
+    pub(crate) fn uninit(len: usize) -> BoltResult<Self> {
+        Ok(Self {
+            buffer: GpuBuffer::<T>::uninit(len)?,
+        })
+    }
+
     /// Take ownership of an existing `GpuBuffer` without copying.
     pub fn from_buffer(buffer: GpuBuffer<T>) -> Self {
         Self { buffer }

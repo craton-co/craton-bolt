@@ -61,7 +61,15 @@ fn max_pool_bytes() -> usize {
 fn active_ctx_tag() -> usize {
     match cuda_sys::ctx_get_current() {
         Ok(Some(ctx)) => ctx as usize,
-        Ok(None) | Err(_) => 0,
+        Ok(None) => {
+            if cuda_sys::ensure_ctx_current().is_ok() {
+                if let Ok(Some(ctx)) = cuda_sys::ctx_get_current() {
+                    return ctx as usize;
+                }
+            }
+            0
+        }
+        Err(_) => 0,
     }
 }
 

@@ -44,6 +44,8 @@
 //!     (different per-executor kernel coverage matrices).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -52,9 +54,12 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray,
 };
 
+use crate::cuda::cuda_sys::{self, CUdeviceptr};
 use crate::cuda::GpuVec;
 use crate::error::{BoltError, BoltResult};
 use crate::exec::launch::CudaStream;
+use crate::exec::module_cache;
+use crate::exec::n_rows_to_u32;
 use crate::jit::agg_kernels::ReduceOp;
 use crate::plan::logical_plan::{DataType, Expr, Field, Schema, TimeUnit};
 use crate::plan::physical_plan::{AggregateSpec, ColumnIO};
@@ -101,6 +106,299 @@ pub(crate) fn download_pinned_f64(v: &GpuVec<f64>, stream: &CudaStream) -> BoltR
     let pinned = v.to_pinned_async(stream.raw())?;
     stream.synchronize()?;
     Ok(pinned.as_slice().to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Pool-invalidated device column [min, max] bounds cache.
+//
+// Keyed by `CUdeviceptr`, storing `(len, min_i64, max_i64)`. Purged inline in
+// `GpuBuffer::Drop` (with a lock-free `BOUNDS_COUNT == 0` guard when empty) and
+// cleared in `CudaContext::Drop`, so a recycled device pointer or resized view
+// can never observe stale bounds.
+// ---------------------------------------------------------------------------
+
+static BOUNDS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DEVICE_COL_BOUNDS: once_cell::sync::Lazy<parking_lot::Mutex<HashMap<CUdeviceptr, (usize, i64, i64)>>> =
+    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+#[inline]
+pub(crate) fn invalidate_device_bounds(ptr: CUdeviceptr) {
+    if BOUNDS_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut map = DEVICE_COL_BOUNDS.lock();
+    if map.remove(&ptr).is_some() {
+        BOUNDS_COUNT.store(map.len(), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn clear_device_bounds() {
+    let mut map = DEVICE_COL_BOUNDS.lock();
+    map.clear();
+    BOUNDS_COUNT.store(0, Ordering::Relaxed);
+}
+
+const COL_MINMAX_PTX: &str = r#".version 7.5
+.target sm_70
+.address_size 64
+
+.visible .entry bolt_col_minmax_i32(.param .u64 p_src, .param .u64 p_out, .param .u32 p_n)
+{
+    .shared .align 4 .b8 s_min[1024];
+    .shared .align 4 .b8 s_max[1024];
+    .reg .pred %p<5>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<14>;
+
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %nctaid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r0;
+    mul.lo.u32 %r5, %r3, %r2;
+    ld.param.u64 %rd0, [p_src];
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r6, [p_n];
+    cvta.to.global.u64 %rd0, %rd0;
+    cvta.to.global.u64 %rd1, %rd1;
+
+    mov.s32 %r7, 2147483647;
+    mov.s32 %r8, -2147483648;
+
+LOOP32:
+    setp.ge.u32 %p0, %r4, %r6;
+    @%p0 bra END32;
+    mul.wide.u32 %rd2, %r4, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.nc.s32 %r9, [%rd3];
+    min.s32 %r7, %r7, %r9;
+    max.s32 %r8, %r8, %r9;
+    add.u32 %r4, %r4, %r5;
+    bra LOOP32;
+
+END32:
+    mov.u64 %rd6, s_min;
+    mov.u64 %rd7, s_max;
+    mul.wide.u32 %rd8, %r0, 4;
+    add.u64 %rd9, %rd6, %rd8;
+    add.u64 %rd10, %rd7, %rd8;
+    st.shared.s32 [%rd9], %r7;
+    st.shared.s32 [%rd10], %r8;
+    bar.sync 0;
+
+    mov.u32 %r11, 128;
+RED32:
+    setp.lt.u32 %p1, %r0, %r11;
+    @!%p1 bra RSYNC32;
+    add.u32 %r12, %r0, %r11;
+    mul.wide.u32 %rd11, %r12, 4;
+    add.u64 %rd12, %rd6, %rd11;
+    add.u64 %rd13, %rd7, %rd11;
+    ld.shared.s32 %r13, [%rd12];
+    ld.shared.s32 %r14, [%rd13];
+    min.s32 %r7, %r7, %r13;
+    max.s32 %r8, %r8, %r14;
+    st.shared.s32 [%rd9], %r7;
+    st.shared.s32 [%rd10], %r8;
+RSYNC32:
+    bar.sync 0;
+    shr.u32 %r11, %r11, 1;
+    setp.gt.u32 %p2, %r11, 0;
+    @%p2 bra RED32;
+
+    setp.ne.u32 %p3, %r0, 0;
+    @%p3 ret;
+    atom.global.min.s32 %r15, [%rd1], %r7;
+    atom.global.max.s32 %r15, [%rd1 + 4], %r8;
+    ret;
+}
+
+.visible .entry bolt_col_minmax_i64(.param .u64 p_src, .param .u64 p_out, .param .u32 p_n)
+{
+    .shared .align 8 .b8 s_min[2048];
+    .shared .align 8 .b8 s_max[2048];
+    .reg .pred %p<5>;
+    .reg .b32 %r<11>;
+    .reg .b64 %rd<19>;
+
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %nctaid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r0;
+    mul.lo.u32 %r5, %r3, %r2;
+    ld.param.u64 %rd0, [p_src];
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r6, [p_n];
+    cvta.to.global.u64 %rd0, %rd0;
+    cvta.to.global.u64 %rd1, %rd1;
+
+    mov.s64 %rd4, 9223372036854775807;
+    mov.s64 %rd5, -9223372036854775808;
+
+LOOP64:
+    setp.ge.u32 %p0, %r4, %r6;
+    @%p0 bra END64;
+    mul.wide.u32 %rd2, %r4, 8;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.nc.s64 %rd6, [%rd3];
+    min.s64 %rd4, %rd4, %rd6;
+    max.s64 %rd5, %rd5, %rd6;
+    add.u32 %r4, %r4, %r5;
+    bra LOOP64;
+
+END64:
+    mov.u64 %rd10, s_min;
+    mov.u64 %rd11, s_max;
+    mul.wide.u32 %rd12, %r0, 8;
+    add.u64 %rd13, %rd10, %rd12;
+    add.u64 %rd14, %rd11, %rd12;
+    st.shared.s64 [%rd13], %rd4;
+    st.shared.s64 [%rd14], %rd5;
+    bar.sync 0;
+
+    mov.u32 %r8, 128;
+RED64:
+    setp.lt.u32 %p1, %r0, %r8;
+    @!%p1 bra RSYNC64;
+    add.u32 %r9, %r0, %r8;
+    mul.wide.u32 %rd15, %r9, 8;
+    add.u64 %rd16, %rd10, %rd15;
+    add.u64 %rd17, %rd11, %rd15;
+    ld.shared.s64 %rd7, [%rd16];
+    ld.shared.s64 %rd8, [%rd17];
+    min.s64 %rd4, %rd4, %rd7;
+    max.s64 %rd5, %rd5, %rd8;
+    st.shared.s64 [%rd13], %rd4;
+    st.shared.s64 [%rd14], %rd5;
+RSYNC64:
+    bar.sync 0;
+    shr.u32 %r8, %r8, 1;
+    setp.gt.u32 %p2, %r8, 0;
+    @%p2 bra RED64;
+
+    setp.ne.u32 %p3, %r0, 0;
+    @%p3 ret;
+    atom.global.min.s64 %rd9, [%rd1], %rd4;
+    atom.global.max.s64 %rd9, [%rd1 + 8], %rd5;
+    ret;
+}
+"#;
+
+pub(crate) fn device_bounds_i32_ptr(
+    ptr: CUdeviceptr,
+    n_rows: usize,
+    stream: &CudaStream,
+) -> BoltResult<(i32, i32)> {
+    if n_rows == 0 {
+        return Ok((0, -1));
+    }
+    if BOUNDS_COUNT.load(Ordering::Relaxed) != 0 {
+        if let Some(&(cached_len, lo, hi)) = DEVICE_COL_BOUNDS.lock().get(&ptr) {
+            if cached_len == n_rows {
+                return Ok((lo as i32, hi as i32));
+            }
+        }
+    }
+    let mut n32 = n_rows_to_u32(n_rows)?;
+    let grid = n32.div_ceil(256).clamp(1, 1024);
+    let out = GpuVec::<i32>::from_slice_async(&[i32::MAX, i32::MIN], stream.raw())?;
+    let module = module_cache::get_or_build_module(
+        module_path!(),
+        "bolt_col_minmax_v1".to_string(),
+        None,
+        || Ok(COL_MINMAX_PTX.to_string()),
+    )?;
+    let func = module.function("bolt_col_minmax_i32")?;
+    let mut src_p = ptr;
+    let mut out_p = out.device_ptr();
+    let mut params: [*mut c_void; 3] = [
+        &mut src_p as *mut CUdeviceptr as *mut c_void,
+        &mut out_p as *mut CUdeviceptr as *mut c_void,
+        &mut n32 as *mut u32 as *mut c_void,
+    ];
+    cuda_sys::ensure_ctx_current()?;
+    unsafe {
+        cuda_sys::check(cuda_sys::cuLaunchKernel(
+            func.raw(),
+            grid,
+            1,
+            1,
+            256,
+            1,
+            1,
+            0,
+            stream.raw(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ))?;
+    }
+    let host = download_pinned_i32(&out, stream)?;
+    let (lo, hi) = (host[0], host[1]);
+    {
+        let mut map = DEVICE_COL_BOUNDS.lock();
+        map.insert(ptr, (n_rows, i64::from(lo), i64::from(hi)));
+        BOUNDS_COUNT.store(map.len(), Ordering::Relaxed);
+    }
+    Ok((lo, hi))
+}
+
+pub(crate) fn device_bounds_i64_ptr(
+    ptr: CUdeviceptr,
+    n_rows: usize,
+    stream: &CudaStream,
+) -> BoltResult<(i64, i64)> {
+    if n_rows == 0 {
+        return Ok((0, -1));
+    }
+    if BOUNDS_COUNT.load(Ordering::Relaxed) != 0 {
+        if let Some(&(cached_len, lo, hi)) = DEVICE_COL_BOUNDS.lock().get(&ptr) {
+            if cached_len == n_rows {
+                return Ok((lo, hi));
+            }
+        }
+    }
+    let mut n32 = n_rows_to_u32(n_rows)?;
+    let grid = n32.div_ceil(256).clamp(1, 1024);
+    let out = GpuVec::<i64>::from_slice_async(&[i64::MAX, i64::MIN], stream.raw())?;
+    let module = module_cache::get_or_build_module(
+        module_path!(),
+        "bolt_col_minmax_v1".to_string(),
+        None,
+        || Ok(COL_MINMAX_PTX.to_string()),
+    )?;
+    let func = module.function("bolt_col_minmax_i64")?;
+    let mut src_p = ptr;
+    let mut out_p = out.device_ptr();
+    let mut params: [*mut c_void; 3] = [
+        &mut src_p as *mut CUdeviceptr as *mut c_void,
+        &mut out_p as *mut CUdeviceptr as *mut c_void,
+        &mut n32 as *mut u32 as *mut c_void,
+    ];
+    cuda_sys::ensure_ctx_current()?;
+    unsafe {
+        cuda_sys::check(cuda_sys::cuLaunchKernel(
+            func.raw(),
+            grid,
+            1,
+            1,
+            256,
+            1,
+            1,
+            0,
+            stream.raw(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ))?;
+    }
+    let host = download_pinned_i64(&out, stream)?;
+    let (lo, hi) = (host[0], host[1]);
+    {
+        let mut map = DEVICE_COL_BOUNDS.lock();
+        map.insert(ptr, (n_rows, lo, hi));
+        BOUNDS_COUNT.store(map.len(), Ordering::Relaxed);
+    }
+    Ok((lo, hi))
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,24 +1551,35 @@ pub(crate) fn pack_array(out_dtype: DataType, scalars: Scalars) -> BoltResult<Ar
 }
 
 /// Build the concrete Arrow `Timestamp*Array` for a per-group `i64` tick buffer.
-pub(crate) fn timestamp_array_from_i64(
-    host: Vec<i64>,
+pub(crate) fn timestamp_array_from_scalar_i64(
+    buf: arrow_buffer::ScalarBuffer<i64>,
     unit: TimeUnit,
     tz: Option<&'static str>,
 ) -> ArrayRef {
     let tz_owned: Option<Arc<str>> = tz.map(Arc::from);
     match unit {
-        TimeUnit::Second => Arc::new(TimestampSecondArray::from(host).with_timezone_opt(tz_owned)),
+        TimeUnit::Second => {
+            Arc::new(TimestampSecondArray::new(buf, None).with_timezone_opt(tz_owned))
+        }
         TimeUnit::Millisecond => {
-            Arc::new(TimestampMillisecondArray::from(host).with_timezone_opt(tz_owned))
+            Arc::new(TimestampMillisecondArray::new(buf, None).with_timezone_opt(tz_owned))
         }
         TimeUnit::Microsecond => {
-            Arc::new(TimestampMicrosecondArray::from(host).with_timezone_opt(tz_owned))
+            Arc::new(TimestampMicrosecondArray::new(buf, None).with_timezone_opt(tz_owned))
         }
         TimeUnit::Nanosecond => {
-            Arc::new(TimestampNanosecondArray::from(host).with_timezone_opt(tz_owned))
+            Arc::new(TimestampNanosecondArray::new(buf, None).with_timezone_opt(tz_owned))
         }
     }
+}
+
+/// Build the concrete Arrow `Timestamp*Array` for a per-group `i64` tick `Vec`.
+pub(crate) fn timestamp_array_from_i64(
+    host: Vec<i64>,
+    unit: TimeUnit,
+    tz: Option<&'static str>,
+) -> ArrayRef {
+    timestamp_array_from_scalar_i64(host.into(), unit, tz)
 }
 
 /// Tag for finalising a per-group [`crate::exec::welford::WelfordState`].
