@@ -1094,4 +1094,76 @@ fn e2e_direct_shmem_replace_bounds_sparse_high_card_and_worker_drop() {
         Err(BoltError::Type(msg)) => assert!(msg.contains("SUM(integer) overflow"), "got: {msg}"),
         other => panic!("expected BoltError::Type overflow, got {other:?}"),
     }
+
+    // 4) Compacted (`WHERE`) and uncompacted multi-column projections over `sparse_hc`
+    //    exercise zero-copy `download_columns` + `alloc_gathered(uninit)` and `download_all_pinned`.
+    let proj_all = engine
+        .sql("SELECT id_hi, id_lo, val * 2.0 AS v2 FROM sparse_hc")
+        .unwrap()
+        .into_record_batch();
+    assert_eq!(proj_all.num_rows(), n_sparse);
+    let proj_v2 = proj_all
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!(proj_v2.value(0), 3.0);
+
+    let proj_filt = engine
+        .sql("SELECT id_hi, id_lo, val * 2.0 AS v2 FROM sparse_hc WHERE id_lo >= 0")
+        .unwrap()
+        .into_record_batch();
+    let want_filt = (0..n_sparse)
+        .filter(|&i| -50_000 + (i % 75_000) as i32 >= 0)
+        .count();
+    assert_eq!(proj_filt.num_rows(), want_filt);
+
+    // 5) Direct host-batch `execute_groupby_with_pre` runs fused path without bumping `DevicePipelines`.
+    let mut prov = MemTableProvider::new();
+    prov.register(
+        "hb",
+        Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("x", DataType::Float64, false),
+        ]),
+    );
+    let hb_plan = lower_physical(
+        &parse_sql(
+            "SELECT a, b, SUM(x * 2.0) FROM hb WHERE a >= 0 GROUP BY a, b",
+            &prov,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let agg_plan = match hb_plan {
+        PhysicalPlan::Project { input, .. } => *input,
+        other => other,
+    };
+    let hb_batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a", ArrowDataType::Int32, false),
+            ArrowField::new("b", ArrowDataType::Int32, false),
+            ArrowField::new("x", ArrowDataType::Float64, false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(
+                (0..512).map(|i| (i % 8) - 2).collect::<Vec<i32>>(),
+            )) as ArrayRef,
+            Arc::new(Int32Array::from(
+                (0..512).map(|i| i % 5).collect::<Vec<i32>>(),
+            )) as ArrayRef,
+            Arc::new(Float64Array::from(vec![1.25f64; 512])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let dp_before = metrics().counter(Counter::DevicePipelines).get();
+    let hb_out = craton_bolt::exec::groupby_with_pre::execute_groupby_with_pre(&agg_plan, &hb_batch)
+        .expect("host-batch fused groupby_with_pre");
+    assert_eq!(
+        metrics().counter(Counter::DevicePipelines).get(),
+        dp_before,
+        "host-batch fused path must not increment DevicePipelines"
+    );
+    assert_eq!(hb_out.num_rows(), 6 * 5);
 }

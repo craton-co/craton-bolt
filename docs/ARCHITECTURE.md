@@ -239,6 +239,7 @@ Generated from each file's `//!` summary line by `tests/doc_consistency_test.rs`
 | `src/cuda/mem_pool.rs` | Process-wide device-memory pool / arena allocator. |
 | `src/cuda/memory.rs` | Capability-driven CUDA memory topology detection and zero-copy host ingestion. |
 | `src/cuda/mod.rs` | CUDA layer: raw driver bindings plus higher-level RAII wrappers. |
+| `src/cuda/pinned_pool.rs` | Context-tagged pool of page-locked host buffers (`cuMemAllocHost_v2` / `cuMemFreeHost`). |
 | `src/cuda/smart_ptrs.rs` | Lifetime-tracked typed handles to GPU memory ("CUDA-Oxide"). |
 | `src/cuda/stream_pool.rs` | Process-global pool of owned CUDA streams. |
 | `src/error.rs` | The engine-wide error type, [`BoltError`], and its [`BoltResult`] alias. |

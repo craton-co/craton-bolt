@@ -199,6 +199,23 @@ impl GatheredCol {
         }
     }
 
+    pub(crate) fn mark_stream_use(&self, stream: crate::cuda::CUstream) {
+        match self {
+            GatheredCol::I32(v) | GatheredCol::Date32(v) => v.mark_stream_use(stream),
+            GatheredCol::I64(v) | GatheredCol::Timestamp { values: v, .. } => {
+                v.mark_stream_use(stream)
+            }
+            GatheredCol::F32(v) => v.mark_stream_use(stream),
+            GatheredCol::F64(v) => v.mark_stream_use(stream),
+            GatheredCol::Bool(v) => v.mark_stream_use(stream),
+            GatheredCol::BoolNullable { values, validity } => {
+                values.mark_stream_use(stream);
+                validity.mark_stream_use(stream);
+            }
+            GatheredCol::Decimal128 { values, .. } => values.mark_stream_use(stream),
+        }
+    }
+
     /// Element count of the underlying GpuVec.
     ///
     /// For [`GatheredCol::BoolNullable`] the values and validity buffers are
@@ -313,7 +330,9 @@ impl GatheredCol {
             // the optional timezone.
             GatheredCol::Timestamp { values, unit, tz } => {
                 let host = values.to_vec()?;
-                Ok(timestamp_array_from_i64(host, *unit, *tz))
+                Ok(crate::exec::groupby_common::timestamp_array_from_i64(
+                    host, *unit, *tz,
+                ))
             }
             // F6: Decimal128 reassembles each interleaved `(lo, hi)` u64 pair
             // back into an i128 (`lo | (hi << 64)`, sign-preserving because the
@@ -372,39 +391,6 @@ fn decimal128_array_from_interleaved(
                  rejected by Arrow: {e}"
             ))
         })
-}
-
-/// Build the concrete Arrow `Timestamp*Array` for a gathered i64 tick buffer,
-/// dispatching on `TimeUnit` and reattaching the optional timezone.
-///
-/// Kept as a free function (not a method) so both [`GatheredCol::download`] and
-/// the pinned [`download_columns`] path can share one reconstruction.
-fn timestamp_array_from_i64(
-    host: Vec<i64>,
-    unit: crate::plan::logical_plan::TimeUnit,
-    tz: Option<&'static str>,
-) -> arrow_array::ArrayRef {
-    use crate::plan::logical_plan::TimeUnit;
-    use std::sync::Arc;
-    let tz_owned: Option<std::sync::Arc<str>> = tz.map(Arc::from);
-    match unit {
-        TimeUnit::Second => {
-            Arc::new(arrow_array::TimestampSecondArray::from(host).with_timezone_opt(tz_owned))
-                as arrow_array::ArrayRef
-        }
-        TimeUnit::Millisecond => {
-            Arc::new(arrow_array::TimestampMillisecondArray::from(host).with_timezone_opt(tz_owned))
-                as arrow_array::ArrayRef
-        }
-        TimeUnit::Microsecond => {
-            Arc::new(arrow_array::TimestampMicrosecondArray::from(host).with_timezone_opt(tz_owned))
-                as arrow_array::ArrayRef
-        }
-        TimeUnit::Nanosecond => {
-            Arc::new(arrow_array::TimestampNanosecondArray::from(host).with_timezone_opt(tz_owned))
-                as arrow_array::ArrayRef
-        }
-    }
 }
 
 /// Run the device-side prefix scan over an existing u8 mask.
@@ -876,6 +862,7 @@ pub fn gather_one_async(
             ptr::null_mut(),
         ))?;
     }
+    col.mark_stream_use(stream.raw());
 
     Ok(col)
 }
@@ -1158,15 +1145,23 @@ pub fn download_columns(
     // Phase 2: ONE synchronize makes every enqueued copy host-observable.
     stream.synchronize()?;
 
-    // Phase 3: build the Arrow arrays from the settled pinned buffers. This is
-    // pure host work — same reconstruction as `GatheredCol::download`.
+    // Phase 3: build the Arrow arrays from the settled pinned buffers, wrapping
+    // fixed-width primitive/temporal columns zero-copy via `into_arrow_scalar_buffer`.
     let mut out: Vec<arrow_array::ArrayRef> = Vec::with_capacity(staged.len());
-    for p in &staged {
+    for p in staged {
         let arr: arrow_array::ArrayRef = match p {
-            Pinned::I32(b) => Arc::new(arrow_array::Int32Array::from(b.as_slice().to_vec())),
-            Pinned::I64(b) => Arc::new(arrow_array::Int64Array::from(b.as_slice().to_vec())),
-            Pinned::F32(b) => Arc::new(arrow_array::Float32Array::from(b.as_slice().to_vec())),
-            Pinned::F64(b) => Arc::new(arrow_array::Float64Array::from(b.as_slice().to_vec())),
+            Pinned::I32(b) => {
+                Arc::new(arrow_array::Int32Array::new(b.into_arrow_scalar_buffer(), None))
+            }
+            Pinned::I64(b) => {
+                Arc::new(arrow_array::Int64Array::new(b.into_arrow_scalar_buffer(), None))
+            }
+            Pinned::F32(b) => {
+                Arc::new(arrow_array::Float32Array::new(b.into_arrow_scalar_buffer(), None))
+            }
+            Pinned::F64(b) => {
+                Arc::new(arrow_array::Float64Array::new(b.into_arrow_scalar_buffer(), None))
+            }
             Pinned::Bool(b) => {
                 let bools: Vec<bool> = b.as_slice().iter().map(|&x| x != 0).collect();
                 Arc::new(arrow_array::BooleanArray::from(bools))
@@ -1174,8 +1169,6 @@ pub fn download_columns(
             Pinned::BoolNullable { values, validity } => {
                 let hv = values.as_slice();
                 let hm = validity.as_slice();
-                // Same defensive length guard as `GatheredCol::download`: a
-                // mismatch would silently truncate the `zip`.
                 if hv.len() != hm.len() {
                     return Err(BoltError::Other(format!(
                         "GatheredCol::BoolNullable buffer length mismatch: \
@@ -1191,16 +1184,22 @@ pub fn download_columns(
                     .collect();
                 Arc::new(a)
             }
-            Pinned::Date32(b) => Arc::new(arrow_array::Date32Array::from(b.as_slice().to_vec())),
+            Pinned::Date32(b) => {
+                Arc::new(arrow_array::Date32Array::new(b.into_arrow_scalar_buffer(), None))
+            }
             Pinned::Timestamp { values, unit, tz } => {
-                timestamp_array_from_i64(values.as_slice().to_vec(), *unit, *tz)
+                crate::exec::groupby_common::timestamp_array_from_scalar_i64(
+                    values.into_arrow_scalar_buffer(),
+                    unit,
+                    tz,
+                )
             }
             Pinned::Decimal128 {
                 values,
                 precision,
                 scale,
             } => {
-                let arr = decimal128_array_from_interleaved(values.as_slice(), *precision, *scale)?;
+                let arr = decimal128_array_from_interleaved(values.as_slice(), precision, scale)?;
                 Arc::new(arr)
             }
         };
@@ -1294,36 +1293,27 @@ fn compile_prefix_scan_for_algo() -> BoltResult<(String, &'static str)> {
     }
 }
 
-/// Allocate a `GpuVec<T>` matching `dtype` with `len` elements and wrap it.
+/// Allocate a `GpuVec<T>` matching `dtype` with `len` elements without synchronous zero-fill.
 fn alloc_gathered(dtype: DataType, len: usize) -> BoltResult<GatheredCol> {
     Ok(match dtype {
-        DataType::Bool => GatheredCol::Bool(GpuVec::<u8>::zeros(len)?),
-        DataType::Int32 => GatheredCol::I32(GpuVec::<i32>::zeros(len)?),
-        DataType::Int64 => GatheredCol::I64(GpuVec::<i64>::zeros(len)?),
-        DataType::Float32 => GatheredCol::F32(GpuVec::<f32>::zeros(len)?),
-        DataType::Float64 => GatheredCol::F64(GpuVec::<f64>::zeros(len)?),
+        DataType::Bool => GatheredCol::Bool(GpuVec::<u8>::uninit(len)?),
+        DataType::Int32 => GatheredCol::I32(GpuVec::<i32>::uninit(len)?),
+        DataType::Int64 => GatheredCol::I64(GpuVec::<i64>::uninit(len)?),
+        DataType::Float32 => GatheredCol::F32(GpuVec::<f32>::uninit(len)?),
+        DataType::Float64 => GatheredCol::F64(GpuVec::<f64>::uninit(len)?),
         DataType::Utf8 => {
             return Err(BoltError::Other(
                 "gpu_compact: gather Utf8 not supported (variable-width)".into(),
             ))
         }
-        // F6: Decimal128 gathers as an interleaved 16-bytes-per-row u64 buffer.
-        // The gather kernel copies two 64-bit halves per surviving row, so the
-        // output buffer holds `2 * len` u64 elements. `download` reassembles
-        // each `(lo, hi)` pair into an i128 and reattaches `(precision, scale)`.
         DataType::Decimal128(precision, scale) => GatheredCol::Decimal128 {
-            values: GpuVec::<u64>::zeros(2 * len)?,
+            values: GpuVec::<u64>::uninit(2 * len)?,
             precision,
             scale,
         },
-        // F6: Date32 reuses the i32 fixed-width gather path (4-byte copy) but
-        // is tracked as its own variant so `download` rebuilds a `Date32Array`.
-        DataType::Date32 => GatheredCol::Date32(GpuVec::<i32>::zeros(len)?),
-        // F6: Timestamp reuses the i64 fixed-width gather path (8-byte copy);
-        // the carried unit/tz let `download` rebuild the concrete
-        // `Timestamp*Array`.
+        DataType::Date32 => GatheredCol::Date32(GpuVec::<i32>::uninit(len)?),
         DataType::Timestamp(unit, tz) => GatheredCol::Timestamp {
-            values: GpuVec::<i64>::zeros(len)?,
+            values: GpuVec::<i64>::uninit(len)?,
             unit,
             tz,
         },

@@ -18,7 +18,6 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 
@@ -47,14 +46,9 @@ static PINNED_POOL: Mutex<PinnedPoolState> = Mutex::new(PinnedPoolState {
     total_bytes: 0,
 });
 
+#[inline]
 fn max_pool_bytes() -> usize {
-    static MAX: OnceLock<usize> = OnceLock::new();
-    *MAX.get_or_init(|| {
-        std::env::var("CRATON_BOLT_PINNED_POOL_MAX_BYTES")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_MAX_POOL_BYTES)
-    })
+    DEFAULT_MAX_POOL_BYTES
 }
 
 #[inline]

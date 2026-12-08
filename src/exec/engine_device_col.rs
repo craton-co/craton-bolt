@@ -181,150 +181,101 @@ impl DeviceCol {
         }
     }
 
-    /// Copy the device column back to a host Arrow array of length `n_rows`.
-    pub(crate) fn download(self, n_rows: usize) -> BoltResult<ArrayRef> {
-        match self {
-            DeviceCol::I32(v) => {
-                let host = copy_back::<i32>(&v, n_rows)?;
-                Ok(Arc::new(Int32Array::from(host)) as ArrayRef)
-            }
-            DeviceCol::I64(v) => {
-                let host = copy_back::<i64>(&v, n_rows)?;
-                Ok(Arc::new(Int64Array::from(host)) as ArrayRef)
-            }
-            DeviceCol::F32(v) => {
-                let host = copy_back::<f32>(&v, n_rows)?;
-                Ok(Arc::new(Float32Array::from(host)) as ArrayRef)
-            }
-            DeviceCol::F64(v) => {
-                let host = copy_back::<f64>(&v, n_rows)?;
-                Ok(Arc::new(Float64Array::from(host)) as ArrayRef)
-            }
-            DeviceCol::Bool(v) => {
-                let host = copy_back::<u8>(&v, n_rows)?;
-                let bools: Vec<bool> = host.into_iter().map(|b| b != 0).collect();
-                Ok(Arc::new(BooleanArray::from(bools)) as ArrayRef)
-            }
-            DeviceCol::Utf8(d) => {
-                let arr = d.to_string_array()?;
-                Ok(Arc::new(arr) as ArrayRef)
-            }
-            // sub-task B: reassemble the interleaved [lo, hi] u64
-            // buffer back into a `Decimal128Array`. Each pair of u64s
-            // reconstitutes one i128 via
-            //   `lo | ((hi as u128) << 64)` then `as i128`
-            // which preserves the sign because the high half carries
-            // the sign bits unchanged through the unsigned/signed cast.
-            DeviceCol::Decimal128 {
-                values,
-                precision,
-                scale,
-                valid_mask,
-            } => {
-                let host = copy_back::<u64>(&values, 2 * n_rows)?;
-                // Decimal128 NULL fix: download the validity bitmap (if any)
-                // so NULL rows reconstruct as Arrow NULL, not `0`.
-                let mask_bits = valid_mask.as_ref().map(|m| m.to_vec()).transpose()?;
-                let arr = decimal128_from_interleaved(
-                    &host,
-                    n_rows,
-                    mask_bits.as_deref(),
-                    precision,
-                    scale,
-                    "Decimal128 download",
-                )?;
-                Ok(Arc::new(arr) as ArrayRef)
-            }
-        }
-    }
-
-    /// Stage-3 async download: enqueue D2H from every primitive variant
-    /// into pinned host buffers on `stream`, then synchronize ONCE and
-    /// build the Arrow arrays from the resulting `Vec`s. Behaves
-    /// identically to [`download`] for the Utf8 / Borrowed variants —
-    /// those don't currently have a pinned fast path.
-    ///
-    /// The caller is responsible for ensuring `stream` is the same one
-    /// the producing kernel was launched on (so the D2H sees committed
-    /// results), and the function performs the synchronize internally
-    /// before reading the pinned buffer.
-    pub(crate) fn download_pinned(
-        self,
+    /// Enqueue async D2H into pooled pinned buffers for every column in `cols` on
+    /// `stream`, synchronize ONCE, and wrap primitive buffers zero-copy into Arrow.
+    pub(crate) fn download_all_pinned(
+        cols: Vec<Self>,
         n_rows: usize,
         stream: &CudaStream,
-    ) -> BoltResult<ArrayRef> {
-        match self {
-            DeviceCol::I32(v) => {
-                let staged = StagedDownload::<i32>::from_gpu(&v, stream.raw())?;
-                stream.synchronize()?;
-                let host = staged.into_vec();
-                check_len(host.len(), n_rows)?;
-                Ok(Arc::new(Int32Array::from(host)) as ArrayRef)
-            }
-            DeviceCol::I64(v) => {
-                let staged = StagedDownload::<i64>::from_gpu(&v, stream.raw())?;
-                stream.synchronize()?;
-                let host = staged.into_vec();
-                check_len(host.len(), n_rows)?;
-                Ok(Arc::new(Int64Array::from(host)) as ArrayRef)
-            }
-            DeviceCol::F32(v) => {
-                let staged = StagedDownload::<f32>::from_gpu(&v, stream.raw())?;
-                stream.synchronize()?;
-                let host = staged.into_vec();
-                check_len(host.len(), n_rows)?;
-                Ok(Arc::new(Float32Array::from(host)) as ArrayRef)
-            }
-            DeviceCol::F64(v) => {
-                let staged = StagedDownload::<f64>::from_gpu(&v, stream.raw())?;
-                stream.synchronize()?;
-                let host = staged.into_vec();
-                check_len(host.len(), n_rows)?;
-                Ok(Arc::new(Float64Array::from(host)) as ArrayRef)
-            }
-            DeviceCol::Bool(v) => {
-                let staged = StagedDownload::<u8>::from_gpu(&v, stream.raw())?;
-                stream.synchronize()?;
-                let host = staged.into_vec();
-                check_len(host.len(), n_rows)?;
-                let bools: Vec<bool> = host.into_iter().map(|b| b != 0).collect();
-                Ok(Arc::new(BooleanArray::from(bools)) as ArrayRef)
-            }
-            DeviceCol::Utf8(_) => {
-                // Utf8 doesn't (yet) have a pinned fast path — fall back
-                // to the sync download. The stream has already been
-                // synchronized above for the primitive siblings, so this
-                // is safe to invoke regardless.
-                self.download(n_rows)
-            }
-            // sub-task B: Decimal128's pinned path mirrors the
-            // primitive pattern (u64 element type, length `2 * n_rows`).
-            // The check_len guard catches a buffer that didn't get sized
-            // correctly at alloc time.
-            DeviceCol::Decimal128 {
-                values,
-                precision,
-                scale,
-                valid_mask,
-            } => {
-                let staged = StagedDownload::<u64>::from_gpu(&values, stream.raw())?;
-                stream.synchronize()?;
-                let host = staged.into_vec();
-                check_len(host.len(), 2 * n_rows)?;
-                // Decimal128 NULL fix: same validity-aware reassembly as the
-                // sync `download` site (shared helper keeps them consistent).
-                let mask_bits = valid_mask.as_ref().map(|m| m.to_vec()).transpose()?;
-                let arr = decimal128_from_interleaved(
-                    &host,
-                    n_rows,
-                    mask_bits.as_deref(),
+    ) -> BoltResult<Vec<ArrayRef>> {
+        enum Pending {
+            I32(StagedDownload<i32>),
+            I64(StagedDownload<i64>),
+            F32(StagedDownload<f32>),
+            F64(StagedDownload<f64>),
+            Bool(StagedDownload<u8>),
+            Utf8(DictionaryColumn),
+            Decimal128 {
+                staged: StagedDownload<u64>,
+                precision: u8,
+                scale: i8,
+                valid_mask: Option<GpuVec<u8>>,
+            },
+        }
+        let raw = stream.raw();
+        let mut pending = Vec::with_capacity(cols.len());
+        for col in cols {
+            let p = match col {
+                DeviceCol::I32(v) => Pending::I32(StagedDownload::<i32>::from_gpu(&v, raw)?),
+                DeviceCol::I64(v) => Pending::I64(StagedDownload::<i64>::from_gpu(&v, raw)?),
+                DeviceCol::F32(v) => Pending::F32(StagedDownload::<f32>::from_gpu(&v, raw)?),
+                DeviceCol::F64(v) => Pending::F64(StagedDownload::<f64>::from_gpu(&v, raw)?),
+                DeviceCol::Bool(v) => Pending::Bool(StagedDownload::<u8>::from_gpu(&v, raw)?),
+                DeviceCol::Utf8(d) => Pending::Utf8(d),
+                DeviceCol::Decimal128 {
+                    values,
                     precision,
                     scale,
-                    "Decimal128 pinned download",
-                )?;
-                Ok(Arc::new(arr) as ArrayRef)
-            }
+                    valid_mask,
+                } => Pending::Decimal128 {
+                    staged: StagedDownload::<u64>::from_gpu(&values, raw)?,
+                    precision,
+                    scale,
+                    valid_mask,
+                },
+            };
+            pending.push(p);
         }
+        stream.synchronize()?;
+
+        let mut out = Vec::with_capacity(pending.len());
+        for p in pending {
+            let arr: ArrayRef = match p {
+                Pending::I32(s) => {
+                    check_len(s.pinned.len(), n_rows)?;
+                    Arc::new(Int32Array::new(s.pinned.into_arrow_scalar_buffer(), None))
+                }
+                Pending::I64(s) => {
+                    check_len(s.pinned.len(), n_rows)?;
+                    Arc::new(Int64Array::new(s.pinned.into_arrow_scalar_buffer(), None))
+                }
+                Pending::F32(s) => {
+                    check_len(s.pinned.len(), n_rows)?;
+                    Arc::new(Float32Array::new(s.pinned.into_arrow_scalar_buffer(), None))
+                }
+                Pending::F64(s) => {
+                    check_len(s.pinned.len(), n_rows)?;
+                    Arc::new(Float64Array::new(s.pinned.into_arrow_scalar_buffer(), None))
+                }
+                Pending::Bool(s) => {
+                    let host = s.into_vec();
+                    check_len(host.len(), n_rows)?;
+                    let bools: Vec<bool> = host.into_iter().map(|b| b != 0).collect();
+                    Arc::new(BooleanArray::from(bools))
+                }
+                Pending::Utf8(d) => Arc::new(d.to_string_array()?),
+                Pending::Decimal128 {
+                    staged,
+                    precision,
+                    scale,
+                    valid_mask,
+                } => {
+                    check_len(staged.pinned.len(), 2 * n_rows)?;
+                    let mask_bits = valid_mask.as_ref().map(|m| m.to_vec()).transpose()?;
+                    let arr = decimal128_from_interleaved(
+                        staged.pinned.as_slice(),
+                        n_rows,
+                        mask_bits.as_deref(),
+                        precision,
+                        scale,
+                        "Decimal128 pinned download",
+                    )?;
+                    Arc::new(arr)
+                }
+            };
+            out.push(arr);
+        }
+        Ok(out)
     }
 }
 
@@ -385,25 +336,6 @@ fn decimal128_from_interleaved(
                 "{ctx}: precision/scale ({precision}, {scale}) rejected by Arrow: {e}"
             ))
         })
-}
-
-/// Copy back a `GpuVec<T>` into a host `Vec<T>` of length `n_rows`.
-///
-/// Output buffers are allocated via `GpuVec::zeros(n_rows)`, whose `len()` is `n_rows`,
-/// so `to_vec()` returns exactly that many elements.
-pub(crate) fn copy_back<T>(v: &GpuVec<T>, n_rows: usize) -> BoltResult<Vec<T>>
-where
-    T: bytemuck::Pod,
-{
-    let host = v.to_vec()?;
-    if host.len() != n_rows {
-        return Err(BoltError::Other(format!(
-            "internal: device buffer length {} did not match expected {}",
-            host.len(),
-            n_rows
-        )));
-    }
-    Ok(host)
 }
 
 /// Stage-3 D2H staging buffer: async-copies a `GpuVec<T>` into a

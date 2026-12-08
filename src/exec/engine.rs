@@ -4390,25 +4390,20 @@ impl Engine {
                         }
                     }
                     (true, false) => {
-                        // Performance: try the resident on-device GROUP BY path
-                        // first (keys/values read from the already-uploaded
-                        // GpuTable, no per-query re-upload — the H2D dominates a
-                        // low-cardinality SUM's wall-clock). `batch` is a cheap
-                        // Arc clone for a singly-registered table and is still
-                        // needed for the transfer-free host key scans. Falls
-                        // back to the host-upload path on `None`, preserving
-                        // behaviour for shapes without a resident variant. The
-                        // resident Ref is scoped to this arm.
-                        let batch = self.materialize_table(table)?;
                         let fast = match self.ensure_gpu_table(table) {
-                            Ok(resident) => crate::exec::groupby::try_execute_groupby_resident(
-                                phys, &resident, &batch,
-                            ),
+                            Ok(resident) => {
+                                crate::exec::groupby::try_execute_groupby_resident_only(
+                                    phys, &resident,
+                                )
+                            }
                             Err(_) => None,
                         };
                         match fast {
                             Some(r) => r?,
-                            None => crate::exec::groupby::execute_groupby(phys, &batch)?,
+                            None => {
+                                let batch = self.materialize_table(table)?;
+                                crate::exec::groupby::execute_groupby(phys, &batch)?
+                            }
                         }
                     }
                     (false, true) => {
@@ -5289,10 +5284,7 @@ impl Engine {
                 // synchronizes the stream internally, so we don't need a
                 // separate barrier between the predicate kernel and these
                 // reads.
-                let mut full: Vec<ArrayRef> = Vec::with_capacity(output_cols.len());
-                for col in output_cols {
-                    full.push(col.download_pinned(n_rows, &stream)?);
-                }
+                let full = DeviceCol::download_all_pinned(output_cols, n_rows, &stream)?;
                 crate::exec::compact::compact_arrays(&full, &host_mask)?
             } else {
                 // GPU-side path: prefix-scan + gather, download the compacted output.
@@ -5315,15 +5307,7 @@ impl Engine {
                 crate::exec::gpu_compact::download_columns(&gathered, &stream)?
             }
         } else {
-            // Stage-3 pinned downloads on the per-call stream. Each
-            // call synchronizes internally before reading, so the loop
-            // is correct even though `stream` was used for the kernel
-            // launch above.
-            let mut full: Vec<ArrayRef> = Vec::with_capacity(output_cols.len());
-            for col in output_cols {
-                full.push(col.download_pinned(n_rows, &stream)?);
-            }
-            full
+            DeviceCol::download_all_pinned(output_cols, n_rows, &stream)?
         };
 
         // NULLs of outputs over nullable columns arrive as hidden validity

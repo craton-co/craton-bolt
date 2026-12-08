@@ -299,32 +299,12 @@ use crate::exec::groupby_common::{filter_iter_to_f64, timestamp_array_from_i64};
 /// `resident` carries the device buffers. Currently only the Tier-1 shared-mem
 /// single-`SUM(Float64)`-by-`Int32` path is implemented on-device; everything
 /// else falls through.
-pub fn try_execute_groupby_resident(
-    plan: &PhysicalPlan,
-    resident: &crate::exec::gpu_table::GpuTable,
-    batch: &RecordBatch,
-) -> Option<BoltResult<RecordBatch>> {
-    if let Some(res) = crate::exec::groupby_shmem_exec::try_execute_resident(plan, resident, batch)
-    {
-        return Some(res);
-    }
-    if std::env::var("BOLT_DEVICE_PIPELINE").is_ok_and(|v| v == "0") {
-        return None;
-    }
-    let PhysicalPlan::Aggregate {
-        pre: None,
-        aggregate,
-        ..
-    } = plan
-    else {
-        return None;
-    };
+fn build_identity_pre_spec(
+    aggregate: &crate::plan::physical_plan::AggregateSpec,
+) -> Option<crate::plan::physical_plan::KernelSpec> {
     if aggregate.group_by.is_empty() {
         return None;
     }
-
-    // Collect only the input columns referenced by group_by keys or aggregates
-    // so the fused kernel never touches unreferenced columns.
     let mut used_names: Vec<String> = Vec::new();
     let mut push_name = |name: &str| {
         if !used_names.iter().any(|n| n == name) {
@@ -358,7 +338,6 @@ pub fn try_execute_groupby_resident(
             _ => return None,
         }
     }
-
     let mut cols: Vec<crate::plan::physical_plan::ColumnIO> = Vec::with_capacity(used_names.len());
     let mut ops: Vec<crate::plan::physical_plan::Op> = Vec::with_capacity(used_names.len() * 2);
     for (idx, name) in used_names.iter().enumerate() {
@@ -376,7 +355,7 @@ pub fn try_execute_groupby_resident(
             dtype: io.dtype,
         });
     }
-    let identity_spec = crate::plan::physical_plan::KernelSpec {
+    Some(crate::plan::physical_plan::KernelSpec {
         inputs: cols.clone(),
         outputs: cols,
         ops,
@@ -384,7 +363,39 @@ pub fn try_execute_groupby_resident(
         register_count: used_names.len() as u32,
         input_has_validity: vec![false; used_names.len()],
         output_has_validity: vec![false; used_names.len()],
+    })
+}
+
+pub fn try_execute_groupby_resident(
+    plan: &PhysicalPlan,
+    resident: &crate::exec::gpu_table::GpuTable,
+    batch: &RecordBatch,
+) -> Option<BoltResult<RecordBatch>> {
+    if batch.num_rows() != resident.n_rows {
+        return None;
+    }
+    try_execute_groupby_resident_only(plan, resident)
+}
+
+pub(crate) fn try_execute_groupby_resident_only(
+    plan: &PhysicalPlan,
+    resident: &crate::exec::gpu_table::GpuTable,
+) -> Option<BoltResult<RecordBatch>> {
+    if let Some(res) = crate::exec::groupby_shmem_exec::try_execute_resident_only(plan, resident) {
+        return Some(res);
+    }
+    if std::env::var("BOLT_DEVICE_PIPELINE").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let PhysicalPlan::Aggregate {
+        pre: None,
+        aggregate,
+        ..
+    } = plan
+    else {
+        return None;
     };
+    let identity_spec = build_identity_pre_spec(aggregate)?;
     match crate::exec::groupby_with_pre::try_execute_fused_resident(
         &identity_spec,
         aggregate,
@@ -414,6 +425,22 @@ pub fn execute_groupby(plan: &PhysicalPlan, table_batch: &RecordBatch) -> BoltRe
     // bit-for-bit unchanged. See `utf8_groupby` below.
     if let Some(res) = utf8_groupby::try_execute_groupby_utf8(plan, table_batch) {
         return res;
+    }
+    if let PhysicalPlan::Aggregate {
+        pre: None,
+        aggregate,
+        ..
+    } = plan
+    {
+        if let Some(id_spec) = build_identity_pre_spec(aggregate) {
+            if let Some(b) = crate::exec::groupby_with_pre::try_execute_fused_host_batch(
+                &id_spec,
+                aggregate,
+                table_batch,
+            )? {
+                return Ok(b);
+            }
+        }
     }
 
     // Layered fast-paths. Each `try_execute` returns `Some(_)` only if the
