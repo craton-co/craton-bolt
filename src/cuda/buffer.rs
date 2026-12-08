@@ -1439,6 +1439,8 @@ pub struct PinnedHostBuffer<T: Pod> {
     /// have to recompute (and so a future power-of-two-bucketed pool can
     /// hook in cleanly later).
     byte_len: usize,
+    /// Size class held in `pinned_pool` (`0` when unpooled / empty).
+    alloc_bytes: usize,
     /// The set of streams this buffer's pinned pages have been enqueued on
     /// (via [`PinnedHostBuffer::mark_stream_use`]). Callers that enqueue
     /// async work referencing `self.ptr` (H2D / D2H DMA, kernels that touch
@@ -1489,6 +1491,7 @@ impl<T: Pod> PinnedHostBuffer<T> {
                 ptr: std::ptr::null_mut(),
                 len: 0,
                 byte_len: 0,
+                alloc_bytes: 0,
                 used_streams: Mutex::new(StreamSet::default()),
             });
         }
@@ -1499,20 +1502,12 @@ impl<T: Pod> PinnedHostBuffer<T> {
                 size_of::<T>()
             ))
         })?;
-        // SAFETY: `byte_len > 0` by construction (len > 0 and size_of::<T>
-        // is at least 1 for any `Pod`). Driver returns a non-null pointer
-        // on success.
-        //
-        // Note: this path goes through the raw FFI even under
-        // `--features cudarc` because cudarc 0.13's `driver` feature does
-        // not expose `cuMemAllocHost_v2`. That's fine — the pointer is
-        // bit-compatible with the driver, just like our other shared FFI
-        // boundary points.
-        let raw = unsafe { cuda_sys::mem_alloc_host(byte_len)? };
+        let (raw, alloc_bytes) = crate::cuda::pinned_pool::alloc(byte_len)?;
         Ok(Self {
             ptr: raw as *mut T,
             len,
             byte_len,
+            alloc_bytes,
             used_streams: Mutex::new(StreamSet::default()),
         })
     }
@@ -1586,6 +1581,7 @@ impl<T: Pod> PinnedHostBuffer<T> {
         self.ptr = std::ptr::null_mut();
         self.len = 0;
         self.byte_len = 0;
+        self.alloc_bytes = 0;
     }
 
     /// Borrow as a shared slice. Safe: `T: Pod` so any bit pattern is a
@@ -1797,18 +1793,8 @@ impl<T: Pod> Drop for PinnedHostBuffer<T> {
         let streams = self.used_streams.lock();
         if streams.is_empty() {
             drop(streams);
-            // No stream ever referenced these pages, so nothing can still be
-            // DMA-ing into them; free directly. (The loop below would also be
-            // a zero-iteration no-op, but the explicit guard documents the
-            // fast path and keeps parity with `GpuBuffer::Drop`.)
-            // SAFETY: see the `cuMemFreeHost` SAFETY note below; here there is
-            // additionally no outstanding async work to fence against.
-            let rc = unsafe { cuda_sys::mem_free_host(self.ptr as *mut std::ffi::c_void) };
-            if let Err(e) = rc {
-                log::warn!(
-                    "craton-bolt: cuMemFreeHost failed ({:?}); pinned host buffer leaked",
-                    e
-                );
+            unsafe {
+                crate::cuda::pinned_pool::free(self.ptr as *mut std::ffi::c_void, self.alloc_bytes);
             }
             return;
         }
@@ -1851,20 +1837,8 @@ impl<T: Pod> Drop for PinnedHostBuffer<T> {
             }
         }
         drop(streams);
-        // SAFETY: `self.ptr` came from `cuMemAllocHost_v2` and we have
-        // unique ownership (move-only, `!Sync`). The stream sync above
-        // is best-effort; the caller is still responsible for the
-        // overall lifetime contract on `memcpy_*_async` (see
-        // `mark_stream_use`).
-        // Cast via `*mut std::ffi::c_void` so we don't pull `libc` into the
-        // module's `use` list just for this one type — `std::ffi::c_void`
-        // and `libc::c_void` are the same alias.
-        let rc = unsafe { cuda_sys::mem_free_host(self.ptr as *mut std::ffi::c_void) };
-        if let Err(e) = rc {
-            log::warn!(
-                "craton-bolt: cuMemFreeHost failed ({:?}); pinned host buffer leaked",
-                e
-            );
+        unsafe {
+            crate::cuda::pinned_pool::free(self.ptr as *mut std::ffi::c_void, self.alloc_bytes);
         }
     }
 }
