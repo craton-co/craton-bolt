@@ -41,6 +41,37 @@ pub(crate) fn coercible(lit: &Literal, target: DataType) -> bool {
     lit.dtype() != Some(target) && place(lit, target).is_some()
 }
 
+/// Exact `Literal::Decimal128` form of a finite `Float32`/`Float64` literal
+/// when its shortest round-trip decimal representation fits in `Decimal128`
+/// (`1 <= precision <= 38`, `0 <= scale <= precision`).
+pub(crate) fn decimal_literal(lit: &Literal) -> Option<Literal> {
+    if !matches!(lit, Literal::Float32(_) | Literal::Float64(_)) {
+        return None;
+    }
+    let (mantissa, scale) = decimal_value(lit)?;
+    let target_scale = scale.max(0);
+    if target_scale > 38 {
+        return None;
+    }
+    let Scaled::Value {
+        floor: v,
+        exact: true,
+    } = rescale(mantissa, scale, target_scale)
+    else {
+        return None;
+    };
+    let digits = if v == 0 {
+        1
+    } else {
+        v.unsigned_abs().ilog10() as u8 + 1
+    };
+    let p = digits.max(target_scale as u8).max(1);
+    if p > 38 {
+        return None;
+    }
+    Some(Literal::Decimal128(v, p, target_scale as i8))
+}
+
 /// Rewrite every comparison between an expression and a differently typed,
 /// coercible constant in `plan` (subqueries included). Comparisons whose
 /// operand type cannot be resolved are left for the type checker to report.
@@ -316,31 +347,76 @@ fn coerce_comparison(e: &Expr, schema: &Schema) -> Option<Expr> {
     Some(rewrite(op, operand.clone(), place(lit, target)?))
 }
 
-/// Coerce every comparison inside `root` against `schema`. Iterative, so a
-/// long `OR` / `AND` chain costs no stack.
+fn coerce_decimal_arith(e: &Expr, schema: &Schema) -> Option<Expr> {
+    let Expr::Binary { op, left, right } = e else {
+        return None;
+    };
+    if !matches!(
+        *op,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+    ) {
+        return None;
+    }
+    match (left.as_ref(), right.as_ref()) {
+        (Expr::Literal(_), Expr::Literal(_)) => None,
+        (operand, Expr::Literal(lit)) if operand.dtype(schema).is_ok_and(|dt| dt.is_decimal()) => {
+            Some(binary(
+                *op,
+                operand.clone(),
+                Expr::Literal(decimal_literal(lit)?),
+            ))
+        }
+        (Expr::Literal(lit), operand) if operand.dtype(schema).is_ok_and(|dt| dt.is_decimal()) => {
+            Some(binary(
+                *op,
+                Expr::Literal(decimal_literal(lit)?),
+                operand.clone(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Coerce every comparison and decimal literal arithmetic inside `root`
+/// against `schema`. `AND` / `OR` chains stay iterative so long boolean chains
+/// cost no call stack; non-logical sub-expressions coerce bottom-up so inner
+/// decimal arithmetic (`d * 1.5 > 3.0`) resolves before its enclosing op.
 fn coerce_expr(root: &mut Expr, schema: &Schema) {
+    coerce_expr_bounded(root, schema, 0);
+}
+
+fn coerce_expr_bounded(root: &mut Expr, schema: &Schema, depth: usize) {
+    if depth > crate::plan::sql_frontend::MAX_RECURSION_DEPTH {
+        return;
+    }
     let mut stack: Vec<&mut Expr> = vec![root];
     while let Some(e) = stack.pop() {
-        if let Some(coerced) = coerce_comparison(e, schema) {
-            *e = coerced;
-        }
         match e {
-            Expr::Column(_) | Expr::Literal(_) => {}
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                left,
+                right,
+            } => {
                 stack.push(left);
                 stack.push(right);
+                continue;
             }
-            Expr::Unary { operand, .. } => stack.push(operand),
+            Expr::Column(_) | Expr::Literal(_) => continue,
+            Expr::Binary { left, right, .. } => {
+                coerce_expr_bounded(left, schema, depth + 1);
+                coerce_expr_bounded(right, schema, depth + 1);
+            }
+            Expr::Unary { operand, .. } => coerce_expr_bounded(operand, schema, depth + 1),
             Expr::Case {
                 branches,
                 else_branch,
             } => {
                 for (when, then) in branches {
-                    stack.push(when);
-                    stack.push(then);
+                    coerce_expr_bounded(when, schema, depth + 1);
+                    coerce_expr_bounded(then, schema, depth + 1);
                 }
-                if let Some(e) = else_branch {
-                    stack.push(e);
+                if let Some(el) = else_branch {
+                    coerce_expr_bounded(el, schema, depth + 1);
                 }
             }
             Expr::Like { expr, .. }
@@ -348,13 +424,22 @@ fn coerce_expr(root: &mut Expr, schema: &Schema) {
             | Expr::CastFormat { expr, .. }
             | Expr::Extract { expr, .. }
             | Expr::DateTrunc { expr, .. }
-            | Expr::Alias(expr, _) => stack.push(expr),
-            Expr::ScalarFn { args, .. } => stack.extend(args.iter_mut()),
+            | Expr::Alias(expr, _) => coerce_expr_bounded(expr, schema, depth + 1),
+            Expr::ScalarFn { args, .. } => {
+                for arg in args {
+                    coerce_expr_bounded(arg, schema, depth + 1);
+                }
+            }
             Expr::ScalarSubquery(plan) => coerce_node(plan),
             Expr::InSubquery { expr, subquery, .. } => {
                 coerce_node(subquery);
-                stack.push(expr);
+                coerce_expr_bounded(expr, schema, depth + 1);
             }
+        }
+        if let Some(coerced) = coerce_decimal_arith(e, schema) {
+            *e = coerced;
+        } else if let Some(coerced) = coerce_comparison(e, schema) {
+            *e = coerced;
         }
     }
 }
