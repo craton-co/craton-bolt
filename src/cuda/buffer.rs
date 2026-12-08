@@ -387,6 +387,13 @@ impl<T: Pod> GpuBuffer<T> {
         Ok(buf)
     }
 
+    /// Allocate `len` elements without zeroing device memory (`T: Pod`).
+    pub(crate) fn uninit(len: usize) -> BoltResult<Self> {
+        let mut buf = Self::with_capacity(len)?;
+        buf.len = len;
+        Ok(buf)
+    }
+
     /// Number of valid `T` elements currently in the buffer.
     pub fn len(&self) -> usize {
         self.len
@@ -1339,6 +1346,7 @@ impl<T: Pod> Drop for GpuBuffer<T> {
         if self.ptr == 0 {
             return;
         }
+        crate::exec::groupby_common::invalidate_device_bounds(self.ptr);
         let streams = self.used_streams.lock();
         match &self.backing {
             BufferBacking::DevicePool => {
@@ -1691,6 +1699,47 @@ impl<T: Pod> PinnedHostBuffer<T> {
             self.byte_len
         );
         self.len = new_len;
+    }
+
+    /// Convert a synchronized `PinnedHostBuffer<T>` into an Arrow [`arrow_buffer::ScalarBuffer<T>`].
+    ///
+    /// Under `--features cudarc` (where the primary CUDA context lives for the
+    /// lifetime of the process), wraps the 4 KiB-aligned page-locked allocation
+    /// zero-copy via `Buffer::from_custom_allocation` so `Drop` recycles the
+    /// block directly into `pinned_pool` with zero heap `memcpy` or page faults.
+    pub(crate) fn into_arrow_scalar_buffer(self) -> arrow_buffer::ScalarBuffer<T>
+    where
+        T: arrow_buffer::ArrowNativeType,
+    {
+        #[cfg(all(feature = "cudarc", not(feature = "cuda-stub")))]
+        {
+            if self.len == 0 || self.ptr.is_null() {
+                return arrow_buffer::ScalarBuffer::from(Vec::<T>::new());
+            }
+            // Caller has already synchronized the D2H stream; clear recorded
+            // streams so eventual `Drop` (possibly on another thread) never
+            // touches a stream handle.
+            self.used_streams.lock().streams.clear();
+            let elem_len = self.len;
+            let byte_len = self.byte_len();
+            let nn = std::ptr::NonNull::new(self.ptr as *mut u8)
+                .expect("non-empty PinnedHostBuffer has non-null ptr");
+            #[allow(dead_code)]
+            struct FrozenPinned<U: Pod>(PinnedHostBuffer<U>);
+            // SAFETY: `FrozenPinned` exposes no interior mutability or mutable
+            // access; `Drop` only returns `(ptr, alloc_bytes)` to the Mutex-guarded
+            // `pinned_pool`.
+            unsafe impl<U: Pod> Send for FrozenPinned<U> {}
+            unsafe impl<U: Pod> Sync for FrozenPinned<U> {}
+            impl<U: Pod> std::panic::RefUnwindSafe for FrozenPinned<U> {}
+            let owner = std::sync::Arc::new(FrozenPinned(self));
+            let buf = unsafe { arrow_buffer::Buffer::from_custom_allocation(nn, byte_len, owner) };
+            arrow_buffer::ScalarBuffer::new(buf, 0, elem_len)
+        }
+        #[cfg(not(all(feature = "cudarc", not(feature = "cuda-stub"))))]
+        {
+            arrow_buffer::Buffer::from_slice_ref(self.as_slice()).into()
+        }
     }
 }
 

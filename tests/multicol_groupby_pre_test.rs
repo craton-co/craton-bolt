@@ -944,3 +944,154 @@ fn e2e_resident_groupby_with_pre_matches_host_and_increments_device_pipelines() 
     assert!(after3 > before3);
     assert_eq!(b3.num_rows(), 0);
 }
+
+#[test]
+#[ignore = "requires CUDA runtime"]
+fn e2e_direct_shmem_replace_bounds_sparse_high_card_and_worker_drop() {
+    use craton_bolt::metrics::{metrics, Counter};
+
+    let mut engine = craton_bolt::Engine::new().expect("Engine::new failed");
+
+    // 1) Bounds-cache invalidation across `replace_table` with identical row count
+    //    (so `mem_pool` reuses the exact same `CUdeviceptr`s) + `.shared` direct path (`R <= 1024`).
+    let n = 512usize;
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("k1", ArrowDataType::Int32, false),
+        ArrowField::new("k2", ArrowDataType::Int32, false),
+        ArrowField::new("v_i64", ArrowDataType::Int64, false),
+    ]));
+    let b_narrow = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(
+                (0..n).map(|i| (i % 4) as i32).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int32Array::from(
+                (0..n).map(|i| ((i / 4) % 8) as i32).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int64Array::from(
+                (0..n).map(|i| (i as i64) * 10 - 500).collect::<Vec<_>>(),
+            )) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("dyn_bounds", b_narrow).unwrap();
+
+    let before = metrics().counter(Counter::DevicePipelines).get();
+    let r1 = engine
+        .sql("SELECT k1, k2, SUM(v_i64), MIN(v_i64), MAX(v_i64), COUNT(*) FROM dyn_bounds GROUP BY k1, k2")
+        .unwrap()
+        .into_record_batch();
+    assert!(metrics().counter(Counter::DevicePipelines).get() > before);
+    assert_eq!(r1.num_rows(), 32);
+
+    // Replace with negative & shifted domain `k1 in -100..-90`, `k2 in 500..550` (`R = 10 * 51 = 510 <= 1024`),
+    // same row count `n = 512`. If stale `[0..3] x [0..7]` bounds survived pool recycling, this would corrupt slots.
+    let mut expected_neg: HashMap<(i32, i32), (i64, i64, i64, i64)> = HashMap::new();
+    let mut k1_neg = Vec::with_capacity(n);
+    let mut k2_neg = Vec::with_capacity(n);
+    let mut v_neg = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = -100 + (i % 10) as i32;
+        let b = 500 + ((i * 7) % 50) as i32;
+        let v = (i as i64) * 3 - 1000;
+        k1_neg.push(a);
+        k2_neg.push(b);
+        v_neg.push(v);
+        let e = expected_neg.entry((a, b)).or_insert((0, i64::MAX, i64::MIN, 0));
+        e.0 += v;
+        e.1 = e.1.min(v);
+        e.2 = e.2.max(v);
+        e.3 += 1;
+    }
+    let b_shifted = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k1_neg)) as ArrayRef,
+            Arc::new(Int32Array::from(k2_neg)) as ArrayRef,
+            Arc::new(Int64Array::from(v_neg)) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.replace_table("dyn_bounds", b_shifted).unwrap();
+
+    let before2 = metrics().counter(Counter::DevicePipelines).get();
+    let r2 = engine
+        .sql("SELECT k1, k2, SUM(v_i64), MIN(v_i64), MAX(v_i64), COUNT(*) FROM dyn_bounds GROUP BY k1, k2")
+        .unwrap()
+        .into_record_batch();
+    assert!(metrics().counter(Counter::DevicePipelines).get() > before2);
+    assert_eq!(r2.num_rows(), expected_neg.len());
+    let c_k1 = r2.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    let c_k2 = r2.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+    let c_sum = r2.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+    let c_min = r2.column(3).as_any().downcast_ref::<Int64Array>().unwrap();
+    let c_max = r2.column(4).as_any().downcast_ref::<Int64Array>().unwrap();
+    let c_cnt = r2.column(5).as_any().downcast_ref::<Int64Array>().unwrap();
+    let mut prev_pair: Option<(i32, i32)> = None;
+    for row in 0..r2.num_rows() {
+        let pair = (c_k1.value(row), c_k2.value(row));
+        if let Some(p) = prev_pair {
+            assert!(p < pair, "direct unpack must emit strictly ascending (k1, k2): {p:?} vs {pair:?}");
+        }
+        prev_pair = Some(pair);
+        let want = expected_neg[&pair];
+        assert_eq!((c_sum.value(row), c_min.value(row), c_max.value(row), c_cnt.value(row)), want);
+    }
+
+    // Cross-thread drop of zero-copy pinned Arrow RecordBatch on a fresh OS thread with no CUDA context.
+    std::thread::spawn(move || {
+        assert_eq!(r2.num_rows(), expected_neg.len());
+        drop(r2);
+    })
+    .join()
+    .expect("worker thread drop");
+
+    // 2) Sparse high-cardinality (> 65_536 groups, span > DIRECT_MAX_SLOTS = 4_194_304)
+    //    exercising `compile_fused_groupby_kernel` + `compile_hash_unpack_kernel` (`emit_packed = false`).
+    let n_sparse = 90_000usize;
+    let sparse_batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id_hi", ArrowDataType::Int32, false),
+            ArrowField::new("id_lo", ArrowDataType::Int32, false),
+            ArrowField::new("val", ArrowDataType::Float64, false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(
+                (0..n_sparse).map(|i| ((i % 75_000) * 100) as i32).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int32Array::from(
+                (0..n_sparse).map(|i| -50_000 + (i % 75_000) as i32).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Float64Array::from(vec![1.5f64; n_sparse])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("sparse_hc", sparse_batch).unwrap();
+    let before3 = metrics().counter(Counter::DevicePipelines).get();
+    let r3 = engine
+        .sql("SELECT id_hi, id_lo, SUM(val), COUNT(*) FROM sparse_hc GROUP BY id_hi, id_lo")
+        .unwrap()
+        .into_record_batch();
+    assert!(metrics().counter(Counter::DevicePipelines).get() > before3);
+    assert_eq!(r3.num_rows(), 75_000);
+    let r3_cnt = r3.column(3).as_any().downcast_ref::<Int64Array>().unwrap();
+    let total_cnt: i64 = r3_cnt.values().iter().sum();
+    assert_eq!(total_cnt, n_sparse as i64);
+
+    // 3) Resident `SUM(Int64)` overflow must decline fused fast path and raise `BoltError::Type`.
+    let ov_res = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![2, 2])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![i64::MAX, 5])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("ov_res", ov_res).unwrap();
+    match engine.sql("SELECT k1, k2, SUM(v_i64) FROM ov_res GROUP BY k1, k2") {
+        Err(BoltError::Type(msg)) => assert!(msg.contains("SUM(integer) overflow"), "got: {msg}"),
+        other => panic!("expected BoltError::Type overflow, got {other:?}"),
+    }
+}

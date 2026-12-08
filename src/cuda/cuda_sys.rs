@@ -933,6 +933,7 @@ impl Drop for CudaContext {
         // `cuStreamCreate` regardless of the `cudarc` feature, so they must be
         // released via the matching raw `cuStreamDestroy_v2` while the context
         // (cudarc's primary, or the hand-rolled one) is alive.
+        crate::exec::groupby_common::clear_device_bounds();
         crate::cuda::pinned_pool::drain();
         crate::cuda::stream_pool::drain();
 

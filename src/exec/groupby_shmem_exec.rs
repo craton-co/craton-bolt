@@ -35,11 +35,8 @@ use crate::exec::gpu_table::{GpuColumnData, GpuTable};
 use crate::exec::groupby_shmem_dispatch::{dispatch, AggOp, DispatchInputs, GroupByStrategy};
 use crate::exec::groupby_shmem_launch::{tune, TuneInputs};
 use crate::exec::launch::{launch_with_geometry, CudaStream, KernelArgs};
+use crate::exec::groupby_common::{device_bounds_i32_ptr, device_bounds_i64_ptr};
 use crate::exec::module_cache;
-use crate::exec::n_rows_to_u32;
-use crate::jit::agg_kernels::{
-    compile_reduction_kernel, ReduceOp, BLOCK_SIZE as REDUCE_BLOCK_SIZE, REDUCTION_KERNEL_ENTRY,
-};
 use crate::jit::shmem_sum_kernel::{
     compile_shmem_sum_kernel, BLOCK_GROUPS, BLOCK_THREADS, KERNEL_ENTRY,
 };
@@ -383,8 +380,8 @@ fn try_execute_resident_i32_f64(
     if keys_gpu.is_empty() {
         return Some(build_empty_result(plan));
     }
-    let max_key = reduce_i32_device(keys_gpu, ReduceOp::Max, &stream).ok()?;
-    let min_key = reduce_i32_device(keys_gpu, ReduceOp::Min, &stream).ok()?;
+    let (min_key, max_key) =
+        device_bounds_i32_ptr(keys_gpu.device_ptr(), keys_gpu.len(), &stream).ok()?;
     if min_key < 0 {
         return None;
     }
@@ -461,60 +458,6 @@ fn resident_vals<'a>(rt: &'a GpuTable, name: &str) -> Option<ResidentVals<'a>> {
         .or_else(|| resident_i32(rt, name).map(ResidentVals::I32))
 }
 
-/// On-device `i64` MIN/MAX (the `Int64` twin of [`reduce_i32_device`]).
-fn reduce_i64_device(vals: &GpuVec<i64>, op: ReduceOp, stream: &CudaStream) -> BoltResult<i64> {
-    let n_rows = vals.len();
-    let mut n_rows_u32: u32 = n_rows_to_u32(n_rows)?;
-    let block = REDUCE_BLOCK_SIZE;
-    let grid_x = n_rows_u32.div_ceil(block).max(1);
-    let partials = GpuVec::<i64>::zeros_async(grid_x as usize, stream.raw())?;
-    let module = module_cache::get_or_build_module(
-        module_path!(),
-        format!("groupby_shmem_reduce:{:?}:Int64", op),
-        None,
-        || compile_reduction_kernel(op, DataType::Int64),
-    )?;
-    let function = module.function(REDUCTION_KERNEL_ENTRY)?;
-    let mut input_ptr: CUdeviceptr = vals.device_ptr();
-    let mut output_ptr: CUdeviceptr = partials.device_ptr();
-    let mut kernel_params: [*mut std::ffi::c_void; 3] = [
-        &mut input_ptr as *mut CUdeviceptr as *mut std::ffi::c_void,
-        &mut output_ptr as *mut CUdeviceptr as *mut std::ffi::c_void,
-        &mut n_rows_u32 as *mut u32 as *mut std::ffi::c_void,
-    ];
-    // SAFETY: `function` is borrowed from a live module; every param slot
-    // points to a stack local (or the resident `vals` / owned `partials`
-    // buffers) that outlives the synchronize below.
-    unsafe {
-        cuda_sys::check(cuda_sys::cuLaunchKernel(
-            function.raw(),
-            grid_x,
-            1,
-            1,
-            block,
-            1,
-            1,
-            0,
-            stream.raw(),
-            kernel_params.as_mut_ptr(),
-            std::ptr::null_mut(),
-        ))?;
-    }
-    stream.synchronize()?;
-    let _ = (input_ptr, output_ptr);
-    let host_partials = partials.to_vec()?;
-    let folded = match op {
-        ReduceOp::Max => host_partials.iter().copied().max(),
-        ReduceOp::Min => host_partials.iter().copied().min(),
-        other => {
-            return Err(BoltError::Other(format!(
-                "reduce_i64_device: only MIN/MAX supported, got {other:?}"
-            )))
-        }
-    };
-    folded.ok_or_else(|| BoltError::Other("reduce_i64_device: kernel produced no partials".into()))
-}
-
 /// Resident Tier-1 SUM for every supported (key, value) pair except
 /// `(Int32, Float64)`, which [`try_execute_resident`] handles itself. Returns
 /// `None` (fall back to the guarded general path) whenever a precondition
@@ -587,14 +530,11 @@ fn try_execute_resident_typed(
     let stream = CudaStream::null_or_default();
     // Key range → slot count; negative or too-wide keys decline.
     let (min_key, max_key) = match &keys {
-        ResidentKeys::I32(k) => (
-            i64::from(reduce_i32_device(k, ReduceOp::Min, &stream).ok()?),
-            i64::from(reduce_i32_device(k, ReduceOp::Max, &stream).ok()?),
-        ),
-        ResidentKeys::I64(k) => (
-            reduce_i64_device(k, ReduceOp::Min, &stream).ok()?,
-            reduce_i64_device(k, ReduceOp::Max, &stream).ok()?,
-        ),
+        ResidentKeys::I32(k) => {
+            let (lo, hi) = device_bounds_i32_ptr(k.device_ptr(), k.len(), &stream).ok()?;
+            (i64::from(lo), i64::from(hi))
+        }
+        ResidentKeys::I64(k) => device_bounds_i64_ptr(k.device_ptr(), k.len(), &stream).ok()?,
     };
     if min_key < 0 || max_key >= i64::from(SHARED_MEM_MAX_GROUPS.min(BLOCK_GROUPS)) {
         return None;
@@ -603,8 +543,7 @@ fn try_execute_resident_typed(
     // Overflow bound for Int64 values (Int32 values cannot overflow: at most
     // 2^32 rows of |v| <= 2^31 stay below 2^63).
     if let ResidentVals::I64(v) = &vals {
-        let lo = reduce_i64_device(v, ReduceOp::Min, &stream).ok()?;
-        let hi = reduce_i64_device(v, ReduceOp::Max, &stream).ok()?;
+        let (lo, hi) = device_bounds_i64_ptr(v.device_ptr(), v.len(), &stream).ok()?;
         let bound = u128::from(lo.unsigned_abs().max(hi.unsigned_abs()));
         if bound * n_rows as u128 > i64::MAX as u128 {
             return None;
@@ -842,70 +781,6 @@ fn resident_f64<'a>(rt: &'a GpuTable, name: &str) -> Option<&'a GpuVec<f64>> {
         GpuColumnData::F64 { values, .. } => Some(values),
         _ => None,
     }
-}
-
-/// On-device `i32` MIN/MAX reduction over a resident key buffer, replacing the
-/// host `scan_max_nonneg_key` pass for the resident path. The keys already live
-/// on the device, so this is a coalesced device scan instead of a branchy host
-/// loop over 10M `i32` (~14 ms). Reuses the scalar reduction kernel
-/// (`agg_kernels::compile_reduction_kernel`): one partial per block, folded on
-/// the host (a few thousand `i32`s — negligible).
-///
-/// Caller must ensure `keys.len() > 0`.
-fn reduce_i32_device(keys: &GpuVec<i32>, op: ReduceOp, stream: &CudaStream) -> BoltResult<i32> {
-    let n_rows = keys.len();
-    let mut n_rows_u32: u32 = n_rows_to_u32(n_rows)?;
-    let block = REDUCE_BLOCK_SIZE;
-    let grid_x = n_rows_u32.div_ceil(block).max(1);
-    let partials = GpuVec::<i32>::zeros_async(grid_x as usize, stream.raw())?;
-
-    let module = module_cache::get_or_build_module(
-        module_path!(),
-        format!("groupby_shmem_reduce:{:?}:Int32", op),
-        None,
-        || compile_reduction_kernel(op, DataType::Int32),
-    )?;
-    let function = module.function(REDUCTION_KERNEL_ENTRY)?;
-
-    let mut input_ptr: CUdeviceptr = keys.device_ptr();
-    let mut output_ptr: CUdeviceptr = partials.device_ptr();
-    let mut kernel_params: [*mut std::ffi::c_void; 3] = [
-        &mut input_ptr as *mut CUdeviceptr as *mut std::ffi::c_void,
-        &mut output_ptr as *mut CUdeviceptr as *mut std::ffi::c_void,
-        &mut n_rows_u32 as *mut u32 as *mut std::ffi::c_void,
-    ];
-    // SAFETY: `function` is borrowed from a live module; every param slot
-    // points to a stack local (or the resident `keys` / owned `partials`
-    // buffers) that outlives the synchronize below.
-    unsafe {
-        cuda_sys::check(cuda_sys::cuLaunchKernel(
-            function.raw(),
-            grid_x,
-            1,
-            1,
-            block,
-            1,
-            1,
-            0,
-            stream.raw(),
-            kernel_params.as_mut_ptr(),
-            std::ptr::null_mut(),
-        ))?;
-    }
-    stream.synchronize()?;
-    let _ = (input_ptr, output_ptr);
-
-    let host_partials = partials.to_vec()?;
-    let folded = match op {
-        ReduceOp::Max => host_partials.iter().copied().max(),
-        ReduceOp::Min => host_partials.iter().copied().min(),
-        other => {
-            return Err(BoltError::Other(format!(
-                "reduce_i32_device: only MIN/MAX supported, got {other:?}"
-            )))
-        }
-    };
-    folded.ok_or_else(|| BoltError::Other("reduce_i32_device: kernel produced no partials".into()))
 }
 
 /// Build a 0-row output `RecordBatch` matching the plan's output schema.

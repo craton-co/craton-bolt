@@ -44,9 +44,9 @@ use crate::exec::expr_agg;
 use crate::exec::gpu_table::{GpuColumnData, GpuTable};
 use crate::exec::groupby::{identity_f32, identity_f64};
 use crate::exec::groupby_common::{
-    build_key_arrays_from_keys, build_output_arrow_schema, download_pinned_f32,
-    download_pinned_f64, download_pinned_i32, download_pinned_i64, identity_i32, identity_i64,
-    next_pow2, pack_array, KeyComponent, Scalars,
+    build_key_arrays_from_keys, build_output_arrow_schema, device_bounds_i32_ptr,
+    device_bounds_i64_ptr, identity_i32, identity_i64, next_pow2, pack_array, KeyComponent,
+    Scalars,
 };
 use crate::exec::launch::{grid_x_for, CudaStream};
 use crate::exec::module_cache;
@@ -55,10 +55,11 @@ use crate::jit::agg_kernels::ReduceOp;
 use crate::jit::compile_ptx;
 use crate::jit::hash_kernels::{packed_validity_word_count, I64_EMPTY_SENTINEL};
 use crate::jit::ptx_gen::{
-    compile_fused_groupby_kernel, FusedGroupAgg, FusedGroupKey, FUSED_GROUPBY_BLOCK_SIZE,
+    compile_direct_groupby_kernel, compile_direct_unpack_kernel, compile_fused_groupby_kernel,
+    compile_hash_unpack_kernel, FusedGroupAgg, FusedGroupKey, FUSED_GROUPBY_BLOCK_SIZE,
 };
 use crate::plan::logical_plan::{AggregateExpr, DataType, Expr, Literal, TimeUnit};
-use crate::plan::physical_plan::{AggregateSpec, ColumnIO, KernelSpec, PhysicalPlan};
+use crate::plan::physical_plan::{AggregateSpec, ColumnIO, KernelSpec, Op, PhysicalPlan, Reg};
 
 /// PTX entry-point name for the pre-projection kernel.
 const PRE_KERNEL_ENTRY: &str = "bolt_pre_kernel";
@@ -122,6 +123,7 @@ pub fn execute_groupby_with_pre(
 
 const RES_FILL_B64: &str = "bolt_res_fill_b64";
 const RES_FILL_B32: &str = "bolt_res_fill_b32";
+const RES_BITSET_COUNTS: &str = "bolt_bitset_block_counts";
 
 fn resident_groupby_ptx() -> String {
     format!(
@@ -170,6 +172,77 @@ fn resident_groupby_ptx() -> String {
     st.global.b32 [%rd2], %r5;
     ret;
 }}
+
+.visible .entry {RES_BITSET_COUNTS}(
+    .param .u64 p_bits,
+    .param .u64 p_word_offs,
+    .param .u64 p_block_totals,
+    .param .u32 p_n_words
+)
+{{
+    .shared .align 4 .b8 s_scan[1024];
+    .reg .pred %p<5>;
+    .reg .b32 %r<14>;
+    .reg .b64 %rd<13>;
+
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %ctaid.x;
+    shl.b32 %r2, %r1, 8;
+    add.u32 %r3, %r2, %r0;
+    ld.param.u64 %rd0, [p_bits];
+    ld.param.u64 %rd1, [p_word_offs];
+    ld.param.u64 %rd2, [p_block_totals];
+    ld.param.u32 %r4, [p_n_words];
+    cvta.to.global.u64 %rd0, %rd0;
+    cvta.to.global.u64 %rd1, %rd1;
+    cvta.to.global.u64 %rd2, %rd2;
+
+    mov.u32 %r5, 0;
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra LOAD_DONE;
+    mul.wide.u32 %rd3, %r3, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.nc.u32 %r6, [%rd4];
+    popc.b32 %r5, %r6;
+LOAD_DONE:
+    mov.u64 %rd8, s_scan;
+    mul.wide.u32 %rd9, %r0, 4;
+    add.u64 %rd10, %rd8, %rd9;
+    mov.u32 %r8, %r5;
+    st.shared.u32 [%rd10], %r8;
+    bar.sync 0;
+
+    mov.u32 %r9, 1;
+SCAN_STEP:
+    mov.u32 %r10, 0;
+    setp.ge.u32 %p1, %r0, %r9;
+    @!%p1 bra SCAN_BAR;
+    sub.u32 %r11, %r0, %r9;
+    mul.wide.u32 %rd11, %r11, 4;
+    add.u64 %rd12, %rd8, %rd11;
+    ld.shared.u32 %r10, [%rd12];
+SCAN_BAR:
+    bar.sync 0;
+    add.u32 %r8, %r8, %r10;
+    st.shared.u32 [%rd10], %r8;
+    bar.sync 0;
+    shl.b32 %r9, %r9, 1;
+    setp.lt.u32 %p2, %r9, 256;
+    @%p2 bra SCAN_STEP;
+
+    @%p0 bra WRITE_BLK;
+    sub.u32 %r12, %r8, %r5;
+    mul.wide.u32 %rd5, %r3, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    st.global.u32 [%rd6], %r12;
+WRITE_BLK:
+    setp.ne.u32 %p3, %r0, 255;
+    @%p3 ret;
+    mul.wide.u32 %rd7, %r1, 4;
+    add.u64 %rd7, %rd2, %rd7;
+    st.global.u32 [%rd7], %r8;
+    ret;
+}}
 "#
     )
 }
@@ -185,7 +258,7 @@ fn launch_res_op(
     }
     let module = module_cache::get_or_build_module(
         module_path!(),
-        "groupby_resident_ops_v1".to_string(),
+        "groupby_resident_ops_v2".to_string(),
         None,
         || Ok(resident_groupby_ptx()),
     )?;
@@ -225,7 +298,9 @@ fn fill_device_b64<T: Pod>(
         &mut v as *mut u64 as *mut c_void,
         &mut n32 as *mut u32 as *mut c_void,
     ];
-    launch_res_op(RES_FILL_B64, n, &mut params, stream)
+    launch_res_op(RES_FILL_B64, n, &mut params, stream)?;
+    dst.mark_stream_use(stream.raw());
+    Ok(())
 }
 
 fn fill_device_b32<T: Pod>(
@@ -243,7 +318,9 @@ fn fill_device_b32<T: Pod>(
         &mut v as *mut u32 as *mut c_void,
         &mut n32 as *mut u32 as *mut c_void,
     ];
-    launch_res_op(RES_FILL_B32, n, &mut params, stream)
+    launch_res_op(RES_FILL_B32, n, &mut params, stream)?;
+    dst.mark_stream_use(stream.raw());
+    Ok(())
 }
 
 /// Fully on-device fast path for `PhysicalPlan::Aggregate { pre: Some(_), group_by: non-empty }`.
@@ -376,6 +453,25 @@ pub(crate) fn try_execute_fused_resident(
         return Ok(None);
     }
 
+    // Map pass-through pre outputs (`LoadColumn -> Store`) back to their resident input index.
+    let mut reg_to_in_col: HashMap<Reg, usize> = HashMap::new();
+    let mut out_to_in_col: Vec<Option<usize>> = vec![None; pre_spec.outputs.len()];
+    for op in &pre_spec.ops {
+        match *op {
+            Op::LoadColumn { dst, col_idx, .. } => {
+                reg_to_in_col.insert(dst, col_idx);
+            }
+            Op::Store { src, col_idx, .. } => {
+                if col_idx < out_to_in_col.len() {
+                    out_to_in_col[col_idx] = reg_to_in_col.get(&src).copied();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let stream = CudaStream::null_or_default();
+
     let mut fused_aggs: Vec<FusedGroupAgg> = Vec::with_capacity(aggregate.aggregates.len());
     for agg in &aggregate.aggregates {
         match agg {
@@ -401,7 +497,20 @@ pub(crate) fn try_execute_fused_resident(
                 let in_dtype = pre_spec.outputs[pre_ord].dtype;
                 let op = ReduceOp::from_agg(agg)?;
                 match (op, in_dtype) {
-                    (ReduceOp::Sum, DataType::Int64) => return Ok(None),
+                    (ReduceOp::Sum, DataType::Int64) => {
+                        let Some(in_idx) = out_to_in_col.get(pre_ord).and_then(|o| *o) else {
+                            return Ok(None);
+                        };
+                        let Ok((lo, hi)) =
+                            device_bounds_i64_ptr(input_ptrs[in_idx], n_rows, &stream)
+                        else {
+                            return Ok(None);
+                        };
+                        let bound = u128::from(lo.unsigned_abs().max(hi.unsigned_abs()));
+                        if bound.saturating_mul(n_rows as u128) > i64::MAX as u128 {
+                            return Ok(None);
+                        }
+                    }
                     (ReduceOp::Sum, DataType::Int32 | DataType::Float32 | DataType::Float64) => {}
                     (
                         ReduceOp::Min | ReduceOp::Max,
@@ -445,33 +554,16 @@ pub(crate) fn try_execute_fused_resident(
         }
     }
 
-    // 3. Compile (or fetch cached) single-pass fused GROUP BY kernel.
-    const FUSED_GB_ENTRY: &str = "bolt_fused_groupby";
     let pre_spec_no_val = KernelSpec {
         input_has_validity: vec![false; pre_spec.inputs.len()],
         output_has_validity: vec![false; pre_spec.outputs.len()],
         ..pre_spec.clone()
     };
-    let module = module_cache::get_or_build_module(
-        module_path!(),
-        format!(
-            "fused_gb:{}:{:?}:{:?}:{:?}",
-            FUSED_GB_ENTRY, pre_spec_no_val, fused_keys, fused_aggs
-        ),
-        None,
-        || compile_fused_groupby_kernel(&pre_spec_no_val, &fused_keys, &fused_aggs, FUSED_GB_ENTRY),
-    )?;
-    let function = module.function(FUSED_GB_ENTRY)?;
-
-    let stream = CudaStream::null_or_default();
     let needs_count = fused_aggs
         .iter()
         .any(|a| matches!(a, FusedGroupAgg::CountRow | FusedGroupAgg::Avg { .. }));
-    let needs_sentinel = fused_keys.len() == 2
-        || matches!(
-            fused_keys[0].dtype,
-            DataType::Int64 | DataType::Float64 | DataType::Timestamp(_, _)
-        );
+    let mut n_rows_u32 = n_rows_to_u32(n_rows)?;
+    let grid_x = grid_x_for(n_rows_u32, FUSED_GROUPBY_BLOCK_SIZE);
 
     enum AccBuf {
         None,
@@ -492,62 +584,42 @@ pub(crate) fn try_execute_fused_resident(
         }
     }
 
-    // 4. Adaptive L2-friendly hash-table sizing; single fused kernel launch per try.
-    let max_k = next_pow2(n_rows.saturating_mul(2).saturating_add(16)).clamp(64, 1 << 24);
-    let mut k = if max_k <= 65_536 { max_k } else { 65_536 };
-    let mut n_rows_u32 = n_rows_to_u32(n_rows)?;
-    let grid_x = grid_x_for(n_rows_u32, FUSED_GROUPBY_BLOCK_SIZE);
-
-    let (keys_table, count_buf, acc_bufs) = loop {
-        let Ok(mut k_u32) = u32::try_from(k) else {
-            return Ok(None);
-        };
-        let mut max_probes_u32 = if k < max_k { k.min(64) as u32 } else { k_u32 };
-
-        let mut kt = GpuVec::<i64>::zeros_async(k, stream.raw())?;
-        fill_device_b64(&mut kt, I64_EMPTY_SENTINEL as u64, k, &stream)?;
-
-        let cbuf = if needs_count {
-            Some(GpuVec::<i64>::zeros_async(k, stream.raw())?)
-        } else {
-            None
-        };
-
+    let alloc_acc_bufs = |slots: usize| -> BoltResult<Option<Vec<AccBuf>>> {
         let mut abufs: Vec<AccBuf> = Vec::with_capacity(fused_aggs.len());
         for fa in &fused_aggs {
             let buf = match *fa {
                 FusedGroupAgg::CountRow => AccBuf::None,
                 FusedGroupAgg::Avg { .. } => {
-                    AccBuf::F64(GpuVec::<f64>::zeros_async(k, stream.raw())?)
+                    AccBuf::F64(GpuVec::<f64>::zeros_async(slots, stream.raw())?)
                 }
                 FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
-                    (ReduceOp::Sum, DataType::Int32) => {
-                        AccBuf::I64(GpuVec::<i64>::zeros_async(k, stream.raw())?)
+                    (ReduceOp::Sum, DataType::Int32 | DataType::Int64) => {
+                        AccBuf::I64(GpuVec::<i64>::zeros_async(slots, stream.raw())?)
                     }
                     (ReduceOp::Sum, DataType::Float32 | DataType::Float64) => {
-                        AccBuf::F64(GpuVec::<f64>::zeros_async(k, stream.raw())?)
+                        AccBuf::F64(GpuVec::<f64>::zeros_async(slots, stream.raw())?)
                     }
                     (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32) => {
-                        let mut v = GpuVec::<i32>::zeros_async(k, stream.raw())?;
-                        fill_device_b32(&mut v, identity_i32(op) as u32, k, &stream)?;
+                        let mut v = GpuVec::<i32>::uninit(slots)?;
+                        fill_device_b32(&mut v, identity_i32(op) as u32, slots, &stream)?;
                         AccBuf::I32(v)
                     }
                     (
                         ReduceOp::Min | ReduceOp::Max,
                         DataType::Int64 | DataType::Timestamp(_, _),
                     ) => {
-                        let mut v = GpuVec::<i64>::zeros_async(k, stream.raw())?;
-                        fill_device_b64(&mut v, identity_i64(op) as u64, k, &stream)?;
+                        let mut v = GpuVec::<i64>::uninit(slots)?;
+                        fill_device_b64(&mut v, identity_i64(op) as u64, slots, &stream)?;
                         AccBuf::I64(v)
                     }
                     (ReduceOp::Min | ReduceOp::Max, DataType::Float32) => {
-                        let mut v = GpuVec::<f32>::zeros_async(k, stream.raw())?;
-                        fill_device_b32(&mut v, identity_f32(op).to_bits(), k, &stream)?;
+                        let mut v = GpuVec::<f32>::uninit(slots)?;
+                        fill_device_b32(&mut v, identity_f32(op).to_bits(), slots, &stream)?;
                         AccBuf::F32(v)
                     }
                     (ReduceOp::Min | ReduceOp::Max, DataType::Float64) => {
-                        let mut v = GpuVec::<f64>::zeros_async(k, stream.raw())?;
-                        fill_device_b64(&mut v, identity_f64(op).to_bits(), k, &stream)?;
+                        let mut v = GpuVec::<f64>::uninit(slots)?;
+                        fill_device_b64(&mut v, identity_f64(op).to_bits(), slots, &stream)?;
                         AccBuf::F64(v)
                     }
                     _ => return Ok(None),
@@ -555,44 +627,319 @@ pub(crate) fn try_execute_fused_resident(
             };
             abufs.push(buf);
         }
+        Ok(Some(abufs))
+    };
 
-        let ov = GpuVec::<u32>::zeros_async(1, stream.raw())?;
-        let sent = if needs_sentinel {
-            Some(GpuVec::<u32>::zeros_async(1, stream.raw())?)
+    enum OutGpuCol {
+        U8(GpuVec<u8>),
+        I32(GpuVec<i32>),
+        I64(GpuVec<i64>),
+        F32(GpuVec<f32>),
+        F64(GpuVec<f64>),
+    }
+    impl OutGpuCol {
+        fn ptr(&self) -> CUdeviceptr {
+            match self {
+                OutGpuCol::U8(v) => v.device_ptr(),
+                OutGpuCol::I32(v) => v.device_ptr(),
+                OutGpuCol::I64(v) => v.device_ptr(),
+                OutGpuCol::F32(v) => v.device_ptr(),
+                OutGpuCol::F64(v) => v.device_ptr(),
+            }
+        }
+    }
+    enum PendingPinned {
+        U8(crate::cuda::PinnedHostBuffer<u8>),
+        I32(crate::cuda::PinnedHostBuffer<i32>),
+        I64(crate::cuda::PinnedHostBuffer<i64>),
+        F32(crate::cuda::PinnedHostBuffer<f32>),
+        F64(crate::cuda::PinnedHostBuffer<f64>),
+    }
+    let enqueue_download = |col: &OutGpuCol| -> BoltResult<PendingPinned> {
+        Ok(match col {
+            OutGpuCol::U8(v) => PendingPinned::U8(v.to_pinned_async(stream.raw())?),
+            OutGpuCol::I32(v) => PendingPinned::I32(v.to_pinned_async(stream.raw())?),
+            OutGpuCol::I64(v) => PendingPinned::I64(v.to_pinned_async(stream.raw())?),
+            OutGpuCol::F32(v) => PendingPinned::F32(v.to_pinned_async(stream.raw())?),
+            OutGpuCol::F64(v) => PendingPinned::F64(v.to_pinned_async(stream.raw())?),
+        })
+    };
+    let alloc_key_out_col = |dtype: DataType, len: usize| -> BoltResult<OutGpuCol> {
+        Ok(match dtype {
+            DataType::Bool => OutGpuCol::U8(GpuVec::<u8>::uninit(len)?),
+            DataType::Int32 | DataType::Date32 => OutGpuCol::I32(GpuVec::<i32>::uninit(len)?),
+            DataType::Float32 => OutGpuCol::F32(GpuVec::<f32>::uninit(len)?),
+            DataType::Int64 | DataType::Timestamp(_, _) => {
+                OutGpuCol::I64(GpuVec::<i64>::uninit(len)?)
+            }
+            DataType::Float64 => OutGpuCol::F64(GpuVec::<f64>::uninit(len)?),
+            other => {
+                return Err(BoltError::Other(format!(
+                    "fused_groupby: unsupported key dtype {:?}",
+                    other
+                )))
+            }
+        })
+    };
+    let alloc_agg_out_col = |fa: FusedGroupAgg, len: usize| -> BoltResult<OutGpuCol> {
+        Ok(match fa {
+            FusedGroupAgg::CountRow => OutGpuCol::I64(GpuVec::<i64>::uninit(len)?),
+            FusedGroupAgg::Avg { .. } => OutGpuCol::F64(GpuVec::<f64>::uninit(len)?),
+            FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
+                (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32) => {
+                    OutGpuCol::I32(GpuVec::<i32>::uninit(len)?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Float32) => {
+                    OutGpuCol::F32(GpuVec::<f32>::uninit(len)?)
+                }
+                (ReduceOp::Sum, DataType::Int32 | DataType::Int64)
+                | (ReduceOp::Min | ReduceOp::Max, DataType::Int64 | DataType::Timestamp(_, _)) => {
+                    OutGpuCol::I64(GpuVec::<i64>::uninit(len)?)
+                }
+                (ReduceOp::Sum, DataType::Float32 | DataType::Float64)
+                | (ReduceOp::Min | ReduceOp::Max, DataType::Float64) => {
+                    OutGpuCol::F64(GpuVec::<f64>::uninit(len)?)
+                }
+                _ => {
+                    return Err(BoltError::Other(format!(
+                        "fused_groupby: unsupported agg ({op:?}, {in_dtype:?})"
+                    )))
+                }
+            },
+        })
+    };
+    let pinned_to_key_array = |p: PendingPinned, dtype: DataType| -> BoltResult<ArrayRef> {
+        Ok(match (p, dtype) {
+            (PendingPinned::U8(b), DataType::Bool) => Arc::new(BooleanArray::from(
+                b.as_slice().iter().map(|&x| x != 0).collect::<Vec<bool>>(),
+            )),
+            (PendingPinned::I32(b), DataType::Int32) => {
+                Arc::new(Int32Array::new(b.into_arrow_scalar_buffer(), None))
+            }
+            (PendingPinned::I32(b), DataType::Date32) => {
+                Arc::new(Date32Array::new(b.into_arrow_scalar_buffer(), None))
+            }
+            (PendingPinned::F32(b), DataType::Float32) => {
+                Arc::new(Float32Array::new(b.into_arrow_scalar_buffer(), None))
+            }
+            (PendingPinned::I64(b), DataType::Int64) => {
+                Arc::new(Int64Array::new(b.into_arrow_scalar_buffer(), None))
+            }
+            (PendingPinned::I64(b), DataType::Timestamp(unit, tz)) => {
+                crate::exec::groupby_common::timestamp_array_from_scalar_i64(
+                    b.into_arrow_scalar_buffer(),
+                    unit,
+                    tz,
+                )
+            }
+            (PendingPinned::F64(b), DataType::Float64) => {
+                Arc::new(Float64Array::new(b.into_arrow_scalar_buffer(), None))
+            }
+            (_, other) => {
+                return Err(BoltError::Other(format!(
+                    "fused_groupby: key output mismatch for {:?}",
+                    other
+                )))
+            }
+        })
+    };
+    let pinned_to_agg_array = |p: PendingPinned, out_dtype: DataType| -> BoltResult<ArrayRef> {
+        match (p, out_dtype) {
+            (PendingPinned::I32(b), DataType::Int32) => {
+                Ok(Arc::new(Int32Array::new(b.into_arrow_scalar_buffer(), None)))
+            }
+            (PendingPinned::I32(b), DataType::Date32) => {
+                Ok(Arc::new(Date32Array::new(b.into_arrow_scalar_buffer(), None)))
+            }
+            (PendingPinned::I64(b), DataType::Int64) => {
+                Ok(Arc::new(Int64Array::new(b.into_arrow_scalar_buffer(), None)))
+            }
+            (PendingPinned::I64(b), DataType::Timestamp(unit, tz)) => Ok(
+                crate::exec::groupby_common::timestamp_array_from_scalar_i64(
+                    b.into_arrow_scalar_buffer(),
+                    unit,
+                    tz,
+                ),
+            ),
+            (PendingPinned::F32(b), DataType::Float32) => {
+                Ok(Arc::new(Float32Array::new(b.into_arrow_scalar_buffer(), None)))
+            }
+            (PendingPinned::F64(b), DataType::Float64) => {
+                Ok(Arc::new(Float64Array::new(b.into_arrow_scalar_buffer(), None)))
+            }
+            (PendingPinned::I32(b), dt) => pack_array(dt, Scalars::I32(b.as_slice().to_vec())),
+            (PendingPinned::I64(b), dt) => pack_array(dt, Scalars::I64(b.as_slice().to_vec())),
+            (PendingPinned::F32(b), dt) => pack_array(dt, Scalars::F32(b.as_slice().to_vec())),
+            (PendingPinned::F64(b), dt) => pack_array(dt, Scalars::F64(b.as_slice().to_vec())),
+            (PendingPinned::U8(_), _) => Err(BoltError::Other(
+                "fused_groupby: unexpected U8 agg buffer".into(),
+            )),
+        }
+    };
+    let finish_empty = || -> BoltResult<Option<RecordBatch>> {
+        let arrow_schema =
+            crate::exec::groupby_common::plan_schema_to_arrow_schema(&aggregate.output_schema)?;
+        crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
+        Ok(Some(RecordBatch::new_empty(arrow_schema)))
+    };
+
+    // shortcut: DIRECT_MAX_SLOTS = 4_194_304 (~33.5 MiB accumulator working set); wider sparse
+    // key domains fall through to `compile_fused_groupby_kernel` open-addressing hash + compaction.
+    const DIRECT_MAX_SLOTS: i128 = 4_194_304;
+    let mut direct_bounds: Option<Vec<(i64, u32)>> = Some(Vec::with_capacity(n_keys));
+    let mut known_large_span = false;
+    for gk in &fused_keys {
+        let Some(in_idx) = out_to_in_col.get(gk.out_col).and_then(|o| *o) else {
+            direct_bounds = None;
+            break;
+        };
+        let bounds = match gk.dtype {
+            DataType::Bool => Some((0i64, 1i64)),
+            DataType::Int32 | DataType::Date32 => device_bounds_i32_ptr(input_ptrs[in_idx], n_rows, &stream)
+                .ok()
+                .map(|(lo, hi)| (i64::from(lo), i64::from(hi))),
+            DataType::Int64 | DataType::Timestamp(_, _) => {
+                device_bounds_i64_ptr(input_ptrs[in_idx], n_rows, &stream).ok()
+            }
+            _ => None,
+        };
+        let Some((lo, hi)) = bounds else {
+            direct_bounds = None;
+            break;
+        };
+        let span = i128::from(hi) - i128::from(lo) + 1;
+        if span <= 0 || span > DIRECT_MAX_SLOTS {
+            if span > DIRECT_MAX_SLOTS {
+                known_large_span = true;
+            }
+            direct_bounds = None;
+            break;
+        }
+        if let Some(v) = &mut direct_bounds {
+            v.push((lo, span as u32));
+        }
+    }
+    let direct_plan: Option<(usize, u32, Vec<(i64, u32)>)> = direct_bounds.and_then(|b| {
+        if b.len() == 2 {
+            let (sp0, sp1) = (b[0].1, b[1].1);
+            let total_exact = i128::from(sp0).checked_mul(i128::from(sp1))?;
+            if !(1..=DIRECT_MAX_SLOTS).contains(&total_exact) {
+                known_large_span = true;
+                return None;
+            }
+            // Odd row stride (`sp1 | 1`) breaks power-of-2 L2 cache-slice / GDDR6 channel
+            // aliasing across `k0` rows while keeping strict `(k0, k1)` ascending slot order.
+            let sp1_odd = sp1 | 1;
+            let total_odd = i128::from(sp0).saturating_mul(i128::from(sp1_odd));
+            if sp0 > 1 && total_odd <= DIRECT_MAX_SLOTS {
+                Some((total_odd as usize, sp1_odd, b))
+            } else {
+                Some((total_exact as usize, sp1, b))
+            }
+        } else {
+            Some((b[0].1 as usize, 1, b))
+        }
+    });
+
+    if let Some((r_slots, span1_stride, key_bounds)) = direct_plan {
+        let shmem_slots = if r_slots <= 1024
+            && !fused_aggs.iter().any(|a| {
+                matches!(
+                    a,
+                    FusedGroupAgg::Reduce {
+                        op: ReduceOp::Min | ReduceOp::Max,
+                        in_dtype: DataType::Float32 | DataType::Float64,
+                        ..
+                    }
+                )
+            }) {
+            let pres_b = r_slots.div_ceil(4) * 4;
+            let cnt_b = if needs_count { r_slots * 4 } else { 0 };
+            let agg_b: usize = fused_aggs
+                .iter()
+                .map(|a| match *a {
+                    FusedGroupAgg::CountRow => 0,
+                    FusedGroupAgg::Reduce {
+                        op: ReduceOp::Min | ReduceOp::Max,
+                        in_dtype: DataType::Int32 | DataType::Date32,
+                        ..
+                    } => r_slots * 4,
+                    _ => r_slots * 8,
+                })
+                .sum();
+            (pres_b + cnt_b + agg_b <= 24_576).then_some(r_slots as u32)
         } else {
             None
         };
 
-        let mut ptrs: Vec<CUdeviceptr> = Vec::with_capacity(input_ptrs.len() + 2 + abufs.len());
+        const DIRECT_GB_ENTRY: &str = "bolt_direct_groupby";
+        const DIRECT_UNPACK_ENTRY: &str = "bolt_direct_unpack";
+        let gb_mod = module_cache::get_or_build_module(
+            module_path!(),
+            format!(
+                "direct_gb_v2:{}:{:?}:{:?}:{:?}:{:?}",
+                DIRECT_GB_ENTRY, shmem_slots, pre_spec_no_val, fused_keys, fused_aggs
+            ),
+            None,
+            || {
+                compile_direct_groupby_kernel(
+                    &pre_spec_no_val,
+                    &fused_keys,
+                    &fused_aggs,
+                    shmem_slots,
+                    DIRECT_GB_ENTRY,
+                )
+            },
+        )?;
+        let gb_fn = gb_mod.function(DIRECT_GB_ENTRY)?;
+
+        let n_words = r_slots.div_ceil(32);
+        let present_bits = GpuVec::<u32>::zeros_async(n_words, stream.raw())?;
+        let count_buf = if needs_count {
+            Some(GpuVec::<u32>::zeros_async(r_slots, stream.raw())?)
+        } else {
+            None
+        };
+        let Some(acc_bufs) = alloc_acc_bufs(r_slots)? else {
+            return Ok(None);
+        };
+
+        let mut ptrs: Vec<CUdeviceptr> = Vec::with_capacity(input_ptrs.len() + 2 + acc_bufs.len());
         ptrs.extend_from_slice(&input_ptrs);
-        ptrs.push(kt.device_ptr());
-        if let Some(cb) = &cbuf {
+        ptrs.push(present_bits.device_ptr());
+        if let Some(cb) = &count_buf {
             ptrs.push(cb.device_ptr());
         }
-        for ab in &abufs {
+        for ab in &acc_bufs {
             if let Some(p) = ab.ptr() {
                 ptrs.push(p);
             }
         }
-        let mut ov_ptr = ov.device_ptr();
-        let mut sent_ptr = sent.as_ref().map_or(0, |s| s.device_ptr());
+        let mut min0_u64 = key_bounds[0].0 as u64;
+        let mut min1_u64 = key_bounds.get(1).map_or(0, |x| x.0 as u64);
+        let mut span1_u32 = span1_stride;
 
-        let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 5);
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 4);
         for p in ptrs.iter_mut() {
             params.push(p as *mut CUdeviceptr as *mut c_void);
         }
         params.push(&mut n_rows_u32 as *mut u32 as *mut c_void);
-        params.push(&mut k_u32 as *mut u32 as *mut c_void);
-        params.push(&mut max_probes_u32 as *mut u32 as *mut c_void);
-        params.push(&mut ov_ptr as *mut CUdeviceptr as *mut c_void);
-        if needs_sentinel {
-            params.push(&mut sent_ptr as *mut CUdeviceptr as *mut c_void);
+        params.push(&mut min0_u64 as *mut u64 as *mut c_void);
+        if n_keys == 2 {
+            params.push(&mut min1_u64 as *mut u64 as *mut c_void);
+            params.push(&mut span1_u32 as *mut u32 as *mut c_void);
         }
 
+        let gb_grid = if shmem_slots.is_some() {
+            grid_x.min(240)
+        } else {
+            grid_x.min(4096)
+        };
+        cuda_sys::ensure_ctx_current()?;
         unsafe {
             cuda_sys::check(cuda_sys::cuLaunchKernel(
-                function.raw(),
-                grid_x,
+                gb_fn.raw(),
+                gb_grid,
                 1,
                 1,
                 FUSED_GROUPBY_BLOCK_SIZE,
@@ -604,18 +951,235 @@ pub(crate) fn try_execute_fused_resident(
                 ptr::null_mut(),
             ))?;
         }
-        stream.synchronize()?;
         drop(params);
         drop(ptrs);
 
-        if let Some(s) = &sent {
-            if s.to_vec()?.first().copied().unwrap_or(0) != 0 {
-                return Ok(None);
+        // Prefix-count `present_bits` across `n_words` u32 words (`<= 131_072` words).
+        let n_blocks = n_words.div_ceil(PRE_BLOCK_SIZE as usize).max(1);
+        let word_offs = GpuVec::<u32>::uninit(n_words)?;
+        let block_totals = GpuVec::<u32>::uninit(n_blocks)?;
+        {
+            let mut p_bits = present_bits.device_ptr();
+            let mut p_woffs = word_offs.device_ptr();
+            let mut p_btot = block_totals.device_ptr();
+            let mut nw_u32 = n_rows_to_u32(n_words)?;
+            let mut cparams: [*mut c_void; 4] = [
+                &mut p_bits as *mut CUdeviceptr as *mut c_void,
+                &mut p_woffs as *mut CUdeviceptr as *mut c_void,
+                &mut p_btot as *mut CUdeviceptr as *mut c_void,
+                &mut nw_u32 as *mut u32 as *mut c_void,
+            ];
+            launch_res_op(RES_BITSET_COUNTS, n_words, &mut cparams, &stream)?;
+            word_offs.mark_stream_use(stream.raw());
+        }
+        let bt_pinned = block_totals.to_pinned_async(stream.raw())?;
+        stream.synchronize()?;
+        let mut block_bases_host: Vec<u32> = Vec::with_capacity(n_blocks);
+        let mut total_groups: usize = 0;
+        for &cnt in bt_pinned.as_slice() {
+            block_bases_host.push(total_groups as u32);
+            total_groups += cnt as usize;
+        }
+        drop(bt_pinned);
+
+        if total_groups == 0 {
+            return finish_empty();
+        }
+
+        let block_bases = GpuVec::<u32>::from_slice_async(&block_bases_host, stream.raw())?;
+        let mut out_key_cols: Vec<OutGpuCol> = Vec::with_capacity(n_keys);
+        for gk in &fused_keys {
+            out_key_cols.push(alloc_key_out_col(gk.dtype, total_groups)?);
+        }
+        let mut out_agg_cols: Vec<OutGpuCol> = Vec::with_capacity(fused_aggs.len());
+        for &fa in &fused_aggs {
+            out_agg_cols.push(alloc_agg_out_col(fa, total_groups)?);
+        }
+
+        let unpack_mod = module_cache::get_or_build_module(
+            module_path!(),
+            format!(
+                "direct_unpack_v2:{}:{:?}:{:?}",
+                DIRECT_UNPACK_ENTRY, fused_keys, fused_aggs
+            ),
+            None,
+            || compile_direct_unpack_kernel(&fused_keys, &fused_aggs, DIRECT_UNPACK_ENTRY),
+        )?;
+        let unpack_fn = unpack_mod.function(DIRECT_UNPACK_ENTRY)?;
+
+        let mut uptrs: Vec<CUdeviceptr> =
+            Vec::with_capacity(4 + acc_bufs.len() + n_keys + fused_aggs.len());
+        uptrs.push(present_bits.device_ptr());
+        uptrs.push(word_offs.device_ptr());
+        uptrs.push(block_bases.device_ptr());
+        if let Some(cb) = &count_buf {
+            uptrs.push(cb.device_ptr());
+        }
+        for ab in &acc_bufs {
+            if let Some(p) = ab.ptr() {
+                uptrs.push(p);
             }
         }
-        if ov.to_vec()?.first().copied().unwrap_or(0) == 0 {
-            break (kt, cbuf, abufs);
+        for kc in &out_key_cols {
+            uptrs.push(kc.ptr());
         }
+        for ac in &out_agg_cols {
+            uptrs.push(ac.ptr());
+        }
+        let mut r_slots_u32 = n_rows_to_u32(r_slots)?;
+
+        let mut uparams: Vec<*mut c_void> = Vec::with_capacity(uptrs.len() + 4);
+        for p in uptrs.iter_mut() {
+            uparams.push(p as *mut CUdeviceptr as *mut c_void);
+        }
+        uparams.push(&mut r_slots_u32 as *mut u32 as *mut c_void);
+        uparams.push(&mut min0_u64 as *mut u64 as *mut c_void);
+        if n_keys == 2 {
+            uparams.push(&mut min1_u64 as *mut u64 as *mut c_void);
+            uparams.push(&mut span1_u32 as *mut u32 as *mut c_void);
+        }
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                unpack_fn.raw(),
+                grid_x_for(r_slots_u32, FUSED_GROUPBY_BLOCK_SIZE),
+                1,
+                1,
+                FUSED_GROUPBY_BLOCK_SIZE,
+                1,
+                1,
+                0,
+                stream.raw(),
+                uparams.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+        drop(uparams);
+        drop(uptrs);
+
+        // Enqueue all compacted D2H transfers on `stream` and synchronize once.
+        let mut pending_keys: Vec<PendingPinned> = Vec::with_capacity(n_keys);
+        for kc in &out_key_cols {
+            pending_keys.push(enqueue_download(kc)?);
+        }
+        let mut pending_aggs: Vec<PendingPinned> = Vec::with_capacity(fused_aggs.len());
+        for ac in &out_agg_cols {
+            pending_aggs.push(enqueue_download(ac)?);
+        }
+        stream.synchronize()?;
+
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(n_keys + fused_aggs.len());
+        for (pk, gk) in pending_keys.into_iter().zip(fused_keys.iter()) {
+            arrays.push(pinned_to_key_array(pk, gk.dtype)?);
+        }
+        for (i, pa) in pending_aggs.into_iter().enumerate() {
+            let out_dtype = aggregate.output_schema.fields[n_keys + i].dtype;
+            arrays.push(pinned_to_agg_array(pa, out_dtype)?);
+        }
+        let arrow_schema = build_output_arrow_schema(&aggregate.output_schema, &arrays)?;
+        crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
+        return Ok(Some(RecordBatch::try_new(arrow_schema, arrays).map_err(
+            |e| {
+                BoltError::Other(format!(
+                    "failed to build resident GROUP BY RecordBatch: {e}"
+                ))
+            },
+        )?));
+    }
+
+    // 3B. Open-addressing fused hash-table path with active-slot GPU compaction.
+    const FUSED_GB_ENTRY: &str = "bolt_fused_groupby";
+    let module = module_cache::get_or_build_module(
+        module_path!(),
+        format!(
+            "fused_gb_v2:{}:{:?}:{:?}:{:?}",
+            FUSED_GB_ENTRY, pre_spec_no_val, fused_keys, fused_aggs
+        ),
+        None,
+        || compile_fused_groupby_kernel(&pre_spec_no_val, &fused_keys, &fused_aggs, FUSED_GB_ENTRY),
+    )?;
+    let function = module.function(FUSED_GB_ENTRY)?;
+
+    let max_k = next_pow2(n_rows.saturating_mul(2).saturating_add(16)).clamp(64, 1 << 24);
+    let mut k = if max_k <= 65_536 {
+        max_k
+    } else if known_large_span && n_rows >= 524_288 {
+        2_097_152.min(max_k)
+    } else {
+        65_536
+    };
+
+    let (keys_table, group_slots, count_buf, acc_bufs, n_groups) = loop {
+        let Ok(mut k_u32) = u32::try_from(k) else {
+            return Ok(None);
+        };
+        let mut max_probes_u32 = if k < max_k { k.min(64) as u32 } else { k_u32 };
+
+        let mut kt = GpuVec::<i64>::uninit(k)?;
+        fill_device_b64(&mut kt, I64_EMPTY_SENTINEL as u64, k, &stream)?;
+        let gslots = GpuVec::<u32>::uninit(k)?;
+        gslots.mark_stream_use(stream.raw());
+        let cbuf = if needs_count {
+            Some(GpuVec::<u32>::zeros_async(k, stream.raw())?)
+        } else {
+            None
+        };
+        let Some(abufs) = alloc_acc_bufs(k)? else {
+            return Ok(None);
+        };
+        // status = [overflow, sentinel_hit, n_groups]
+        let status = GpuVec::<u32>::zeros_async(3, stream.raw())?;
+
+        let mut ptrs: Vec<CUdeviceptr> = Vec::with_capacity(input_ptrs.len() + 4 + abufs.len());
+        ptrs.extend_from_slice(&input_ptrs);
+        ptrs.push(kt.device_ptr());
+        ptrs.push(gslots.device_ptr());
+        if let Some(cb) = &cbuf {
+            ptrs.push(cb.device_ptr());
+        }
+        for ab in &abufs {
+            if let Some(p) = ab.ptr() {
+                ptrs.push(p);
+            }
+        }
+        ptrs.push(status.device_ptr());
+
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 3);
+        for p in ptrs.iter_mut() {
+            params.push(p as *mut CUdeviceptr as *mut c_void);
+        }
+        params.push(&mut n_rows_u32 as *mut u32 as *mut c_void);
+        params.push(&mut k_u32 as *mut u32 as *mut c_void);
+        params.push(&mut max_probes_u32 as *mut u32 as *mut c_void);
+
+        cuda_sys::ensure_ctx_current()?;
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                function.raw(),
+                grid_x.min(4096),
+                1,
+                1,
+                FUSED_GROUPBY_BLOCK_SIZE,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+        drop(params);
+        drop(ptrs);
+
+        let st_pinned = status.to_pinned_async(stream.raw())?;
+        stream.synchronize()?;
+        let st = st_pinned.as_slice();
+        if st[1] != 0 {
+            return Ok(None);
+        }
+        if st[0] == 0 {
+            break (kt, gslots, cbuf, abufs, st[2] as usize);
+        }
+        drop(st_pinned);
         if k >= max_k {
             return Ok(None);
         }
@@ -626,89 +1190,140 @@ pub(crate) fn try_execute_fused_resident(
         };
     };
 
-    // 5. Download hash table & accumulators, filter populated slots, pack RecordBatch.
-    let host_keys_table = download_pinned_i64(&keys_table, &stream)?;
-    let count_host: Option<Vec<i64>> = match &count_buf {
-        Some(cb) => Some(download_pinned_i64(cb, &stream)?),
-        None => None,
-    };
-
-    let mut groups: Vec<(i64, usize)> = host_keys_table
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, &kv)| (kv != I64_EMPTY_SENTINEL).then_some((kv, slot)))
-        .collect();
-    // Preserve deterministic key order for small/medium group counts; high-cardinality
-    // GROUP BY without ORDER BY skips the O(G log G) CPU sort.
-    if groups.len() <= 65_536 {
-        groups.sort_unstable_by_key(|(kv, _)| *kv);
+    if n_groups == 0 {
+        return finish_empty();
     }
 
-    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(n_keys + fused_aggs.len());
-    arrays.extend(build_key_arrays_from_keys(
-        groups.iter().map(|&(kv, _)| kv),
-        &key_components,
+    const HASH_UNPACK_ENTRY: &str = "bolt_hash_unpack";
+    let emit_packed = n_groups <= 65_536;
+    let unpack_mod = module_cache::get_or_build_module(
+        module_path!(),
+        format!(
+            "hash_unpack:{}:{}:{:?}:{:?}",
+            HASH_UNPACK_ENTRY, emit_packed, fused_keys, fused_aggs
+        ),
         None,
-    )?);
+        || compile_hash_unpack_kernel(&fused_keys, &fused_aggs, emit_packed, HASH_UNPACK_ENTRY),
+    )?;
+    let unpack_fn = unpack_mod.function(HASH_UNPACK_ENTRY)?;
 
-    for (i, fa) in fused_aggs.iter().enumerate() {
-        let out_dtype = aggregate.output_schema.fields[n_keys + i].dtype;
-        let arr = match *fa {
-            FusedGroupAgg::CountRow => {
-                let cnt = count_host.as_ref().expect("count_host");
-                pack_array(
-                    out_dtype,
-                    Scalars::I64(groups.iter().map(|&(_, s)| cnt[s]).collect()),
-                )?
-            }
-            FusedGroupAgg::Avg { .. } => {
-                let AccBuf::F64(buf) = &acc_bufs[i] else {
-                    unreachable!();
-                };
-                let sum = download_pinned_f64(buf, &stream)?;
-                let cnt = count_host.as_ref().expect("count_host");
-                let out: Vec<Option<f64>> = groups
-                    .iter()
-                    .map(|&(_, s)| {
-                        let c = cnt[s];
-                        (c != 0).then(|| sum[s] / (c as f64))
-                    })
-                    .collect();
-                Arc::new(Float64Array::from(out)) as ArrayRef
-            }
-            FusedGroupAgg::Reduce { .. } => match &acc_bufs[i] {
-                AccBuf::I32(buf) => {
-                    let host = download_pinned_i32(buf, &stream)?;
-                    pack_array(
-                        out_dtype,
-                        Scalars::I32(groups.iter().map(|&(_, s)| host[s]).collect()),
-                    )?
+    let packed_keys_out = if emit_packed {
+        Some(GpuVec::<i64>::uninit(n_groups)?)
+    } else {
+        None
+    };
+    let mut out_key_cols: Vec<OutGpuCol> = Vec::with_capacity(if emit_packed { 0 } else { n_keys });
+    if !emit_packed {
+        for gk in &fused_keys {
+            out_key_cols.push(alloc_key_out_col(gk.dtype, n_groups)?);
+        }
+    }
+    let mut out_agg_cols: Vec<OutGpuCol> = Vec::with_capacity(fused_aggs.len());
+    for &fa in &fused_aggs {
+        out_agg_cols.push(alloc_agg_out_col(fa, n_groups)?);
+    }
+
+    let mut uptrs: Vec<CUdeviceptr> =
+        Vec::with_capacity(3 + acc_bufs.len() + n_keys + fused_aggs.len());
+    uptrs.push(group_slots.device_ptr());
+    uptrs.push(keys_table.device_ptr());
+    if let Some(cb) = &count_buf {
+        uptrs.push(cb.device_ptr());
+    }
+    for ab in &acc_bufs {
+        if let Some(p) = ab.ptr() {
+            uptrs.push(p);
+        }
+    }
+    if let Some(pk) = &packed_keys_out {
+        uptrs.push(pk.device_ptr());
+    } else {
+        for kc in &out_key_cols {
+            uptrs.push(kc.ptr());
+        }
+    }
+    for ac in &out_agg_cols {
+        uptrs.push(ac.ptr());
+    }
+    let mut ng_u32 = n_rows_to_u32(n_groups)?;
+    let mut uparams: Vec<*mut c_void> = Vec::with_capacity(uptrs.len() + 1);
+    for p in uptrs.iter_mut() {
+        uparams.push(p as *mut CUdeviceptr as *mut c_void);
+    }
+    uparams.push(&mut ng_u32 as *mut u32 as *mut c_void);
+    unsafe {
+        cuda_sys::check(cuda_sys::cuLaunchKernel(
+            unpack_fn.raw(),
+            grid_x_for(ng_u32, FUSED_GROUPBY_BLOCK_SIZE),
+            1,
+            1,
+            FUSED_GROUPBY_BLOCK_SIZE,
+            1,
+            1,
+            0,
+            stream.raw(),
+            uparams.as_mut_ptr(),
+            ptr::null_mut(),
+        ))?;
+    }
+    drop(uparams);
+    drop(uptrs);
+
+    let pending_packed = match &packed_keys_out {
+        Some(pk) => Some(pk.to_pinned_async(stream.raw())?),
+        None => None,
+    };
+    let mut pending_keys: Vec<PendingPinned> = Vec::with_capacity(out_key_cols.len());
+    for kc in &out_key_cols {
+        pending_keys.push(enqueue_download(kc)?);
+    }
+    let mut pending_aggs: Vec<PendingPinned> = Vec::with_capacity(fused_aggs.len());
+    for ac in &out_agg_cols {
+        pending_aggs.push(enqueue_download(ac)?);
+    }
+    stream.synchronize()?;
+
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(n_keys + fused_aggs.len());
+    if let Some(pk_pinned) = pending_packed {
+        let pk_slice = pk_pinned.as_slice();
+        let mut order: Vec<usize> = (0..n_groups).collect();
+        order.sort_unstable_by_key(|&i| pk_slice[i]);
+        arrays.extend(build_key_arrays_from_keys(
+            order.iter().map(|&i| pk_slice[i]),
+            &key_components,
+            None,
+        )?);
+        for (i, pa) in pending_aggs.into_iter().enumerate() {
+            let out_dtype = aggregate.output_schema.fields[n_keys + i].dtype;
+            let arr = match pa {
+                PendingPinned::I32(b) => {
+                    let s = b.as_slice();
+                    pack_array(out_dtype, Scalars::I32(order.iter().map(|&j| s[j]).collect()))?
                 }
-                AccBuf::I64(buf) => {
-                    let host = download_pinned_i64(buf, &stream)?;
-                    pack_array(
-                        out_dtype,
-                        Scalars::I64(groups.iter().map(|&(_, s)| host[s]).collect()),
-                    )?
+                PendingPinned::I64(b) => {
+                    let s = b.as_slice();
+                    pack_array(out_dtype, Scalars::I64(order.iter().map(|&j| s[j]).collect()))?
                 }
-                AccBuf::F32(buf) => {
-                    let host = download_pinned_f32(buf, &stream)?;
-                    pack_array(
-                        out_dtype,
-                        Scalars::F32(groups.iter().map(|&(_, s)| host[s]).collect()),
-                    )?
+                PendingPinned::F32(b) => {
+                    let s = b.as_slice();
+                    pack_array(out_dtype, Scalars::F32(order.iter().map(|&j| s[j]).collect()))?
                 }
-                AccBuf::F64(buf) => {
-                    let host = download_pinned_f64(buf, &stream)?;
-                    pack_array(
-                        out_dtype,
-                        Scalars::F64(groups.iter().map(|&(_, s)| host[s]).collect()),
-                    )?
+                PendingPinned::F64(b) => {
+                    let s = b.as_slice();
+                    pack_array(out_dtype, Scalars::F64(order.iter().map(|&j| s[j]).collect()))?
                 }
-                AccBuf::None => unreachable!(),
-            },
-        };
-        arrays.push(arr);
+                PendingPinned::U8(_) => unreachable!(),
+            };
+            arrays.push(arr);
+        }
+    } else {
+        for (pk, gk) in pending_keys.into_iter().zip(fused_keys.iter()) {
+            arrays.push(pinned_to_key_array(pk, gk.dtype)?);
+        }
+        for (i, pa) in pending_aggs.into_iter().enumerate() {
+            let out_dtype = aggregate.output_schema.fields[n_keys + i].dtype;
+            arrays.push(pinned_to_agg_array(pa, out_dtype)?);
+        }
     }
 
     let arrow_schema = build_output_arrow_schema(&aggregate.output_schema, &arrays)?;
