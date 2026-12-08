@@ -12,6 +12,7 @@ pub mod dictionary_any;
 pub mod dictionary_i64;
 pub mod mem_pool;
 pub mod memory;
+pub(crate) mod pinned_pool;
 pub mod smart_ptrs;
 pub mod stream_pool;
 

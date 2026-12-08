@@ -175,8 +175,7 @@ pub(crate) struct PackedKeys {
 }
 
 /// Typed per-column key value as decoded from a packed i64.
-///
-/// dedup (groupby_common): consolidated from `groupby.rs` / `groupby_valid.rs`.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum KeyValue {
     I32(i32),
@@ -572,6 +571,7 @@ pub(crate) fn and_masks(a: Option<Vec<bool>>, b: Option<Vec<bool>>) -> Option<Ve
 /// All copies agreed on the bare `>>` here (no overshift risk — the shifts are
 /// only ever 0 or 32 for 32-bit fields, and the 64-bit field uses the whole
 /// word), so the bare shift is kept verbatim.
+#[cfg(test)]
 pub(crate) fn decode_key(packed: i64, components: &[KeyComponent]) -> Vec<KeyValue> {
     let mut out: Vec<KeyValue> = Vec::with_capacity(components.len());
     let u = packed as u64;
@@ -1060,44 +1060,71 @@ where
         }
     }
 
-    let mut row_valid: Vec<bool> = Vec::with_capacity(n);
+    #[inline]
+    fn push_decoded(buf: &mut ColBuf, u: u64, bit_offset: u32) {
+        match buf {
+            ColBuf::I32(v) => v.push(((u >> bit_offset) & 0xFFFF_FFFFu64) as u32 as i32),
+            ColBuf::I64(v) => v.push(u as i64),
+            ColBuf::F32(v) => {
+                v.push(f32::from_bits(((u >> bit_offset) & 0xFFFF_FFFFu64) as u32))
+            }
+            ColBuf::F64(v) => v.push(f64::from_bits(u)),
+            ColBuf::Bool(v) => v.push(((u >> bit_offset) & 0xFFFF_FFFFu64) != 0),
+            ColBuf::Date32(v) => v.push(((u >> bit_offset) & 0xFFFF_FFFFu64) as u32 as i32),
+            ColBuf::Timestamp { vals, .. } => vals.push(u as i64),
+        }
+    }
+
+    let mut row_valid: Vec<bool> = Vec::new();
     let mut any_null_group = false;
 
-    for k in keys {
-        let is_null_group = null_sentinel == Some(k);
-        row_valid.push(!is_null_group);
-        if is_null_group {
-            any_null_group = true;
-            for buf in buffers.iter_mut() {
-                match buf {
-                    ColBuf::I32(v) => v.push(0),
-                    ColBuf::I64(v) => v.push(0),
-                    ColBuf::F32(v) => v.push(0.0),
-                    ColBuf::F64(v) => v.push(0.0),
-                    ColBuf::Bool(v) => v.push(false),
-                    ColBuf::Date32(v) => v.push(0),
-                    ColBuf::Timestamp { vals, .. } => vals.push(0),
+    if let Some(ns) = null_sentinel {
+        row_valid.reserve(n);
+        for k in keys {
+            let is_null_group = k == ns;
+            row_valid.push(!is_null_group);
+            if is_null_group {
+                any_null_group = true;
+                for buf in buffers.iter_mut() {
+                    match buf {
+                        ColBuf::I32(v) => v.push(0),
+                        ColBuf::I64(v) => v.push(0),
+                        ColBuf::F32(v) => v.push(0.0),
+                        ColBuf::F64(v) => v.push(0.0),
+                        ColBuf::Bool(v) => v.push(false),
+                        ColBuf::Date32(v) => v.push(0),
+                        ColBuf::Timestamp { vals, .. } => vals.push(0),
+                    }
                 }
+                continue;
             }
-            continue;
+            let u = k as u64;
+            for (buf, comp) in buffers.iter_mut().zip(components.iter()) {
+                push_decoded(buf, u, comp.bit_offset);
+            }
         }
-        let decoded = decode_key(k, components);
-        for (buf, val) in buffers.iter_mut().zip(decoded.iter()) {
-            match (buf, val) {
-                (ColBuf::I32(v), KeyValue::I32(x)) => v.push(*x),
-                (ColBuf::I64(v), KeyValue::I64(x)) => v.push(*x),
-                (ColBuf::F32(v), KeyValue::F32(x)) => v.push(*x),
-                (ColBuf::F64(v), KeyValue::F64(x)) => v.push(*x),
-                (ColBuf::Bool(v), KeyValue::Bool(x)) => v.push(*x),
-                (ColBuf::Date32(v), KeyValue::Date32(x)) => v.push(*x),
-                (ColBuf::Timestamp { vals, .. }, KeyValue::Timestamp(x)) => vals.push(*x),
-                _ => {
-                    return Err(BoltError::Other(
-                        "internal: decode_key produced a KeyValue variant \
-                         that disagrees with its KeyComponent dtype"
-                            .into(),
-                    ))
-                }
+    } else if m == 1 {
+        let off0 = components[0].bit_offset;
+        let b0 = &mut buffers[0];
+        for k in keys {
+            push_decoded(b0, k as u64, off0);
+        }
+    } else if m == 2 {
+        let off0 = components[0].bit_offset;
+        let off1 = components[1].bit_offset;
+        let (left, right) = buffers.split_at_mut(1);
+        let b0 = &mut left[0];
+        let b1 = &mut right[0];
+        for k in keys {
+            let u = k as u64;
+            push_decoded(b0, u, off0);
+            push_decoded(b1, u, off1);
+        }
+    } else {
+        for k in keys {
+            let u = k as u64;
+            for (buf, comp) in buffers.iter_mut().zip(components.iter()) {
+                push_decoded(buf, u, comp.bit_offset);
             }
         }
     }

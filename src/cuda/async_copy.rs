@@ -114,6 +114,8 @@ pub struct PinnedBuffer<T: Pod> {
     /// construction). Cached so `Drop` / `byte_len` don't recompute and so a
     /// future bucketed pinned pool can hook in cleanly.
     byte_len: usize,
+    #[cfg(not(feature = "cuda-stub"))]
+    alloc_bytes: usize,
     /// The set of streams this buffer's pinned pages have been enqueued on
     /// (via [`mark_stream_use`](Self::mark_stream_use)). `Drop` fences **every**
     /// recorded stream before freeing the pinned pages so an in-flight
@@ -166,14 +168,17 @@ impl<T: Pod> PinnedBuffer<T> {
 
         #[cfg(not(feature = "cuda-stub"))]
         {
-            // SAFETY: `byte_len > 0` (len > 0 and `size_of::<T>() >= 1` for any
-            // `Pod`). `cuMemHostAlloc` returns a non-null, suitably-aligned
-            // host pointer on success; we hand it to `cuMemFreeHost` in `Drop`.
-            let raw = unsafe { cuda_sys::mem_host_alloc(byte_len, flags as libc::c_uint)? };
+            let (raw, alloc_bytes) = if flags == 0 {
+                crate::cuda::pinned_pool::alloc(byte_len)?
+            } else {
+                // SAFETY: `byte_len > 0` (`len > 0` and `size_of::<T>() >= 1`).
+                (unsafe { cuda_sys::mem_host_alloc(byte_len, flags as libc::c_uint)? }, 0)
+            };
             Ok(Self {
                 ptr: raw as *mut T,
                 len,
                 byte_len,
+                alloc_bytes,
                 used_streams: RefCell::new(StreamSet::default()),
             })
         }
@@ -206,6 +211,8 @@ impl<T: Pod> PinnedBuffer<T> {
             storage: Vec::new(),
             len: 0,
             byte_len: 0,
+            #[cfg(not(feature = "cuda-stub"))]
+            alloc_bytes: 0,
             used_streams: RefCell::new(StreamSet::default()),
         }
     }
@@ -591,12 +598,8 @@ impl<T: Pod> Drop for PinnedBuffer<T> {
                 fence_all_streams(&streams, current_drop_fence());
             }
             drop(streams);
-            // SAFETY: `self.ptr` came from `cuMemHostAlloc` and we have unique
-            // ownership (move-only, `!Sync`). Cast through `c_void` so we
-            // don't need `libc` in the `use` list just for this.
-            let rc = unsafe { cuda_sys::mem_free_host(self.ptr as *mut std::ffi::c_void) };
-            if let Err(e) = rc {
-                log::warn!("craton-bolt: cuMemFreeHost failed ({e:?}); pinned host buffer leaked");
+            unsafe {
+                crate::cuda::pinned_pool::free(self.ptr as *mut std::ffi::c_void, self.alloc_bytes);
             }
         }
     }
