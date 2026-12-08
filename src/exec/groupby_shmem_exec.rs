@@ -306,15 +306,24 @@ pub fn try_execute_resident(
     resident: &GpuTable,
     batch: &RecordBatch,
 ) -> Option<BoltResult<RecordBatch>> {
-    try_execute_resident_i32_f64(plan, resident, batch)
-        .or_else(|| try_execute_resident_typed(plan, resident, batch))
+    if batch.num_rows() != resident.n_rows {
+        return None;
+    }
+    try_execute_resident_only(plan, resident)
+}
+
+pub(crate) fn try_execute_resident_only(
+    plan: &PhysicalPlan,
+    resident: &GpuTable,
+) -> Option<BoltResult<RecordBatch>> {
+    try_execute_resident_i32_f64(plan, resident)
+        .or_else(|| try_execute_resident_typed(plan, resident))
 }
 
 /// The original `(Int32 key, SUM(Float64))` resident path.
 fn try_execute_resident_i32_f64(
     plan: &PhysicalPlan,
     resident: &GpuTable,
-    batch: &RecordBatch,
 ) -> Option<BoltResult<RecordBatch>> {
     // --- Plan-shape eligibility (mirrors `try_execute`) ------------------
     let (pre, aggregate) = match plan {
@@ -336,25 +345,12 @@ fn try_execute_resident_i32_f64(
         AggregateExpr::Sum(Expr::Column(name)) => name.as_str(),
         _ => return None,
     };
-    let key_arr = batch
-        .column_by_name(&key_io.name)
-        .and_then(|c| c.as_any().downcast_ref::<Int32Array>())?;
-    let val_arr = batch
-        .column_by_name(sum_col_name)
-        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())?;
-    if key_arr.len() != val_arr.len() {
-        return None;
-    }
-    // NULL-bearing batches defer to the global-atomic path (validity-aware).
-    if key_arr.null_count() > 0 || val_arr.null_count() > 0 {
-        return None;
-    }
 
     // --- Resolve resident device buffers; fall back if not plain non-null
     //     I32/F64 of the expected length. ----------------------------------
     let keys_gpu = resident_i32(resident, &key_io.name)?;
     let vals_gpu = resident_f64(resident, sum_col_name)?;
-    if keys_gpu.len() != key_arr.len() || vals_gpu.len() != val_arr.len() {
+    if keys_gpu.len() != resident.n_rows || vals_gpu.len() != resident.n_rows {
         return None;
     }
 
@@ -388,7 +384,7 @@ fn try_execute_resident_i32_f64(
     let n_groups = max_key as u32 + 1;
     let inputs = DispatchInputs {
         n_groups,
-        n_rows: key_arr.len() as u32,
+        n_rows: u32::try_from(keys_gpu.len()).ok()?,
         n_key_cols: 1,
         op: AggOp::Sum,
         value_dtype: DataType::Float64,
@@ -465,7 +461,6 @@ fn resident_vals<'a>(rt: &'a GpuTable, name: &str) -> Option<ResidentVals<'a>> {
 fn try_execute_resident_typed(
     plan: &PhysicalPlan,
     resident: &GpuTable,
-    batch: &RecordBatch,
 ) -> Option<BoltResult<RecordBatch>> {
     use crate::exec::groupby_shmem_dispatch::{SHARED_MEM_MAX_GROUPS, SHARED_MEM_MIN_ROWS};
     use crate::jit::shmem_sum_kernel::{
@@ -487,11 +482,6 @@ fn try_execute_resident_typed(
     if aggregate.output_schema.fields.len() != 2 {
         return None;
     }
-    // NULL-bearing columns keep the validity-aware general path.
-    let host_nulls = |name: &str| batch.column_by_name(name).map(|c| c.null_count());
-    if host_nulls(key_name)? > 0 || host_nulls(sum_name)? > 0 {
-        return None;
-    }
     let keys = resident_keys(resident, key_name)?;
     let vals = resident_vals(resident, sum_name)?;
     let (key_t, n_rows) = match &keys {
@@ -506,7 +496,7 @@ fn try_execute_resident_typed(
     if (key_t, val_t) == (ShmemKey::I32, ShmemValue::F64) {
         return None; // the original path owns this shape
     }
-    if n_rows != n_vals || n_rows != batch.num_rows() || n_rows < SHARED_MEM_MIN_ROWS as usize {
+    if n_rows != n_vals || n_rows != resident.n_rows || n_rows < SHARED_MEM_MIN_ROWS as usize {
         return None;
     }
     let n_rows_u32 = u32::try_from(n_rows).ok()?;

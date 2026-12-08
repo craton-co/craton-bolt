@@ -109,6 +109,10 @@ pub fn execute_groupby_with_pre(
         ));
     }
 
+    if let Some(batch) = try_execute_fused_host_batch(pre_spec, aggregate, table_batch)? {
+        return Ok(batch);
+    }
+
     let (rewritten_plan, pre_batch) =
         materialize_pre_stage_batch(table, pre_spec, aggregate, table_batch)?;
 
@@ -350,6 +354,52 @@ pub(crate) fn try_execute_resident(
     try_execute_fused_resident(pre_spec, aggregate, resident, synthetic)
 }
 
+/// Host-`RecordBatch` counterpart to [`try_execute_fused_resident`]: uploads only
+/// the null-free columns referenced by `pre_spec.inputs` into a temporary
+/// [`GpuTable`] and executes the single-pass fused GROUP BY without materialising
+/// intermediate `pre` columns back to host RAM or incrementing `DevicePipelines`.
+pub(crate) fn try_execute_fused_host_batch(
+    pre_spec: &KernelSpec,
+    aggregate: &AggregateSpec,
+    batch: &RecordBatch,
+) -> BoltResult<Option<RecordBatch>> {
+    if std::env::var("BOLT_DEVICE_PIPELINE").is_ok_and(|v| v == "0") {
+        return Ok(None);
+    }
+    let n_rows = batch.num_rows();
+    if n_rows < 256 || u32::try_from(n_rows).is_err() {
+        return Ok(None);
+    }
+    if pre_spec.input_has_validity.iter().any(|&v| v)
+        || pre_spec.output_has_validity.iter().any(|&v| v)
+        || aggregate.input_has_validity.iter().any(|&v| v)
+    {
+        return Ok(None);
+    }
+    let mut columns = Vec::with_capacity(pre_spec.inputs.len());
+    for io in &pre_spec.inputs {
+        if matches!(io.dtype, DataType::Utf8 | DataType::Decimal128(_, _)) {
+            return Ok(None);
+        }
+        let Some(arr) = batch.column_by_name(&io.name) else {
+            return Ok(None);
+        };
+        if arr.null_count() > 0 {
+            return Ok(None);
+        }
+        let Ok(col) = crate::exec::gpu_table::GpuColumn::upload(io.name.clone(), arr.as_ref(), io.dtype) else {
+            return Ok(None);
+        };
+        columns.push(col);
+    }
+    let tmp_table = GpuTable {
+        n_rows,
+        columns,
+        last_uploaded_revision: 0,
+    };
+    try_execute_fused_resident_inner(pre_spec, aggregate, &tmp_table, &|_| None, false)
+}
+
 /// Single-pass fused GPU resident GROUP BY executor.
 ///
 /// Compiles `WHERE` + pre-projection + key-packing + hash-table insert/probe +
@@ -360,6 +410,16 @@ pub(crate) fn try_execute_fused_resident(
     aggregate: &AggregateSpec,
     resident: &GpuTable,
     synthetic: &dyn Fn(&str) -> Option<(DataType, CUdeviceptr)>,
+) -> BoltResult<Option<RecordBatch>> {
+    try_execute_fused_resident_inner(pre_spec, aggregate, resident, synthetic, true)
+}
+
+fn try_execute_fused_resident_inner(
+    pre_spec: &KernelSpec,
+    aggregate: &AggregateSpec,
+    resident: &GpuTable,
+    synthetic: &dyn Fn(&str) -> Option<(DataType, CUdeviceptr)>,
+    count_device_pipeline: bool,
 ) -> BoltResult<Option<RecordBatch>> {
     if aggregate.group_by.is_empty() {
         return Ok(None);
@@ -779,7 +839,9 @@ pub(crate) fn try_execute_fused_resident(
     let finish_empty = || -> BoltResult<Option<RecordBatch>> {
         let arrow_schema =
             crate::exec::groupby_common::plan_schema_to_arrow_schema(&aggregate.output_schema)?;
-        crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
+        if count_device_pipeline {
+            crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
+        }
         Ok(Some(RecordBatch::new_empty(arrow_schema)))
     };
 
@@ -1076,7 +1138,9 @@ pub(crate) fn try_execute_fused_resident(
             arrays.push(pinned_to_agg_array(pa, out_dtype)?);
         }
         let arrow_schema = build_output_arrow_schema(&aggregate.output_schema, &arrays)?;
-        crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
+        if count_device_pipeline {
+            crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
+        }
         return Ok(Some(RecordBatch::try_new(arrow_schema, arrays).map_err(
             |e| {
                 BoltError::Other(format!(
@@ -1327,7 +1391,9 @@ pub(crate) fn try_execute_fused_resident(
     }
 
     let arrow_schema = build_output_arrow_schema(&aggregate.output_schema, &arrays)?;
-    crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
+    if count_device_pipeline {
+        crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
+    }
     Ok(Some(RecordBatch::try_new(arrow_schema, arrays).map_err(
         |e| {
             BoltError::Other(format!(
