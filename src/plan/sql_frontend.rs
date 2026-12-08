@@ -898,6 +898,7 @@ fn lower_statements(
         }
     };
     let plan = plan_query(&query, provider, &CteScope::new(), 0)?;
+    let plan = crate::plan::literal_coercion::coerce_plan(plan);
     // A root UNION / EXCEPT / INTERSECT lowers to a `Union` / `SetOp` node
     // (UNION as `Distinct(Union { .. })`) WITHOUT validating that the branches
     // share a compatible schema — that check lives in `LogicalPlan::schema()`

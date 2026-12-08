@@ -6540,13 +6540,14 @@ pub fn lower(plan: &LogicalPlan) -> BoltResult<PhysicalPlan> {
     // rejection here keeps the error message one consistent line
     // regardless of where in the plan the CAST appears (Sort key
     // expressions, in particular, don't go through `Codegen::emit_expr`).
-    if let Some(target) = logical_plan_contains_unsupported_cast_target(plan) {
+    let coerced = crate::plan::literal_coercion::coerce_plan(plan.clone());
+    if let Some(target) = logical_plan_contains_unsupported_cast_target(&coerced) {
         return Err(BoltError::Plan(format!(
             "CAST to/from {} not yet lowered to GPU",
             cast_unsupported_type_label(target)
         )));
     }
-    let phys = lower_depth(plan, 0)?;
+    let phys = lower_depth(&coerced, 0)?;
     // Static-analysis safety net for the documented short-circuit divergence
     // (see the AND/OR arm in `emit_binary`). Runs once at the lowering
     // boundary; non-fatal warning only.

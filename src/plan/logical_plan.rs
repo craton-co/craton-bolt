@@ -1218,7 +1218,9 @@ impl Expr {
                     // Decimal arithmetic isn't wired yet (it would require an
                     // implicit promotion path); reject with a tight message
                     // so the user sees the envelope.
-                    if let Some(dt) = decimal128_arith_result(*op, l, r) {
+                    let l_eff = arith_decimal_literal_dtype(left, right, r).unwrap_or(l);
+                    let r_eff = arith_decimal_literal_dtype(right, left, l).unwrap_or(r);
+                    if let Some(dt) = decimal128_arith_result(*op, l_eff, r_eff) {
                         return dt;
                     }
                     if !l.is_numeric() || !r.is_numeric() {
@@ -1894,6 +1896,20 @@ fn comparison_literal_coerces(side: &Expr, other: &Expr, other_dtype: DataType) 
     !matches!(other, Expr::Literal(_))
         && matches!(side, Expr::Literal(lit)
             if crate::plan::literal_coercion::coercible(lit, other_dtype))
+}
+
+fn arith_decimal_literal_dtype(
+    side: &Expr,
+    other: &Expr,
+    other_dtype: DataType,
+) -> Option<DataType> {
+    if matches!(other, Expr::Literal(_)) || !other_dtype.is_decimal() {
+        return None;
+    }
+    let Expr::Literal(lit) = side else {
+        return None;
+    };
+    crate::plan::literal_coercion::decimal_literal(lit)?.dtype()
 }
 
 /// True if the engine's logical plane accepts `CAST(<src> AS <target>)`.
