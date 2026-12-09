@@ -530,3 +530,114 @@ fn gpu_grouped_decimal128_high_contention_overflow_and_sentinel() {
         400
     );
 }
+
+#[test]
+#[ignore = "gpu: verifies 8-byte narrow i64 VRAM storage and PTX sign-extension for Decimal128(p <= 18)"]
+fn decimal64_narrow_storage_for_precision_le_18() {
+    use arrow_array::{ArrayRef, Decimal128Array, Int32Array, RecordBatch};
+    use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+    use craton_bolt::exec::gpu_table::{GpuColumn, GpuColumnData};
+    use craton_bolt::Engine;
+    use std::sync::Arc;
+
+    let mut engine = Engine::new().unwrap();
+    let n = 1024usize;
+    let narrow_vals: Vec<i128> = (0..n)
+        .map(|i| {
+            let signed = (i as i128) - 512;
+            signed * 12_345 // negative, zero, and positive scaled values
+        })
+        .collect();
+    let wide_vals: Vec<i128> = (0..n).map(|i| (1_i128 << 70) + (i as i128)).collect();
+
+    let narrow_arr = Decimal128Array::from(narrow_vals.clone())
+        .with_precision_and_scale(10, 4)
+        .unwrap();
+    let wide_arr = Decimal128Array::from(wide_vals.clone())
+        .with_precision_and_scale(38, 4)
+        .unwrap();
+
+    // 1. Storage layout contract: p <= 18 uses 1 u64 (8 B) per row; p > 18 uses 2 u64s (16 B) per row.
+    let col_narrow =
+        GpuColumn::upload("d10".into(), &narrow_arr, DataType::Decimal128(10, 4)).unwrap();
+    let col_wide = GpuColumn::upload("d38".into(), &wide_arr, DataType::Decimal128(38, 4)).unwrap();
+    match &col_narrow.data {
+        GpuColumnData::Decimal128 { values, .. } => assert_eq!(values.len(), n),
+        _ => panic!("expected Decimal128 storage variant"),
+    }
+    match &col_wide.data {
+        GpuColumnData::Decimal128 { values, .. } => assert_eq!(values.len(), n * 2),
+        _ => panic!("expected Decimal128 storage variant"),
+    }
+
+    // 2. End-to-end projection, filter, scalar agg, and GROUP BY across negative/positive narrow + wide decimals.
+    let keys: Vec<i32> = (0..n).map(|i| (i % 4) as i32).collect();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("k", ArrowDataType::Int32, false),
+            ArrowField::new("d10", ArrowDataType::Decimal128(10, 4), false),
+            ArrowField::new("d38", ArrowDataType::Decimal128(38, 4), false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(keys)) as ArrayRef,
+            Arc::new(narrow_arr) as ArrayRef,
+            Arc::new(wide_arr) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("dec_mix", batch).unwrap();
+
+    // Filtered projection over negative narrow decimals (exercises scan_kernel + ptx_gen LoadColumn128 sign extension).
+    let proj = engine
+        .sql("SELECT d10 FROM dec_mix WHERE d10 < -1.0000 ORDER BY d10 LIMIT 3")
+        .unwrap()
+        .into_record_batch();
+    assert_eq!(proj.num_rows(), 3);
+    assert_eq!(
+        proj.column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        -512 * 12_345
+    );
+
+    // Scalar + grouped aggregates mixing narrow d10 and wide d38.
+    let exp_d10_neg_sum: i128 = narrow_vals.iter().copied().filter(|&v| v < -10_000).sum();
+    let sc = engine
+        .sql("SELECT SUM(d10), MIN(d10), MAX(d10), SUM(d38) FROM dec_mix WHERE d10 < -1.0000")
+        .unwrap()
+        .into_record_batch();
+    assert_eq!(
+        sc.column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        exp_d10_neg_sum
+    );
+
+    let gb = engine
+        .sql("SELECT k, SUM(d10), MIN(d10), MAX(d10), SUM(d38) FROM dec_mix GROUP BY k ORDER BY k")
+        .unwrap()
+        .into_record_batch();
+    assert_eq!(gb.num_rows(), 4);
+    let exp_g0_d10: i128 = (0..n).step_by(4).map(|i| narrow_vals[i]).sum();
+    let exp_g0_d38: i128 = (0..n).step_by(4).map(|i| wide_vals[i]).sum();
+    assert_eq!(
+        gb.column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        exp_g0_d10
+    );
+    assert_eq!(
+        gb.column(4)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        exp_g0_d38
+    );
+}

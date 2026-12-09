@@ -376,7 +376,14 @@ pub fn compile_predicate_kernel(spec: &KernelSpec, kernel_name: &str) -> BoltRes
             // contributes to a Bool predicate's compute lineage; would
             // also blow up in `emit_op` via the i128 reject arm).
             Op::Store { .. } | Op::Store128 { .. } => continue,
-            other => emit_op(&mut b, other, &input_ptrs, &input_validity_ptrs, &tid)?,
+            other => emit_op(
+                &mut b,
+                other,
+                &spec.inputs,
+                &input_ptrs,
+                &input_validity_ptrs,
+                &tid,
+            )?,
         }
     }
 
@@ -552,6 +559,7 @@ fn op_defs_uses(op: &Op) -> (Vec<Reg>, Vec<Reg>) {
 fn emit_op(
     b: &mut PtxBuilder,
     op: &Op,
+    inputs: &[crate::plan::physical_plan::ColumnIO],
     input_ptrs: &[String],
     input_validity_ptrs: &[Option<String>],
     tid: &str,
@@ -628,7 +636,7 @@ fn emit_op(
             dst_lo,
             dst_hi,
             col_idx,
-        } => emit_load_128(b, *dst_lo, *dst_hi, *col_idx, input_ptrs, tid),
+        } => emit_load_128(b, *dst_lo, *dst_hi, *col_idx, inputs, input_ptrs, tid),
         Op::Const128 {
             dst_lo,
             dst_hi,
@@ -1163,6 +1171,7 @@ fn emit_load_128(
     dst_lo: Reg,
     dst_hi: Reg,
     col_idx: usize,
+    inputs: &[crate::plan::physical_plan::ColumnIO],
     input_ptrs: &[String],
     tid: &str,
 ) -> BoltResult<()> {
@@ -1173,18 +1182,29 @@ fn emit_load_128(
             input_ptrs.len()
         )));
     }
+    let narrow_i64 = matches!(
+        inputs.get(col_idx).map(|c| c.dtype),
+        Some(DataType::Decimal128(p, _)) if p <= crate::exec::gpu_table::DECIMAL64_MAX_PRECISION
+    );
     let off = b.alloc.alloc("rd");
     let addr = b.alloc.alloc("rd");
-    emit_fmt!(b, "mul.wide.u32 {}, {}, 16;", off, tid)?;
-    emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
     let (lo_name, hi_name) = b.alloc.assign_pair(dst_lo, dst_hi)?;
-    emit_fmt!(
-        b,
-        "ld.global.nc.v2.u64 {{{}, {}}}, [{}];",
-        lo_name,
-        hi_name,
-        addr
-    )?;
+    if narrow_i64 {
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", off, tid)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+        emit_fmt!(b, "ld.global.nc.s64 {}, [{}];", lo_name, addr)?;
+        emit_fmt!(b, "shr.s64 {}, {}, 63;", hi_name, lo_name)?;
+    } else {
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 16;", off, tid)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+        emit_fmt!(
+            b,
+            "ld.global.nc.v2.u64 {{{}, {}}}, [{}];",
+            lo_name,
+            hi_name,
+            addr
+        )?;
+    }
     Ok(())
 }
 

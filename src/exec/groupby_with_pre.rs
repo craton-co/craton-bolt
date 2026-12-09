@@ -2361,13 +2361,7 @@ impl PreCol {
                         )));
                     }
                 }
-                let mut packed: Vec<u64> = Vec::with_capacity(2 * n);
-                for i in 0..n {
-                    let v: i128 = if da.is_null(i) { 0 } else { da.value(i) };
-                    let bits = v as u128;
-                    packed.push(bits as u64);
-                    packed.push((bits >> 64) as u64);
-                }
+                let packed = crate::exec::gpu_table::pack_decimal_for_gpu(da, precision)?;
                 PreColValues::Decimal128 {
                     values: GpuVec::<u64>::from_slice(&packed)?,
                     precision,

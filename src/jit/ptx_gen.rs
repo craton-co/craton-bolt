@@ -469,6 +469,7 @@ pub fn compile(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
         emit_op(
             &mut b,
             op,
+            &spec.inputs,
             &input_ptrs,
             &output_ptrs,
             &input_validity_ptrs,
@@ -490,6 +491,7 @@ pub fn compile(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
         emit_op(
             &mut b,
             op,
+            &spec.inputs,
             &input_ptrs,
             &output_ptrs,
             &input_validity_ptrs,
@@ -1026,7 +1028,15 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     emit_fmt!(b, "@{} bra FUSED_LOOP_END;", p_done)?;
 
     for op in &pred_ops {
-        emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &idx)?;
+        emit_op(
+            &mut b,
+            op,
+            &spec.inputs,
+            &input_ptrs,
+            &[],
+            &input_validity_ptrs,
+            &idx,
+        )?;
     }
 
     if let Some(pred_reg) = spec.predicate {
@@ -1036,7 +1046,15 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     }
 
     for op in &post_ops {
-        emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &idx)?;
+        emit_op(
+            &mut b,
+            op,
+            &spec.inputs,
+            &input_ptrs,
+            &[],
+            &input_validity_ptrs,
+            &idx,
+        )?;
     }
 
     emit_fmt!(b, "add.u64 {}, {}, 1;", surv_acc, surv_acc)?;
@@ -2188,7 +2206,15 @@ pub(crate) fn compile_fused_groupby_kernel(
     let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
     let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
     for op in &pred_ops {
-        emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &tid)?;
+        emit_op(
+            &mut b,
+            op,
+            &spec.inputs,
+            &input_ptrs,
+            &[],
+            &input_validity_ptrs,
+            &tid,
+        )?;
     }
 
     if let Some(pred_reg) = spec.predicate {
@@ -2198,7 +2224,15 @@ pub(crate) fn compile_fused_groupby_kernel(
     }
 
     for op in &post_ops {
-        emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &tid)?;
+        emit_op(
+            &mut b,
+            op,
+            &spec.inputs,
+            &input_ptrs,
+            &[],
+            &input_validity_ptrs,
+            &tid,
+        )?;
     }
 
     let encode_key_u64 = |b: &mut PtxBuilder, gk: FusedGroupKey| -> BoltResult<String> {
@@ -2715,7 +2749,15 @@ pub(crate) fn compile_direct_groupby_kernel(
     let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
     let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
     for op in &pred_ops {
-        emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &tid)?;
+        emit_op(
+            &mut b,
+            op,
+            &spec.inputs,
+            &input_ptrs,
+            &[],
+            &input_validity_ptrs,
+            &tid,
+        )?;
     }
 
     if let Some(pred_reg) = spec.predicate {
@@ -2725,7 +2767,15 @@ pub(crate) fn compile_direct_groupby_kernel(
     }
 
     for op in &post_ops {
-        emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &tid)?;
+        emit_op(
+            &mut b,
+            op,
+            &spec.inputs,
+            &input_ptrs,
+            &[],
+            &input_validity_ptrs,
+            &tid,
+        )?;
     }
 
     let emit_idx = |b: &mut PtxBuilder, gk: FusedGroupKey, min_rl: &str| -> BoltResult<String> {
@@ -3704,6 +3754,7 @@ pub(crate) fn compile_hash_unpack_kernel(
 fn emit_op(
     b: &mut PtxBuilder,
     op: &Op,
+    inputs: &[crate::plan::physical_plan::ColumnIO],
     input_ptrs: &[String],
     output_ptrs: &[String],
     input_validity_ptrs: &[Option<String>],
@@ -3761,7 +3812,7 @@ fn emit_op(
             dst_lo,
             dst_hi,
             col_idx,
-        } => emit_load_128(b, *dst_lo, *dst_hi, *col_idx, input_ptrs, tid),
+        } => emit_load_128(b, *dst_lo, *dst_hi, *col_idx, inputs, input_ptrs, tid),
         Op::Const128 {
             dst_lo,
             dst_hi,
@@ -3863,6 +3914,7 @@ fn emit_load_128(
     dst_lo: Reg,
     dst_hi: Reg,
     col_idx: usize,
+    inputs: &[crate::plan::physical_plan::ColumnIO],
     input_ptrs: &[String],
     tid: &str,
 ) -> BoltResult<()> {
@@ -3873,18 +3925,29 @@ fn emit_load_128(
             input_ptrs.len()
         )));
     }
+    let narrow_i64 = matches!(
+        inputs.get(col_idx).map(|c| c.dtype),
+        Some(DataType::Decimal128(p, _)) if p <= crate::exec::gpu_table::DECIMAL64_MAX_PRECISION
+    );
     let off = b.alloc.alloc("rd");
     let addr = b.alloc.alloc("rd");
-    emit_fmt!(b, "mul.wide.u32 {}, {}, 16;", off, tid)?;
-    emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
     let (lo_name, hi_name) = b.alloc.assign_pair(dst_lo, dst_hi)?;
-    emit_fmt!(
-        b,
-        "ld.global.nc.v2.u64 {{{}, {}}}, [{}];",
-        lo_name,
-        hi_name,
-        addr
-    )?;
+    if narrow_i64 {
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", off, tid)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+        emit_fmt!(b, "ld.global.nc.s64 {}, [{}];", lo_name, addr)?;
+        emit_fmt!(b, "shr.s64 {}, {}, 63;", hi_name, lo_name)?;
+    } else {
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 16;", off, tid)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+        emit_fmt!(
+            b,
+            "ld.global.nc.v2.u64 {{{}, {}}}, [{}];",
+            lo_name,
+            hi_name,
+            addr
+        )?;
+    }
     Ok(())
 }
 

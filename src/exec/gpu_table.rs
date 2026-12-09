@@ -320,6 +320,61 @@ fn unpacked_validity_from_arrow_with_memory(
     Ok(Some(GpuVec::<u8>::from_slice(&validity)?))
 }
 
+/// Maximum `Decimal128(precision, scale)` precision stored in narrow 8-byte (`i64`)
+/// per-row VRAM layout (`10^18 - 1 < i64::MAX`, halving VRAM & DRAM traffic).
+pub(crate) const DECIMAL64_MAX_PRECISION: u8 = 18;
+
+/// Pack an Arrow `Decimal128Array` for GPU upload: 1 `u64`/row (signed `i64` bit
+/// pattern) when `precision <= DECIMAL64_MAX_PRECISION`, else 2 `u64`s/row (`[lo, hi]`).
+pub(crate) fn pack_decimal_for_gpu(da: &Decimal128Array, precision: u8) -> BoltResult<Vec<u64>> {
+    let n = da.len();
+    if precision <= DECIMAL64_MAX_PRECISION {
+        let mut out: Vec<u64> = Vec::with_capacity(n);
+        if da.null_count() == 0 {
+            for &v in da.values() {
+                let v64 = i64::try_from(v).map_err(|_| {
+                    BoltError::Type(format!(
+                        "Decimal128({precision}, _) value {v} exceeds i64 range"
+                    ))
+                })?;
+                out.push(v64 as u64);
+            }
+        } else {
+            for i in 0..n {
+                if da.is_null(i) {
+                    out.push(0);
+                } else {
+                    let v = da.value(i);
+                    let v64 = i64::try_from(v).map_err(|_| {
+                        BoltError::Type(format!(
+                            "Decimal128({precision}, _) value {v} exceeds i64 range"
+                        ))
+                    })?;
+                    out.push(v64 as u64);
+                }
+            }
+        }
+        Ok(out)
+    } else {
+        let mut packed: Vec<u64> = Vec::with_capacity(2 * n);
+        if da.null_count() == 0 {
+            for &v in da.values() {
+                let bits = v as u128;
+                packed.push(bits as u64);
+                packed.push((bits >> 64) as u64);
+            }
+        } else {
+            for i in 0..n {
+                let v: i128 = if da.is_null(i) { 0 } else { da.value(i) };
+                let bits = v as u128;
+                packed.push(bits as u64);
+                packed.push((bits >> 64) as u64);
+            }
+        }
+        Ok(packed)
+    }
+}
+
 impl GpuColumn {
     /// Upload an Arrow array to the GPU, downcasting per `dtype`.
     pub fn upload(name: String, arr: &dyn Array, dtype: DataType) -> BoltResult<Self> {
@@ -647,17 +702,7 @@ impl GpuColumn {
                     }
                 }
                 let n = da.len();
-                let mut packed: Vec<u64> = Vec::with_capacity(2 * n);
-                for i in 0..n {
-                    // NULL rows are stored as zeroed bit-patterns; the
-                    // `valid_mask` packed below is the source of truth for
-                    // per-row validity so the download path can reconstruct
-                    // a NULL (not 0).
-                    let v: i128 = if da.is_null(i) { 0 } else { da.value(i) };
-                    let bits = v as u128;
-                    packed.push(bits as u64);
-                    packed.push((bits >> 64) as u64);
-                }
+                let packed = pack_decimal_for_gpu(da, precision)?;
                 let buf = GpuVec::<u64>::from_slice(&packed)?;
                 // Optional validity: pack from the Arrow null buffer if
                 // present, exactly as `upload_dict_utf8` does for the

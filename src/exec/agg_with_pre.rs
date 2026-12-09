@@ -1770,19 +1770,12 @@ impl PreCol {
             // An input only (`WHERE dec IS NULL`, `WHERE dec > 2.5`): the
             // interleaved `[lo, hi]` u64 rows `Op::LoadColumn128` reads, as
             // in `GpuColumnData::Decimal128`.
-            DataType::Decimal128(_, _) => {
+            DataType::Decimal128(precision, _) => {
                 let da = arr
                     .as_any()
                     .downcast_ref::<arrow_array::Decimal128Array>()
                     .ok_or_else(|| downcast_err("input", "Decimal128"))?;
-                let rows: Vec<u64> = da
-                    .values()
-                    .iter()
-                    .flat_map(|v| {
-                        let bits = *v as u128;
-                        [bits as u64, (bits >> 64) as u64]
-                    })
-                    .collect();
+                let rows = crate::exec::gpu_table::pack_decimal_for_gpu(da, precision)?;
                 PreColValues::Dec128(GpuVec::from_slice(&rows)?)
             }
             DataType::Bool

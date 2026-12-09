@@ -35,10 +35,15 @@ pub(crate) fn column_storage_rows(data: &crate::exec::gpu_table::GpuColumnData) 
         BoolNullable { values, .. } => values.len(),
         Utf8 { indices, .. } => indices.len(),
         DictUtf8 { keys, .. } => keys.len(),
-        // sub-task B: Decimal128 stores `2 * n_rows` u64 values
-        // (interleaved [lo, hi] pairs); divide back to get the logical
-        // row count.
-        Decimal128 { values, .. } => values.len() / 2,
+        Decimal128 {
+            values, precision, ..
+        } => {
+            if *precision <= crate::exec::gpu_table::DECIMAL64_MAX_PRECISION {
+                values.len()
+            } else {
+                values.len() / 2
+            }
+        }
     }
 }
 
