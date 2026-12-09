@@ -127,6 +127,7 @@ pub fn execute_groupby_with_pre(
 
 const RES_FILL_B64: &str = "bolt_res_fill_b64";
 const RES_FILL_B32: &str = "bolt_res_fill_b32";
+const RES_FILL_DEC_MINMAX: &str = "bolt_res_fill_dec_minmax";
 const RES_BITSET_COUNTS: &str = "bolt_bitset_block_counts";
 
 fn resident_groupby_ptx() -> String {
@@ -174,6 +175,31 @@ fn resident_groupby_ptx() -> String {
     mul.wide.u32 %rd1, %r3, 4;
     add.u64 %rd2, %rd0, %rd1;
     st.global.b32 [%rd2], %r5;
+    ret;
+}}
+
+.visible .entry {RES_FILL_DEC_MINMAX}(.param .u64 p_dst, .param .b64 p_lo, .param .b64 p_hi, .param .u32 p_n)
+{{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<6>;
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [p_n];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 ret;
+    ld.param.u64 %rd0, [p_dst];
+    ld.param.b64 %rd1, [p_lo];
+    ld.param.b64 %rd2, [p_hi];
+    cvta.to.global.u64 %rd0, %rd0;
+    mul.wide.u32 %rd3, %r3, 24;
+    add.u64 %rd4, %rd0, %rd3;
+    st.global.b64 [%rd4], %rd1;
+    st.global.b64 [%rd4+8], %rd2;
+    mov.u64 %rd5, 0;
+    st.global.u64 [%rd4+16], %rd5;
     ret;
 }}
 
@@ -262,7 +288,7 @@ fn launch_res_op(
     }
     let module = module_cache::get_or_build_module(
         module_path!(),
-        "groupby_resident_ops_v2".to_string(),
+        "groupby_resident_ops_v3".to_string(),
         None,
         || Ok(resident_groupby_ptx()),
     )?;
@@ -327,6 +353,27 @@ fn fill_device_b32<T: Pod>(
     Ok(())
 }
 
+fn fill_device_dec_minmax(
+    dst: &mut GpuVec<u64>,
+    identity: i128,
+    n_slots: usize,
+    stream: &CudaStream,
+) -> BoltResult<()> {
+    let mut d = dst.device_ptr();
+    let mut lo = identity as u64;
+    let mut hi = (identity >> 64) as u64;
+    let mut n32 = n_rows_to_u32(n_slots)?;
+    let mut params: [*mut c_void; 4] = [
+        &mut d as *mut CUdeviceptr as *mut c_void,
+        &mut lo as *mut u64 as *mut c_void,
+        &mut hi as *mut u64 as *mut c_void,
+        &mut n32 as *mut u32 as *mut c_void,
+    ];
+    launch_res_op(RES_FILL_DEC_MINMAX, n_slots, &mut params, stream)?;
+    dst.mark_stream_use(stream.raw());
+    Ok(())
+}
+
 /// Fully on-device fast path for `PhysicalPlan::Aggregate { pre: Some(_), group_by: non-empty }`.
 ///
 /// Reads `pre` inputs directly from the resident [`GpuTable`], runs the `pre`
@@ -370,15 +417,14 @@ pub(crate) fn try_execute_fused_host_batch(
     if n_rows < 256 || u32::try_from(n_rows).is_err() {
         return Ok(None);
     }
-    if pre_spec.input_has_validity.iter().any(|&v| v)
-        || pre_spec.output_has_validity.iter().any(|&v| v)
+    if pre_spec.output_has_validity.iter().any(|&v| v)
         || aggregate.input_has_validity.iter().any(|&v| v)
     {
         return Ok(None);
     }
     let mut columns = Vec::with_capacity(pre_spec.inputs.len());
     for io in &pre_spec.inputs {
-        if matches!(io.dtype, DataType::Utf8 | DataType::Decimal128(_, _)) {
+        if matches!(io.dtype, DataType::Utf8 | DataType::Extended(_)) {
             return Ok(None);
         }
         let Some(arr) = batch.column_by_name(&io.name) else {
@@ -387,7 +433,9 @@ pub(crate) fn try_execute_fused_host_batch(
         if arr.null_count() > 0 {
             return Ok(None);
         }
-        let Ok(col) = crate::exec::gpu_table::GpuColumn::upload(io.name.clone(), arr.as_ref(), io.dtype) else {
+        let Ok(col) =
+            crate::exec::gpu_table::GpuColumn::upload(io.name.clone(), arr.as_ref(), io.dtype)
+        else {
             return Ok(None);
         };
         columns.push(col);
@@ -424,9 +472,7 @@ fn try_execute_fused_resident_inner(
     if aggregate.group_by.is_empty() {
         return Ok(None);
     }
-    if pre_spec.input_has_validity.iter().any(|&v| v)
-        || pre_spec.output_has_validity.iter().any(|&v| v)
-    {
+    if pre_spec.output_has_validity.iter().any(|&v| v) {
         return Ok(None);
     }
     let n_rows = resident.n_rows;
@@ -436,6 +482,7 @@ fn try_execute_fused_resident_inner(
 
     // 1. Resolve resident input pointers (must be null-free device columns).
     let mut input_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(pre_spec.inputs.len());
+    let mut null_free_inputs: Vec<bool> = Vec::with_capacity(pre_spec.inputs.len());
     for io in &pre_spec.inputs {
         if let Some(col) = resident.columns.iter().find(|c| c.name == io.name) {
             if col.dtype != io.dtype || col.data.validity_ptr().is_some() {
@@ -446,7 +493,11 @@ fn try_execute_fused_resident_inner(
                 | GpuColumnData::I64 { .. }
                 | GpuColumnData::F32 { .. }
                 | GpuColumnData::F64 { .. }
-                | GpuColumnData::Bool(_) => input_ptrs.push(col.data.device_ptr()),
+                | GpuColumnData::Decimal128 { .. }
+                | GpuColumnData::Bool(_) => {
+                    input_ptrs.push(col.data.device_ptr());
+                    null_free_inputs.push(true);
+                }
                 _ => return Ok(None),
             }
         } else if let Some((dtype, ptr)) = synthetic(&io.name) {
@@ -454,10 +505,18 @@ fn try_execute_fused_resident_inner(
                 return Ok(None);
             }
             input_ptrs.push(ptr);
+            null_free_inputs.push(false);
         } else {
             return Ok(None);
         }
     }
+
+    let Some(pre_spec_no_val) =
+        crate::exec::agg_with_pre::fold_null_free_is_null_checks(pre_spec, &null_free_inputs)
+    else {
+        return Ok(None);
+    };
+    let pre_spec = &pre_spec_no_val;
 
     // 2. Validate pre outputs, group keys (1-col <=64b or 2-col 32b+32b), and aggregates.
     for io in &pre_spec.outputs {
@@ -466,6 +525,7 @@ fn try_execute_fused_resident_inner(
             | DataType::Int64
             | DataType::Float32
             | DataType::Float64
+            | DataType::Decimal128(_, _)
             | DataType::Bool
             | DataType::Date32
             | DataType::Timestamp(_, _) => {}
@@ -521,10 +581,8 @@ fn try_execute_fused_resident_inner(
             Op::LoadColumn { dst, col_idx, .. } => {
                 reg_to_in_col.insert(dst, col_idx);
             }
-            Op::Store { src, col_idx, .. } => {
-                if col_idx < out_to_in_col.len() {
-                    out_to_in_col[col_idx] = reg_to_in_col.get(&src).copied();
-                }
+            Op::Store { src, col_idx, .. } if col_idx < out_to_in_col.len() => {
+                out_to_in_col[col_idx] = reg_to_in_col.get(&src).copied();
             }
             _ => {}
         }
@@ -557,27 +615,21 @@ fn try_execute_fused_resident_inner(
                 let in_dtype = pre_spec.outputs[pre_ord].dtype;
                 let op = ReduceOp::from_agg(agg)?;
                 match (op, in_dtype) {
-                    (ReduceOp::Sum, DataType::Int64) => {
-                        let Some(in_idx) = out_to_in_col.get(pre_ord).and_then(|o| *o) else {
-                            return Ok(None);
-                        };
-                        let Ok((lo, hi)) =
-                            device_bounds_i64_ptr(input_ptrs[in_idx], n_rows, &stream)
-                        else {
-                            return Ok(None);
-                        };
-                        let bound = u128::from(lo.unsigned_abs().max(hi.unsigned_abs()));
-                        if bound.saturating_mul(n_rows as u128) > i64::MAX as u128 {
-                            return Ok(None);
-                        }
-                    }
-                    (ReduceOp::Sum, DataType::Int32 | DataType::Float32 | DataType::Float64) => {}
+                    (
+                        ReduceOp::Sum,
+                        DataType::Int32
+                        | DataType::Int64
+                        | DataType::Float32
+                        | DataType::Float64
+                        | DataType::Decimal128(_, _),
+                    ) => {}
                     (
                         ReduceOp::Min | ReduceOp::Max,
                         DataType::Int32
                         | DataType::Int64
                         | DataType::Float32
                         | DataType::Float64
+                        | DataType::Decimal128(_, _)
                         | DataType::Date32
                         | DataType::Timestamp(_, _),
                     ) => {}
@@ -602,6 +654,7 @@ fn try_execute_fused_resident_inner(
                     | DataType::Int64
                     | DataType::Float32
                     | DataType::Float64
+                    | DataType::Decimal128(_, _)
                     | DataType::Bool => {}
                     _ => return Ok(None),
                 }
@@ -614,11 +667,6 @@ fn try_execute_fused_resident_inner(
         }
     }
 
-    let pre_spec_no_val = KernelSpec {
-        input_has_validity: vec![false; pre_spec.inputs.len()],
-        output_has_validity: vec![false; pre_spec.outputs.len()],
-        ..pre_spec.clone()
-    };
     let needs_count = fused_aggs
         .iter()
         .any(|a| matches!(a, FusedGroupAgg::CountRow | FusedGroupAgg::Avg { .. }));
@@ -631,6 +679,9 @@ fn try_execute_fused_resident_inner(
         I64(GpuVec<i64>),
         F32(GpuVec<f32>),
         F64(GpuVec<f64>),
+        Pair128(GpuVec<u64>),
+        Sum192(GpuVec<u64>),
+        DecMinMax(GpuVec<u64>),
     }
     impl AccBuf {
         fn ptr(&self) -> Option<CUdeviceptr> {
@@ -640,6 +691,9 @@ fn try_execute_fused_resident_inner(
                 AccBuf::I64(v) => Some(v.device_ptr()),
                 AccBuf::F32(v) => Some(v.device_ptr()),
                 AccBuf::F64(v) => Some(v.device_ptr()),
+                AccBuf::Pair128(v) | AccBuf::Sum192(v) | AccBuf::DecMinMax(v) => {
+                    Some(v.device_ptr())
+                }
             }
         }
     }
@@ -653,11 +707,27 @@ fn try_execute_fused_resident_inner(
                     AccBuf::F64(GpuVec::<f64>::zeros_async(slots, stream.raw())?)
                 }
                 FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
-                    (ReduceOp::Sum, DataType::Int32 | DataType::Int64) => {
+                    (ReduceOp::Sum, DataType::Int32) => {
                         AccBuf::I64(GpuVec::<i64>::zeros_async(slots, stream.raw())?)
+                    }
+                    (ReduceOp::Sum, DataType::Int64) => {
+                        AccBuf::Pair128(GpuVec::<u64>::zeros_async(slots * 2, stream.raw())?)
+                    }
+                    (ReduceOp::Sum, DataType::Decimal128(_, _)) => {
+                        AccBuf::Sum192(GpuVec::<u64>::zeros_async(slots * 3, stream.raw())?)
                     }
                     (ReduceOp::Sum, DataType::Float32 | DataType::Float64) => {
                         AccBuf::F64(GpuVec::<f64>::zeros_async(slots, stream.raw())?)
+                    }
+                    (ReduceOp::Min | ReduceOp::Max, DataType::Decimal128(_, _)) => {
+                        let mut v = GpuVec::<u64>::uninit(slots * 3)?;
+                        let id = if op == ReduceOp::Min {
+                            i128::MAX
+                        } else {
+                            i128::MIN
+                        };
+                        fill_device_dec_minmax(&mut v, id, slots, &stream)?;
+                        AccBuf::DecMinMax(v)
                     }
                     (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32) => {
                         let mut v = GpuVec::<i32>::uninit(slots)?;
@@ -696,6 +766,9 @@ fn try_execute_fused_resident_inner(
         I64(GpuVec<i64>),
         F32(GpuVec<f32>),
         F64(GpuVec<f64>),
+        Pair128(GpuVec<u64>),
+        Sum192(GpuVec<u64>),
+        Dec128(GpuVec<u64>),
     }
     impl OutGpuCol {
         fn ptr(&self) -> CUdeviceptr {
@@ -705,6 +778,9 @@ fn try_execute_fused_resident_inner(
                 OutGpuCol::I64(v) => v.device_ptr(),
                 OutGpuCol::F32(v) => v.device_ptr(),
                 OutGpuCol::F64(v) => v.device_ptr(),
+                OutGpuCol::Pair128(v) | OutGpuCol::Sum192(v) | OutGpuCol::Dec128(v) => {
+                    v.device_ptr()
+                }
             }
         }
     }
@@ -714,6 +790,9 @@ fn try_execute_fused_resident_inner(
         I64(crate::cuda::PinnedHostBuffer<i64>),
         F32(crate::cuda::PinnedHostBuffer<f32>),
         F64(crate::cuda::PinnedHostBuffer<f64>),
+        Pair128(crate::cuda::PinnedHostBuffer<u64>),
+        Sum192(crate::cuda::PinnedHostBuffer<u64>),
+        Dec128(crate::cuda::PinnedHostBuffer<u64>),
     }
     let enqueue_download = |col: &OutGpuCol| -> BoltResult<PendingPinned> {
         Ok(match col {
@@ -722,6 +801,9 @@ fn try_execute_fused_resident_inner(
             OutGpuCol::I64(v) => PendingPinned::I64(v.to_pinned_async(stream.raw())?),
             OutGpuCol::F32(v) => PendingPinned::F32(v.to_pinned_async(stream.raw())?),
             OutGpuCol::F64(v) => PendingPinned::F64(v.to_pinned_async(stream.raw())?),
+            OutGpuCol::Pair128(v) => PendingPinned::Pair128(v.to_pinned_async(stream.raw())?),
+            OutGpuCol::Sum192(v) => PendingPinned::Sum192(v.to_pinned_async(stream.raw())?),
+            OutGpuCol::Dec128(v) => PendingPinned::Dec128(v.to_pinned_async(stream.raw())?),
         })
     };
     let alloc_key_out_col = |dtype: DataType, len: usize| -> BoltResult<OutGpuCol> {
@@ -752,9 +834,18 @@ fn try_execute_fused_resident_inner(
                 (ReduceOp::Min | ReduceOp::Max, DataType::Float32) => {
                     OutGpuCol::F32(GpuVec::<f32>::uninit(len)?)
                 }
-                (ReduceOp::Sum, DataType::Int32 | DataType::Int64)
+                (ReduceOp::Sum, DataType::Int32)
                 | (ReduceOp::Min | ReduceOp::Max, DataType::Int64 | DataType::Timestamp(_, _)) => {
                     OutGpuCol::I64(GpuVec::<i64>::uninit(len)?)
+                }
+                (ReduceOp::Sum, DataType::Int64) => {
+                    OutGpuCol::Pair128(GpuVec::<u64>::uninit(len * 2)?)
+                }
+                (ReduceOp::Sum, DataType::Decimal128(_, _)) => {
+                    OutGpuCol::Sum192(GpuVec::<u64>::uninit(len * 3)?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Decimal128(_, _)) => {
+                    OutGpuCol::Dec128(GpuVec::<u64>::uninit(len * 2)?)
                 }
                 (ReduceOp::Sum, DataType::Float32 | DataType::Float64)
                 | (ReduceOp::Min | ReduceOp::Max, DataType::Float64) => {
@@ -767,6 +858,89 @@ fn try_execute_fused_resident_inner(
                 }
             },
         })
+    };
+    let decode_wide_agg = |p: &PendingPinned,
+                           out_dtype: DataType,
+                           order: Option<&[usize]>|
+     -> BoltResult<ArrayRef> {
+        let len = match p {
+            PendingPinned::Pair128(b) | PendingPinned::Dec128(b) => b.len() / 2,
+            PendingPinned::Sum192(b) => b.len() / 3,
+            _ => unreachable!(),
+        };
+        let idx_at = |k: usize| order.map_or(k, |o| o[k]);
+        match p {
+            PendingPinned::Pair128(b) => {
+                let s = b.as_slice();
+                let mut vals = Vec::with_capacity(len);
+                for k in 0..len {
+                    let j = idx_at(k);
+                    let raw128 = (((s[j * 2 + 1] as u128) << 64) | (s[j * 2] as u128)) as i128;
+                    let v = i64::try_from(raw128).map_err(|_| {
+                        BoltError::Type(
+                            "SUM(integer) overflow: accumulator exceeds i64 range".into(),
+                        )
+                    })?;
+                    vals.push(v);
+                }
+                pack_array(out_dtype, Scalars::I64(vals))
+            }
+            PendingPinned::Sum192(b) => {
+                let DataType::Decimal128(out_p, out_s) = out_dtype else {
+                    return Err(BoltError::Type(format!(
+                            "GROUP BY Decimal128 aggregate output dtype must be Decimal128, got {out_dtype:?}"
+                        )));
+                };
+                let s = b.as_slice();
+                let mut vals = Vec::with_capacity(len);
+                for k in 0..len {
+                    let j = idx_at(k);
+                    let v = crate::exec::agg_with_pre::i192_to_checked_i128((
+                        s[j * 3],
+                        s[j * 3 + 1],
+                        s[j * 3 + 2] as i64,
+                    ))
+                    .ok_or_else(|| {
+                        BoltError::Type(
+                            "SUM(Decimal128) precision overflow: accumulator exceeds i128 range"
+                                .into(),
+                        )
+                    })?;
+                    vals.push(v);
+                }
+                let arr = Decimal128Array::from(vals)
+                        .with_precision_and_scale(out_p, out_s)
+                        .map_err(|e| {
+                            BoltError::Type(format!(
+                                "GROUP BY Decimal128 result: precision/scale ({out_p}, {out_s}) invalid: {e}"
+                            ))
+                        })?;
+                Ok(Arc::new(arr) as ArrayRef)
+            }
+            PendingPinned::Dec128(b) => {
+                let DataType::Decimal128(out_p, out_s) = out_dtype else {
+                    return Err(BoltError::Type(format!(
+                            "GROUP BY Decimal128 aggregate output dtype must be Decimal128, got {out_dtype:?}"
+                        )));
+                };
+                let s = b.as_slice();
+                let vals: Vec<i128> = (0..len)
+                    .map(|k| {
+                        let j = idx_at(k);
+                        (((s[j * 2 + 1] as u128) << 64) | (s[j * 2] as u128)) as i128
+                    })
+                    .collect();
+                let arr = Decimal128Array::from(vals)
+                        .with_precision_and_scale(out_p, out_s)
+                        .map_err(|e| {
+                            BoltError::Type(format!(
+                                "GROUP BY Decimal128 result: precision/scale ({out_p}, {out_s}) invalid: {e}"
+                            ))
+                        })?;
+                Ok(Arc::new(arr) as ArrayRef)
+            }
+            _ => unreachable!(),
+        }
     };
     let pinned_to_key_array = |p: PendingPinned, dtype: DataType| -> BoltResult<ArrayRef> {
         Ok(match (p, dtype) {
@@ -805,15 +979,18 @@ fn try_execute_fused_resident_inner(
     };
     let pinned_to_agg_array = |p: PendingPinned, out_dtype: DataType| -> BoltResult<ArrayRef> {
         match (p, out_dtype) {
-            (PendingPinned::I32(b), DataType::Int32) => {
-                Ok(Arc::new(Int32Array::new(b.into_arrow_scalar_buffer(), None)))
-            }
-            (PendingPinned::I32(b), DataType::Date32) => {
-                Ok(Arc::new(Date32Array::new(b.into_arrow_scalar_buffer(), None)))
-            }
-            (PendingPinned::I64(b), DataType::Int64) => {
-                Ok(Arc::new(Int64Array::new(b.into_arrow_scalar_buffer(), None)))
-            }
+            (PendingPinned::I32(b), DataType::Int32) => Ok(Arc::new(Int32Array::new(
+                b.into_arrow_scalar_buffer(),
+                None,
+            ))),
+            (PendingPinned::I32(b), DataType::Date32) => Ok(Arc::new(Date32Array::new(
+                b.into_arrow_scalar_buffer(),
+                None,
+            ))),
+            (PendingPinned::I64(b), DataType::Int64) => Ok(Arc::new(Int64Array::new(
+                b.into_arrow_scalar_buffer(),
+                None,
+            ))),
             (PendingPinned::I64(b), DataType::Timestamp(unit, tz)) => Ok(
                 crate::exec::groupby_common::timestamp_array_from_scalar_i64(
                     b.into_arrow_scalar_buffer(),
@@ -821,16 +998,24 @@ fn try_execute_fused_resident_inner(
                     tz,
                 ),
             ),
-            (PendingPinned::F32(b), DataType::Float32) => {
-                Ok(Arc::new(Float32Array::new(b.into_arrow_scalar_buffer(), None)))
-            }
-            (PendingPinned::F64(b), DataType::Float64) => {
-                Ok(Arc::new(Float64Array::new(b.into_arrow_scalar_buffer(), None)))
-            }
+            (PendingPinned::F32(b), DataType::Float32) => Ok(Arc::new(Float32Array::new(
+                b.into_arrow_scalar_buffer(),
+                None,
+            ))),
+            (PendingPinned::F64(b), DataType::Float64) => Ok(Arc::new(Float64Array::new(
+                b.into_arrow_scalar_buffer(),
+                None,
+            ))),
             (PendingPinned::I32(b), dt) => pack_array(dt, Scalars::I32(b.as_slice().to_vec())),
             (PendingPinned::I64(b), dt) => pack_array(dt, Scalars::I64(b.as_slice().to_vec())),
             (PendingPinned::F32(b), dt) => pack_array(dt, Scalars::F32(b.as_slice().to_vec())),
             (PendingPinned::F64(b), dt) => pack_array(dt, Scalars::F64(b.as_slice().to_vec())),
+            (
+                wide @ (PendingPinned::Pair128(_)
+                | PendingPinned::Sum192(_)
+                | PendingPinned::Dec128(_)),
+                dt,
+            ) => decode_wide_agg(&wide, dt, None),
             (PendingPinned::U8(_), _) => Err(BoltError::Other(
                 "fused_groupby: unexpected U8 agg buffer".into(),
             )),
@@ -857,9 +1042,11 @@ fn try_execute_fused_resident_inner(
         };
         let bounds = match gk.dtype {
             DataType::Bool => Some((0i64, 1i64)),
-            DataType::Int32 | DataType::Date32 => device_bounds_i32_ptr(input_ptrs[in_idx], n_rows, &stream)
-                .ok()
-                .map(|(lo, hi)| (i64::from(lo), i64::from(hi))),
+            DataType::Int32 | DataType::Date32 => {
+                device_bounds_i32_ptr(input_ptrs[in_idx], n_rows, &stream)
+                    .ok()
+                    .map(|(lo, hi)| (i64::from(lo), i64::from(hi)))
+            }
             DataType::Int64 | DataType::Timestamp(_, _) => {
                 device_bounds_i64_ptr(input_ptrs[in_idx], n_rows, &stream).ok()
             }
@@ -881,27 +1068,41 @@ fn try_execute_fused_resident_inner(
             v.push((lo, span as u32));
         }
     }
-    let direct_plan: Option<(usize, u32, Vec<(i64, u32)>)> = direct_bounds.and_then(|b| {
-        if b.len() == 2 {
-            let (sp0, sp1) = (b[0].1, b[1].1);
-            let total_exact = i128::from(sp0).checked_mul(i128::from(sp1))?;
-            if !(1..=DIRECT_MAX_SLOTS).contains(&total_exact) {
-                known_large_span = true;
-                return None;
+    let has_dec_minmax = fused_aggs.iter().any(|a| {
+        matches!(
+            a,
+            FusedGroupAgg::Reduce {
+                op: ReduceOp::Min | ReduceOp::Max,
+                in_dtype: DataType::Decimal128(_, _),
+                ..
             }
-            // Odd row stride (`sp1 | 1`) breaks power-of-2 L2 cache-slice / GDDR6 channel
-            // aliasing across `k0` rows while keeping strict `(k0, k1)` ascending slot order.
-            let sp1_odd = sp1 | 1;
-            let total_odd = i128::from(sp0).saturating_mul(i128::from(sp1_odd));
-            if sp0 > 1 && total_odd <= DIRECT_MAX_SLOTS {
-                Some((total_odd as usize, sp1_odd, b))
-            } else {
-                Some((total_exact as usize, sp1, b))
-            }
-        } else {
-            Some((b[0].1 as usize, 1, b))
-        }
+        )
     });
+    let direct_plan = if has_dec_minmax {
+        None
+    } else {
+        direct_bounds.and_then(|b| {
+            if b.len() == 2 {
+                let (sp0, sp1) = (b[0].1, b[1].1);
+                let total_exact = i128::from(sp0).checked_mul(i128::from(sp1))?;
+                if !(1..=DIRECT_MAX_SLOTS).contains(&total_exact) {
+                    known_large_span = true;
+                    return None;
+                }
+                // Odd row stride (`sp1 | 1`) breaks power-of-2 L2 cache-slice / GDDR6 channel
+                // aliasing across `k0` rows while keeping strict `(k0, k1)` ascending slot order.
+                let sp1_odd = sp1 | 1;
+                let total_odd = i128::from(sp0).saturating_mul(i128::from(sp1_odd));
+                if sp0 > 1 && total_odd <= DIRECT_MAX_SLOTS {
+                    Some((total_odd as usize, sp1_odd, b))
+                } else {
+                    Some((total_exact as usize, sp1, b))
+                }
+            } else {
+                Some((b[0].1 as usize, 1, b))
+            }
+        })
+    };
 
     if let Some((r_slots, span1_stride, key_bounds)) = direct_plan {
         let shmem_slots = if r_slots <= 1024
@@ -910,7 +1111,16 @@ fn try_execute_fused_resident_inner(
                     a,
                     FusedGroupAgg::Reduce {
                         op: ReduceOp::Min | ReduceOp::Max,
-                        in_dtype: DataType::Float32 | DataType::Float64,
+                        in_dtype: DataType::Float32
+                            | DataType::Float64
+                            | DataType::Decimal128(_, _),
+                        ..
+                    } | FusedGroupAgg::Reduce {
+                        op: ReduceOp::Sum,
+                        in_dtype: DataType::Int64 | DataType::Decimal128(_, _),
+                        ..
+                    } | FusedGroupAgg::Avg {
+                        in_dtype: DataType::Decimal128(_, _),
                         ..
                     }
                 )
@@ -1362,20 +1572,35 @@ fn try_execute_fused_resident_inner(
             let arr = match pa {
                 PendingPinned::I32(b) => {
                     let s = b.as_slice();
-                    pack_array(out_dtype, Scalars::I32(order.iter().map(|&j| s[j]).collect()))?
+                    pack_array(
+                        out_dtype,
+                        Scalars::I32(order.iter().map(|&j| s[j]).collect()),
+                    )?
                 }
                 PendingPinned::I64(b) => {
                     let s = b.as_slice();
-                    pack_array(out_dtype, Scalars::I64(order.iter().map(|&j| s[j]).collect()))?
+                    pack_array(
+                        out_dtype,
+                        Scalars::I64(order.iter().map(|&j| s[j]).collect()),
+                    )?
                 }
                 PendingPinned::F32(b) => {
                     let s = b.as_slice();
-                    pack_array(out_dtype, Scalars::F32(order.iter().map(|&j| s[j]).collect()))?
+                    pack_array(
+                        out_dtype,
+                        Scalars::F32(order.iter().map(|&j| s[j]).collect()),
+                    )?
                 }
                 PendingPinned::F64(b) => {
                     let s = b.as_slice();
-                    pack_array(out_dtype, Scalars::F64(order.iter().map(|&j| s[j]).collect()))?
+                    pack_array(
+                        out_dtype,
+                        Scalars::F64(order.iter().map(|&j| s[j]).collect()),
+                    )?
                 }
+                wide @ (PendingPinned::Pair128(_)
+                | PendingPinned::Sum192(_)
+                | PendingPinned::Dec128(_)) => decode_wide_agg(&wide, out_dtype, Some(&order))?,
                 PendingPinned::U8(_) => unreachable!(),
             };
             arrays.push(arr);

@@ -263,3 +263,270 @@ fn gpu_scalar_decimal128_settlement_and_overflow_contracts() {
         "unexpected error: {dec_err}"
     );
 }
+
+#[test]
+#[ignore = "gpu:tier1"]
+fn gpu_grouped_decimal128_high_contention_overflow_and_sentinel() {
+    use std::sync::Arc;
+
+    use arrow_array::{
+        Array, ArrayRef, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch,
+    };
+    use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+    use craton_bolt::metrics::{metrics, Counter};
+    use craton_bolt::Engine;
+
+    // 100,000 rows hitting 4 groups (25,000 rows/group >> old 1,024 spinlock limit).
+    let n = 100_000usize;
+    let mut regions = Vec::with_capacity(n);
+    let mut margins = Vec::with_capacity(n);
+    let mut quantities = Vec::with_capacity(n);
+    let mut big_qtys = Vec::with_capacity(n);
+
+    let mut exp_sum = [0i128; 4];
+    let mut exp_min = [i128::MAX; 4];
+    let mut exp_max = [i128::MIN; 4];
+    let mut exp_avg_sum = [0.0f64; 4];
+    let mut exp_big_sum = [0i64; 4];
+    let mut exp_cnt = [0i64; 4];
+
+    for i in 0..n {
+        let g = ((i / 2) % 4) as i32;
+        // Alternate below/above 1.5000 (15_000): odd indices survive `> 1.5000`.
+        let m: i128 = if i % 2 == 0 {
+            10_000 + (i % 500) as i128
+        } else {
+            15_001 + ((i * 7) % 25_000) as i128
+        };
+        let q: i32 = ((i % 9) + 1) as i32;
+        let bq: i64 = (i % 13) as i64 * 100;
+        regions.push(g);
+        margins.push(m);
+        quantities.push(q);
+        big_qtys.push(bq);
+
+        if m > 15_000 {
+            let gi = g as usize;
+            exp_sum[gi] += m * (q as i128);
+            exp_min[gi] = exp_min[gi].min(m);
+            exp_max[gi] = exp_max[gi].max(m);
+            exp_avg_sum[gi] += (m as f64) / 10_000.0;
+            exp_big_sum[gi] += bq;
+            exp_cnt[gi] += 1;
+        }
+    }
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("region_id", ArrowDataType::Int32, true),
+        ArrowField::new("unit_margin", ArrowDataType::Decimal128(10, 4), true),
+        ArrowField::new("quantity", ArrowDataType::Int32, true),
+        ArrowField::new("big_qty", ArrowDataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(regions)) as ArrayRef,
+            Arc::new(
+                Decimal128Array::from(margins)
+                    .with_precision_and_scale(10, 4)
+                    .unwrap(),
+            ) as ArrayRef,
+            Arc::new(Int32Array::from(quantities)) as ArrayRef,
+            Arc::new(Int64Array::from(big_qtys)) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    let mut engine = Engine::new().unwrap();
+    engine.register_table("sales_gb", batch).unwrap();
+
+    let sql = "SELECT region_id, \
+                      SUM(unit_margin * quantity) AS total_margin, \
+                      MIN(unit_margin) AS min_m, \
+                      MAX(unit_margin) AS max_m, \
+                      AVG(unit_margin) AS avg_m, \
+                      SUM(big_qty) AS sum_bq, \
+                      COUNT(*) AS cnt \
+               FROM sales_gb \
+               WHERE unit_margin > 1.5000 \
+               GROUP BY region_id \
+               ORDER BY region_id";
+
+    // 1a. Resident single-pass fused GROUP BY (must increment DevicePipelines).
+    let dp_before = metrics().counter(Counter::DevicePipelines).get();
+    let res = engine.sql(sql).unwrap().into_record_batch();
+    let dp_after = metrics().counter(Counter::DevicePipelines).get();
+    assert!(
+        dp_after > dp_before,
+        "expected grouped Decimal128 + SUM(Int64) to run on VRAM-resident fused GROUP BY ({dp_before} -> {dp_after})"
+    );
+    assert_eq!(res.num_rows(), 4);
+    for g in 0..4 {
+        assert_eq!(
+            res.column(1)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(g),
+            exp_sum[g]
+        );
+        assert_eq!(
+            res.column(2)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(g),
+            exp_min[g]
+        );
+        assert_eq!(
+            res.column(3)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(g),
+            exp_max[g]
+        );
+        let got_avg = res
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(g);
+        let want_avg = exp_avg_sum[g] / (exp_cnt[g] as f64);
+        assert!(
+            (got_avg - want_avg).abs() < 1e-9,
+            "group {g}: {got_avg} vs {want_avg}"
+        );
+        assert_eq!(
+            res.column(5)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(g),
+            exp_big_sum[g]
+        );
+        assert_eq!(
+            res.column(6)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(g),
+            exp_cnt[g]
+        );
+    }
+
+    // 1b. Force classic `compile_groupby_decimal_kernel` (`BOLT_DEVICE_PIPELINE=0`):
+    //     must ALSO complete with 0 dropped rows under 25,000-row/group contention!
+    std::env::set_var("BOLT_DEVICE_PIPELINE", "0");
+    let classic_res = engine.sql(sql);
+    std::env::remove_var("BOLT_DEVICE_PIPELINE");
+    let classic = classic_res
+        .expect("classic grouped Decimal128 kernel must not drop rows under contention")
+        .into_record_batch();
+    assert_eq!(classic.num_rows(), 4);
+    for g in 0..4 {
+        assert_eq!(
+            classic
+                .column(1)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(g),
+            exp_sum[g]
+        );
+        assert_eq!(
+            classic
+                .column(2)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(g),
+            exp_min[g]
+        );
+        assert_eq!(
+            classic
+                .column(3)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(g),
+            exp_max[g]
+        );
+    }
+
+    // 1c. Bare-column resident grouped Decimal128 (`pre = None` -> `try_execute_groupby_resident`).
+    let dp_b0 = metrics().counter(Counter::DevicePipelines).get();
+    let bare_gb = engine
+        .sql("SELECT region_id, SUM(unit_margin), MIN(unit_margin), MAX(unit_margin), AVG(unit_margin), SUM(big_qty) FROM sales_gb GROUP BY region_id ORDER BY region_id")
+        .unwrap()
+        .into_record_batch();
+    let dp_b1 = metrics().counter(Counter::DevicePipelines).get();
+    assert!(
+        dp_b1 > dp_b0,
+        "bare grouped Decimal128 must execute on resident fused path"
+    );
+    assert_eq!(bare_gb.num_rows(), 4);
+
+    // 2. Grouped SUM(Decimal128) & SUM(Int64) overflow on resident fused GROUP BY.
+    let huge = 10_i128.pow(38) - 1;
+    let ov_gb = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("g", ArrowDataType::Int32, false),
+            ArrowField::new("d", ArrowDataType::Decimal128(38, 0), false),
+            ArrowField::new("bi", ArrowDataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 1, 2])) as ArrayRef,
+            Arc::new(
+                Decimal128Array::from(vec![huge, huge, 5])
+                    .with_precision_and_scale(38, 0)
+                    .unwrap(),
+            ) as ArrayRef,
+            Arc::new(Int64Array::from(vec![i64::MAX, 1, 5])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("ov_gb", ov_gb).unwrap();
+    let e_dec = engine
+        .sql("SELECT g, SUM(d) FROM ov_gb GROUP BY g")
+        .expect_err("resident grouped SUM(Decimal128) overflow must error");
+    assert!(e_dec
+        .to_string()
+        .contains("SUM(Decimal128) precision overflow"));
+    let e_i64 = engine
+        .sql("SELECT g, SUM(bi) FROM ov_gb GROUP BY g")
+        .expect_err("resident grouped SUM(Int64) overflow must error");
+    assert!(e_i64.to_string().contains("SUM(integer) overflow"));
+
+    // 3. Sentinel group key (`i64::MIN`) with Decimal128 SUM/MIN/MAX.
+    let sent_gb = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("k", ArrowDataType::Int64, false),
+            ArrowField::new("d", ArrowDataType::Decimal128(10, 2), false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![i64::MIN, i64::MIN, 7])) as ArrayRef,
+            Arc::new(
+                Decimal128Array::from(vec![125_i128, 275_i128, 50_i128])
+                    .with_precision_and_scale(10, 2)
+                    .unwrap(),
+            ) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("sent_gb", sent_gb).unwrap();
+    let sent_res = engine
+        .sql("SELECT k, SUM(d), MIN(d), MAX(d) FROM sent_gb GROUP BY k ORDER BY k")
+        .expect("sentinel i64::MIN GROUP BY with Decimal128 aggregates must succeed")
+        .into_record_batch();
+    assert_eq!(sent_res.num_rows(), 2);
+    assert_eq!(
+        sent_res
+            .column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        400
+    );
+}

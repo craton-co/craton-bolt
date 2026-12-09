@@ -253,7 +253,7 @@ pub(crate) fn i192_to_checked_i128((lo, mid, hi): (u64, u64, i64)) -> Option<i12
 /// Resident on-device fast path for bare-column scalar aggregates (`pre: None`,
 /// `group_by` empty): synthesises a zero-overhead identity `KernelSpec` over the
 /// referenced columns and delegates to [`try_execute_resident`].
-pub fn try_execute_resident_bare(
+pub(crate) fn try_execute_resident_bare(
     plan: &PhysicalPlan,
     resident: &GpuTable,
 ) -> BoltResult<Option<RecordBatch>> {
