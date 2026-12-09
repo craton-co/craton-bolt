@@ -4451,8 +4451,19 @@ impl Engine {
                         }
                     }
                     (false, false) => {
-                        let batch = self.materialize_table(table)?;
-                        crate::exec::aggregate::execute_aggregate(phys, &batch)?
+                        let fast = match self.ensure_gpu_table(table) {
+                            Ok(resident) => crate::exec::agg_with_pre::try_execute_resident_bare(
+                                phys, &resident,
+                            )?,
+                            Err(_) => None,
+                        };
+                        match fast {
+                            Some(b) => b,
+                            None => {
+                                let batch = self.materialize_table(table)?;
+                                crate::exec::aggregate::execute_aggregate(phys, &batch)?
+                            }
+                        }
                     }
                 };
                 let out = self.null_empty_groups(phys, out)?;

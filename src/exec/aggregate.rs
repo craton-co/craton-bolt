@@ -1048,15 +1048,55 @@ fn fused_avg_from_batch(
                 fused_avg_gpu_vec::<f64>(col_io.dtype, &dev, n_rows, &stream)
             }
         }
-        DataType::Bool
-        | DataType::Utf8
-        | DataType::Decimal128(_, _)
-        | DataType::Date32
-        | DataType::Timestamp(_, _)
-        | DataType::Extended(_) => Err(BoltError::Type(format!(
-            "AVG over dtype {:?} not supported (column '{}')",
-            col_io.dtype, col_io.name
-        ))),
+        DataType::Bool => {
+            let ba = arr
+                .as_any()
+                .downcast_ref::<arrow_array::BooleanArray>()
+                .ok_or_else(|| downcast_err(&col_io.name, "Bool"))?;
+            let mut trues: u64 = 0;
+            let mut count: u64 = 0;
+            for i in 0..ba.len() {
+                if !ba.is_null(i) {
+                    count += 1;
+                    if ba.value(i) {
+                        trues += 1;
+                    }
+                }
+            }
+            Ok((trues as f64, count))
+        }
+        DataType::Decimal128(p, s) => {
+            let da = arr
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .ok_or_else(|| downcast_err(&col_io.name, "Decimal128"))?;
+            if let ArrowDataType::Decimal128(ap, as_) = da.data_type() {
+                if *ap != p || *as_ != s {
+                    return Err(BoltError::Type(format!(
+                        "AVG(Decimal128) column '{}': plan dtype Decimal128({p}, {s}) \
+                         disagrees with Arrow dtype Decimal128({ap}, {as_})",
+                        col_io.name
+                    )));
+                }
+            }
+            let scale_div = 10f64.powi(s as i32);
+            let mut count: u64 = 0;
+            let sum = neumaier_sum_f64((0..da.len()).filter_map(|i| {
+                if da.is_null(i) {
+                    None
+                } else {
+                    count += 1;
+                    Some((da.value(i) as f64) / scale_div)
+                }
+            }));
+            Ok((sum, count))
+        }
+        DataType::Utf8 | DataType::Date32 | DataType::Timestamp(_, _) | DataType::Extended(_) => {
+            Err(BoltError::Type(format!(
+                "AVG over dtype {:?} not supported (column '{}')",
+                col_io.dtype, col_io.name
+            )))
+        }
     }
 }
 

@@ -577,8 +577,14 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
 
     let mut b = PtxBuilder::new(kernel_name);
 
-    // Map each output column ordinal -> (src Reg, dtype) from Store ops.
-    let mut store_sources: Vec<Option<(Reg, DataType)>> = vec![None; spec.outputs.len()];
+    #[derive(Clone, Copy)]
+    enum StoredSource {
+        Single(Reg, DataType),
+        Pair128(Reg, Reg, DataType),
+    }
+
+    // Map each output column ordinal -> source register(s) and dtype from Store/Store128 ops.
+    let mut store_sources: Vec<Option<StoredSource>> = vec![None; spec.outputs.len()];
     let mut compute_ops: Vec<&Op> = Vec::with_capacity(spec.ops.len());
     for op in &spec.ops {
         match op {
@@ -588,13 +594,18 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                 dtype,
             } => {
                 if *col_idx < store_sources.len() {
-                    store_sources[*col_idx] = Some((*src, *dtype));
+                    store_sources[*col_idx] = Some(StoredSource::Single(*src, *dtype));
                 }
             }
-            Op::Store128 { .. } => {
-                return Err(BoltError::Other(
-                    "fused_scalar_agg: Decimal128 Store128 not supported".into(),
-                ));
+            Op::Store128 {
+                src_lo,
+                src_hi,
+                col_idx,
+            } => {
+                if let Some(col) = spec.outputs.get(*col_idx) {
+                    store_sources[*col_idx] =
+                        Some(StoredSource::Pair128(*src_lo, *src_hi, col.dtype));
+                }
             }
             _ => compute_ops.push(op),
         }
@@ -603,7 +614,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     // Load input pointers.
     let mut input_ptrs: Vec<String> = Vec::with_capacity(spec.inputs.len());
     for (i, col) in spec.inputs.iter().enumerate() {
-        if matches!(col.dtype, DataType::Utf8 | DataType::Decimal128(_, _)) {
+        if matches!(col.dtype, DataType::Utf8 | DataType::Extended(_)) {
             return Err(BoltError::Other(format!(
                 "fused_scalar_agg: unsupported input dtype {:?}",
                 col.dtype
@@ -661,12 +672,24 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     emit_fmt!(b, "mov.u64 {}, 0;", surv_acc)?;
 
     #[derive(Clone)]
-    struct AccState {
-        reg: String,
-        ptx_ty: &'static str,
-        combine_op: &'static str,
-        elem_bytes: u32,
-        is_64_bit: bool,
+    enum AccState {
+        Single {
+            reg: String,
+            ptx_ty: &'static str,
+            combine_op: &'static str,
+            elem_bytes: u32,
+            is_64_bit: bool,
+        },
+        Pair128 {
+            lo: String,
+            hi: String,
+            op: ReduceOp,
+        },
+        Sum192 {
+            lo: String,
+            mid: String,
+            hi: String,
+        },
     }
 
     let mut acc_states: Vec<Option<AccState>> = Vec::with_capacity(aggs.len());
@@ -676,7 +699,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
             FusedScalarAgg::Avg { .. } => {
                 let reg = b.alloc.alloc("fd");
                 emit_fmt!(b, "mov.f64 {}, 0d0000000000000000;", reg)?;
-                acc_states.push(Some(AccState {
+                acc_states.push(Some(AccState::Single {
                     reg,
                     ptx_ty: "f64",
                     combine_op: "add.f64",
@@ -691,26 +714,50 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                 ..
             } => {
                 let st = match (op, in_dtype, out_dtype) {
-                    (ReduceOp::Sum, DataType::Int32 | DataType::Int64, DataType::Int64) => {
-                        let reg = b.alloc.alloc("rl");
-                        emit_fmt!(b, "mov.s64 {}, 0;", reg)?;
-                        AccState {
-                            reg,
-                            ptx_ty: "s64",
-                            combine_op: "add.s64",
-                            elem_bytes: 8,
-                            is_64_bit: true,
+                    (
+                        ReduceOp::Sum,
+                        DataType::Int32 | DataType::Int64,
+                        DataType::Int32 | DataType::Int64,
+                    ) => {
+                        let lo = b.alloc.alloc("rl");
+                        let hi = b.alloc.alloc("rl");
+                        emit_fmt!(b, "mov.u64 {}, 0;", lo)?;
+                        emit_fmt!(b, "mov.u64 {}, 0;", hi)?;
+                        AccState::Pair128 {
+                            lo,
+                            hi,
+                            op: ReduceOp::Sum,
                         }
                     }
-                    (ReduceOp::Sum, DataType::Int32, DataType::Int32) => {
-                        let reg = b.alloc.alloc("r");
-                        emit_fmt!(b, "mov.s32 {}, 0;", reg)?;
-                        AccState {
-                            reg,
-                            ptx_ty: "s32",
-                            combine_op: "add.s32",
-                            elem_bytes: 4,
-                            is_64_bit: false,
+                    (ReduceOp::Sum, DataType::Decimal128(_, _), DataType::Decimal128(_, _)) => {
+                        let lo = b.alloc.alloc("rl");
+                        let mid = b.alloc.alloc("rl");
+                        let hi = b.alloc.alloc("rl");
+                        emit_fmt!(b, "mov.u64 {}, 0;", lo)?;
+                        emit_fmt!(b, "mov.u64 {}, 0;", mid)?;
+                        emit_fmt!(b, "mov.u64 {}, 0;", hi)?;
+                        AccState::Sum192 { lo, mid, hi }
+                    }
+                    (ReduceOp::Min, DataType::Decimal128(_, _), DataType::Decimal128(_, _)) => {
+                        let lo = b.alloc.alloc("rl");
+                        let hi = b.alloc.alloc("rl");
+                        emit_fmt!(b, "mov.u64 {}, 0xFFFFFFFFFFFFFFFF;", lo)?;
+                        emit_fmt!(b, "mov.u64 {}, 0x7FFFFFFFFFFFFFFF;", hi)?;
+                        AccState::Pair128 {
+                            lo,
+                            hi,
+                            op: ReduceOp::Min,
+                        }
+                    }
+                    (ReduceOp::Max, DataType::Decimal128(_, _), DataType::Decimal128(_, _)) => {
+                        let lo = b.alloc.alloc("rl");
+                        let hi = b.alloc.alloc("rl");
+                        emit_fmt!(b, "mov.u64 {}, 0x0000000000000000;", lo)?;
+                        emit_fmt!(b, "mov.u64 {}, 0x8000000000000000;", hi)?;
+                        AccState::Pair128 {
+                            lo,
+                            hi,
+                            op: ReduceOp::Max,
                         }
                     }
                     (
@@ -720,7 +767,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                     ) => {
                         let reg = b.alloc.alloc("fd");
                         emit_fmt!(b, "mov.f64 {}, 0d0000000000000000;", reg)?;
-                        AccState {
+                        AccState::Single {
                             reg,
                             ptx_ty: "f64",
                             combine_op: "add.f64",
@@ -731,7 +778,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                     (ReduceOp::Min, DataType::Int32 | DataType::Date32, _) => {
                         let reg = b.alloc.alloc("r");
                         emit_fmt!(b, "mov.s32 {}, 2147483647;", reg)?;
-                        AccState {
+                        AccState::Single {
                             reg,
                             ptx_ty: "s32",
                             combine_op: "min.s32",
@@ -742,7 +789,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                     (ReduceOp::Max, DataType::Int32 | DataType::Date32, _) => {
                         let reg = b.alloc.alloc("r");
                         emit_fmt!(b, "mov.s32 {}, -2147483648;", reg)?;
-                        AccState {
+                        AccState::Single {
                             reg,
                             ptx_ty: "s32",
                             combine_op: "max.s32",
@@ -753,7 +800,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                     (ReduceOp::Min, DataType::Int64 | DataType::Timestamp(_, _), _) => {
                         let reg = b.alloc.alloc("rl");
                         emit_fmt!(b, "mov.s64 {}, 9223372036854775807;", reg)?;
-                        AccState {
+                        AccState::Single {
                             reg,
                             ptx_ty: "s64",
                             combine_op: "min.s64",
@@ -764,7 +811,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                     (ReduceOp::Max, DataType::Int64 | DataType::Timestamp(_, _), _) => {
                         let reg = b.alloc.alloc("rl");
                         emit_fmt!(b, "mov.s64 {}, -9223372036854775808;", reg)?;
-                        AccState {
+                        AccState::Single {
                             reg,
                             ptx_ty: "s64",
                             combine_op: "max.s64",
@@ -775,7 +822,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                     (ReduceOp::Min, DataType::Float32, DataType::Float32) => {
                         let reg = b.alloc.alloc("f");
                         emit_fmt!(b, "mov.f32 {}, 0f7f800000;", reg)?;
-                        AccState {
+                        AccState::Single {
                             reg,
                             ptx_ty: "f32",
                             combine_op: "min.f32",
@@ -786,7 +833,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                     (ReduceOp::Max, DataType::Float32, DataType::Float32) => {
                         let reg = b.alloc.alloc("f");
                         emit_fmt!(b, "mov.f32 {}, 0fff800000;", reg)?;
-                        AccState {
+                        AccState::Single {
                             reg,
                             ptx_ty: "f32",
                             combine_op: "max.f32",
@@ -797,7 +844,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                     (ReduceOp::Min, DataType::Float64, DataType::Float64) => {
                         let reg = b.alloc.alloc("fd");
                         emit_fmt!(b, "mov.f64 {}, 0d7ff0000000000000;", reg)?;
-                        AccState {
+                        AccState::Single {
                             reg,
                             ptx_ty: "f64",
                             combine_op: "min.f64",
@@ -808,7 +855,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                     (ReduceOp::Max, DataType::Float64, DataType::Float64) => {
                         let reg = b.alloc.alloc("fd");
                         emit_fmt!(b, "mov.f64 {}, 0dfff0000000000000;", reg)?;
-                        AccState {
+                        AccState::Single {
                             reg,
                             ptx_ty: "f64",
                             combine_op: "max.f64",
@@ -855,56 +902,148 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
             FusedScalarAgg::Count => continue,
             FusedScalarAgg::Reduce { out_col, .. } | FusedScalarAgg::Avg { out_col, .. } => out_col,
         };
-        let (src_reg, src_dtype) =
-            store_sources.get(out_col).and_then(|o| *o).ok_or_else(|| {
-                BoltError::Other(format!("fused_scalar_agg: missing Store for col {out_col}"))
-            })?;
-        let src_phys = b.alloc.get(src_reg)?.to_string();
-        match (agg, src_dtype) {
-            (FusedScalarAgg::Avg { .. }, DataType::Int32 | DataType::Bool | DataType::Date32) => {
-                let tmp = b.alloc.alloc("fd");
-                emit_fmt!(b, "cvt.rn.f64.s32 {}, {};", tmp, src_phys)?;
-                emit_fmt!(b, "add.f64 {}, {}, {};", st.reg, st.reg, tmp)?;
-            }
-            (FusedScalarAgg::Avg { .. }, DataType::Int64) => {
-                let tmp = b.alloc.alloc("fd");
-                emit_fmt!(b, "cvt.rn.f64.s64 {}, {};", tmp, src_phys)?;
-                emit_fmt!(b, "add.f64 {}, {}, {};", st.reg, st.reg, tmp)?;
-            }
-            (FusedScalarAgg::Avg { .. }, DataType::Float32) => {
-                let tmp = b.alloc.alloc("fd");
-                emit_fmt!(b, "cvt.f64.f32 {}, {};", tmp, src_phys)?;
-                emit_fmt!(b, "add.f64 {}, {}, {};", st.reg, st.reg, tmp)?;
-            }
-            (FusedScalarAgg::Avg { .. }, DataType::Float64) => {
-                emit_fmt!(b, "add.f64 {}, {}, {};", st.reg, st.reg, src_phys)?;
+        let stored = store_sources.get(out_col).and_then(|o| *o).ok_or_else(|| {
+            BoltError::Other(format!("fused_scalar_agg: missing Store for col {out_col}"))
+        })?;
+        match (st, agg, stored) {
+            (
+                AccState::Single { reg, .. },
+                FusedScalarAgg::Avg { .. },
+                StoredSource::Pair128(src_lo, src_hi, DataType::Decimal128(_, _)),
+            ) => {
+                let lo_n = b.alloc.get(src_lo)?.to_string();
+                let hi_n = b.alloc.get(src_hi)?.to_string();
+                let rd = [(); 4].map(|_| b.alloc.alloc("rd"));
+                let fd = [(); 4].map(|_| b.alloc.alloc("fd"));
+                let p = b.alloc.alloc("p");
+                let val_f = b.alloc.alloc("fd");
+                for line in i128_to_f64_ptx(
+                    &val_f,
+                    &lo_n,
+                    &hi_n,
+                    rd.each_ref().map(String::as_str),
+                    fd.each_ref().map(String::as_str),
+                    &p,
+                ) {
+                    b.emit(&line)?;
+                }
+                emit_fmt!(b, "add.f64 {}, {}, {};", reg, reg, val_f)?;
             }
             (
+                AccState::Sum192 { lo, mid, hi },
                 FusedScalarAgg::Reduce {
-                    op: ReduceOp::Sum,
-                    out_dtype: DataType::Int64,
-                    ..
+                    op: ReduceOp::Sum, ..
                 },
-                DataType::Int32,
+                StoredSource::Pair128(src_lo, src_hi, DataType::Decimal128(_, _)),
             ) => {
-                let tmp = b.alloc.alloc("rl");
-                emit_fmt!(b, "cvt.s64.s32 {}, {};", tmp, src_phys)?;
-                emit_fmt!(b, "add.s64 {}, {}, {};", st.reg, st.reg, tmp)?;
+                let lo_n = b.alloc.get(src_lo)?.to_string();
+                let hi_n = b.alloc.get(src_hi)?.to_string();
+                let sign = b.alloc.alloc("rl");
+                emit_fmt!(b, "shr.s64 {}, {}, 63;", sign, hi_n)?;
+                emit_fmt!(b, "add.cc.u64 {}, {}, {};", lo, lo, lo_n)?;
+                emit_fmt!(b, "addc.cc.u64 {}, {}, {};", mid, mid, hi_n)?;
+                emit_fmt!(b, "addc.u64 {}, {}, {};", hi, hi, sign)?;
             }
             (
-                FusedScalarAgg::Reduce {
-                    op: ReduceOp::Sum,
-                    out_dtype: DataType::Float32 | DataType::Float64,
-                    ..
+                AccState::Pair128 {
+                    lo,
+                    hi,
+                    op: op @ (ReduceOp::Min | ReduceOp::Max),
                 },
-                DataType::Float32,
+                FusedScalarAgg::Reduce { .. },
+                StoredSource::Pair128(src_lo, src_hi, DataType::Decimal128(_, _)),
             ) => {
-                let tmp = b.alloc.alloc("fd");
-                emit_fmt!(b, "cvt.f64.f32 {}, {};", tmp, src_phys)?;
-                emit_fmt!(b, "add.f64 {}, {}, {};", st.reg, st.reg, tmp)?;
+                let lo_n = b.alloc.get(src_lo)?.to_string();
+                let hi_n = b.alloc.get(src_hi)?.to_string();
+                let (hi_cmp, lo_cmp) = if *op == ReduceOp::Min {
+                    ("setp.lt.s64", "setp.lt.u64")
+                } else {
+                    ("setp.gt.s64", "setp.gt.u64")
+                };
+                let p_hi = b.alloc.alloc("p");
+                let p_eq = b.alloc.alloc("p");
+                let p_lo = b.alloc.alloc("p");
+                emit_fmt!(b, "{} {}, {}, {};", hi_cmp, p_hi, hi_n, hi)?;
+                emit_fmt!(b, "setp.eq.s64 {}, {}, {};", p_eq, hi_n, hi)?;
+                emit_fmt!(b, "{} {}, {}, {};", lo_cmp, p_lo, lo_n, lo)?;
+                emit_fmt!(b, "and.pred {}, {}, {};", p_eq, p_eq, p_lo)?;
+                emit_fmt!(b, "or.pred {}, {}, {};", p_hi, p_hi, p_eq)?;
+                emit_fmt!(b, "selp.b64 {}, {}, {}, {};", lo, lo_n, lo, p_hi)?;
+                emit_fmt!(b, "selp.b64 {}, {}, {}, {};", hi, hi_n, hi, p_hi)?;
+            }
+            (
+                AccState::Pair128 {
+                    lo,
+                    hi,
+                    op: ReduceOp::Sum,
+                },
+                FusedScalarAgg::Reduce { .. },
+                StoredSource::Single(src_reg, src_dtype),
+            ) => {
+                let src_phys = b.alloc.get(src_reg)?.to_string();
+                let v64 = if src_dtype == DataType::Int32 {
+                    let w = b.alloc.alloc("rl");
+                    emit_fmt!(b, "cvt.s64.s32 {}, {};", w, src_phys)?;
+                    w
+                } else {
+                    src_phys
+                };
+                let sign = b.alloc.alloc("rl");
+                emit_fmt!(b, "shr.s64 {}, {}, 63;", sign, v64)?;
+                emit_fmt!(b, "add.cc.u64 {}, {}, {};", lo, lo, v64)?;
+                emit_fmt!(b, "addc.u64 {}, {}, {};", hi, hi, sign)?;
+            }
+            (
+                AccState::Single {
+                    reg, combine_op, ..
+                },
+                _,
+                StoredSource::Single(src_reg, src_dtype),
+            ) => {
+                let src_phys = b.alloc.get(src_reg)?.to_string();
+                match (agg, src_dtype) {
+                    (
+                        FusedScalarAgg::Avg { .. },
+                        DataType::Int32 | DataType::Bool | DataType::Date32,
+                    ) => {
+                        let tmp = b.alloc.alloc("fd");
+                        emit_fmt!(b, "cvt.rn.f64.s32 {}, {};", tmp, src_phys)?;
+                        emit_fmt!(b, "add.f64 {}, {}, {};", reg, reg, tmp)?;
+                    }
+                    (FusedScalarAgg::Avg { .. }, DataType::Int64) => {
+                        let tmp = b.alloc.alloc("fd");
+                        emit_fmt!(b, "cvt.rn.f64.s64 {}, {};", tmp, src_phys)?;
+                        emit_fmt!(b, "add.f64 {}, {}, {};", reg, reg, tmp)?;
+                    }
+                    (FusedScalarAgg::Avg { .. }, DataType::Float32) => {
+                        let tmp = b.alloc.alloc("fd");
+                        emit_fmt!(b, "cvt.f64.f32 {}, {};", tmp, src_phys)?;
+                        emit_fmt!(b, "add.f64 {}, {}, {};", reg, reg, tmp)?;
+                    }
+                    (FusedScalarAgg::Avg { .. }, DataType::Float64) => {
+                        emit_fmt!(b, "add.f64 {}, {}, {};", reg, reg, src_phys)?;
+                    }
+                    (
+                        FusedScalarAgg::Reduce {
+                            op: ReduceOp::Sum,
+                            out_dtype: DataType::Float32 | DataType::Float64,
+                            ..
+                        },
+                        DataType::Float32,
+                    ) => {
+                        let tmp = b.alloc.alloc("fd");
+                        emit_fmt!(b, "cvt.f64.f32 {}, {};", tmp, src_phys)?;
+                        emit_fmt!(b, "add.f64 {}, {}, {};", reg, reg, tmp)?;
+                    }
+                    _ => {
+                        emit_fmt!(b, "{} {}, {}, {};", combine_op, reg, reg, src_phys)?;
+                    }
+                }
             }
             _ => {
-                emit_fmt!(b, "{} {}, {}, {};", st.combine_op, st.reg, st.reg, src_phys)?;
+                return Err(BoltError::Other(format!(
+                    "fused_scalar_agg: mismatched accumulator state for col {out_col}"
+                )));
             }
         }
     }
@@ -914,18 +1053,18 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     emit_fmt!(b, "bra FUSED_LOOP;")?;
     b.emit_label("FUSED_LOOP_END")?;
 
-    // Helper to block-reduce one register in shared memory and write out_ptr[ctaid].
+    // Block-reduce in shared memory (up to 24 bytes/thread for 192-bit Decimal128 SUM).
     let smem_base = b.alloc.alloc("rd");
     emit_fmt!(b, "mov.u64 {}, smem;", smem_base)?;
 
-    let emit_block_reduce = |b: &mut PtxBuilder,
-                             tag: usize,
-                             val_reg: &str,
-                             ptx_ty: &str,
-                             combine_op: &str,
-                             elem_bytes: u32,
-                             is_64_bit: bool,
-                             out_ptr: &str|
+    let emit_block_reduce_single = |b: &mut PtxBuilder,
+                                    tag: usize,
+                                    val_reg: &str,
+                                    ptx_ty: &str,
+                                    combine_op: &str,
+                                    elem_bytes: u32,
+                                    is_64_bit: bool,
+                                    out_ptr: &str|
      -> BoltResult<()> {
         let rc = if ptx_ty == "f64" {
             "fd"
@@ -985,10 +1124,154 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
         emit_fmt!(b, "add.s64 {}, {}, {};", g_addr, out_ptr, g_off)?;
         emit_fmt!(b, "st.global.{} [{}], {};", ptx_ty, g_addr, final_val)?;
         b.emit_label(&format!("RED_DONE_{}", tag))?;
+        emit_fmt!(b, "bar.sync 0;")?;
         Ok(())
     };
 
-    emit_block_reduce(
+    let emit_block_reduce_pair128 = |b: &mut PtxBuilder,
+                                     tag: usize,
+                                     lo_reg: &str,
+                                     hi_reg: &str,
+                                     op: ReduceOp,
+                                     out_ptr: &str|
+     -> BoltResult<()> {
+        let off = b.alloc.alloc("rd");
+        let addr = b.alloc.alloc("rd");
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 16;", off, tid_x)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", addr, smem_base, off)?;
+        emit_fmt!(b, "st.shared.u64 [{}], {};", addr, lo_reg)?;
+        emit_fmt!(b, "st.shared.u64 [{}+8], {};", addr, hi_reg)?;
+        emit_fmt!(b, "bar.sync 0;")?;
+
+        for step in [128u32, 64, 32, 16, 8, 4, 2, 1] {
+            let p_act = b.alloc.alloc("p");
+            let partner_addr = b.alloc.alloc("rd");
+            let s_lo = b.alloc.alloc("rl");
+            let s_hi = b.alloc.alloc("rl");
+            let o_lo = b.alloc.alloc("rl");
+            let o_hi = b.alloc.alloc("rl");
+            let c_lo = b.alloc.alloc("rl");
+            let c_hi = b.alloc.alloc("rl");
+            emit_fmt!(b, "setp.lt.u32 {}, {}, {};", p_act, tid_x, step)?;
+            emit_fmt!(b, "@!{} bra RED128_SKIP_{}_{};", p_act, tag, step)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", partner_addr, addr, step * 16)?;
+            emit_fmt!(b, "ld.shared.u64 {}, [{}];", s_lo, addr)?;
+            emit_fmt!(b, "ld.shared.u64 {}, [{}+8];", s_hi, addr)?;
+            emit_fmt!(b, "ld.shared.u64 {}, [{}];", o_lo, partner_addr)?;
+            emit_fmt!(b, "ld.shared.u64 {}, [{}+8];", o_hi, partner_addr)?;
+            if op == ReduceOp::Sum {
+                emit_fmt!(b, "add.cc.u64 {}, {}, {};", c_lo, s_lo, o_lo)?;
+                emit_fmt!(b, "addc.u64 {}, {}, {};", c_hi, s_hi, o_hi)?;
+            } else {
+                let (hi_cmp, lo_cmp) = if op == ReduceOp::Min {
+                    ("setp.lt.s64", "setp.lt.u64")
+                } else {
+                    ("setp.gt.s64", "setp.gt.u64")
+                };
+                let p_hi = b.alloc.alloc("p");
+                let p_eq = b.alloc.alloc("p");
+                let p_lo = b.alloc.alloc("p");
+                emit_fmt!(b, "{} {}, {}, {};", hi_cmp, p_hi, o_hi, s_hi)?;
+                emit_fmt!(b, "setp.eq.s64 {}, {}, {};", p_eq, o_hi, s_hi)?;
+                emit_fmt!(b, "{} {}, {}, {};", lo_cmp, p_lo, o_lo, s_lo)?;
+                emit_fmt!(b, "and.pred {}, {}, {};", p_eq, p_eq, p_lo)?;
+                emit_fmt!(b, "or.pred {}, {}, {};", p_hi, p_hi, p_eq)?;
+                emit_fmt!(b, "selp.b64 {}, {}, {}, {};", c_lo, o_lo, s_lo, p_hi)?;
+                emit_fmt!(b, "selp.b64 {}, {}, {}, {};", c_hi, o_hi, s_hi, p_hi)?;
+            }
+            emit_fmt!(b, "st.shared.u64 [{}], {};", addr, c_lo)?;
+            emit_fmt!(b, "st.shared.u64 [{}+8], {};", addr, c_hi)?;
+            b.emit_label(&format!("RED128_SKIP_{}_{}", tag, step))?;
+            emit_fmt!(b, "bar.sync 0;")?;
+        }
+
+        let p_zero = b.alloc.alloc("p");
+        let f_lo = b.alloc.alloc("rl");
+        let f_hi = b.alloc.alloc("rl");
+        let g_off = b.alloc.alloc("rd");
+        let g_addr = b.alloc.alloc("rd");
+        emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_zero, tid_x)?;
+        emit_fmt!(b, "@!{} bra RED128_DONE_{};", p_zero, tag)?;
+        emit_fmt!(b, "ld.shared.u64 {}, [{}];", f_lo, smem_base)?;
+        emit_fmt!(b, "ld.shared.u64 {}, [{}+8];", f_hi, smem_base)?;
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 16;", g_off, ctaid)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", g_addr, out_ptr, g_off)?;
+        emit_fmt!(b, "st.global.u64 [{}], {};", g_addr, f_lo)?;
+        emit_fmt!(b, "st.global.u64 [{}+8], {};", g_addr, f_hi)?;
+        b.emit_label(&format!("RED128_DONE_{}", tag))?;
+        emit_fmt!(b, "bar.sync 0;")?;
+        Ok(())
+    };
+
+    let emit_block_reduce_sum192 = |b: &mut PtxBuilder,
+                                    tag: usize,
+                                    lo_reg: &str,
+                                    mid_reg: &str,
+                                    hi_reg: &str,
+                                    out_ptr: &str|
+     -> BoltResult<()> {
+        let off = b.alloc.alloc("rd");
+        let addr = b.alloc.alloc("rd");
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 24;", off, tid_x)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", addr, smem_base, off)?;
+        emit_fmt!(b, "st.shared.u64 [{}], {};", addr, lo_reg)?;
+        emit_fmt!(b, "st.shared.u64 [{}+8], {};", addr, mid_reg)?;
+        emit_fmt!(b, "st.shared.u64 [{}+16], {};", addr, hi_reg)?;
+        emit_fmt!(b, "bar.sync 0;")?;
+
+        for step in [128u32, 64, 32, 16, 8, 4, 2, 1] {
+            let p_act = b.alloc.alloc("p");
+            let partner_addr = b.alloc.alloc("rd");
+            let s_lo = b.alloc.alloc("rl");
+            let s_mid = b.alloc.alloc("rl");
+            let s_hi = b.alloc.alloc("rl");
+            let o_lo = b.alloc.alloc("rl");
+            let o_mid = b.alloc.alloc("rl");
+            let o_hi = b.alloc.alloc("rl");
+            let c_lo = b.alloc.alloc("rl");
+            let c_mid = b.alloc.alloc("rl");
+            let c_hi = b.alloc.alloc("rl");
+            emit_fmt!(b, "setp.lt.u32 {}, {}, {};", p_act, tid_x, step)?;
+            emit_fmt!(b, "@!{} bra RED192_SKIP_{}_{};", p_act, tag, step)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", partner_addr, addr, step * 24)?;
+            emit_fmt!(b, "ld.shared.u64 {}, [{}];", s_lo, addr)?;
+            emit_fmt!(b, "ld.shared.u64 {}, [{}+8];", s_mid, addr)?;
+            emit_fmt!(b, "ld.shared.u64 {}, [{}+16];", s_hi, addr)?;
+            emit_fmt!(b, "ld.shared.u64 {}, [{}];", o_lo, partner_addr)?;
+            emit_fmt!(b, "ld.shared.u64 {}, [{}+8];", o_mid, partner_addr)?;
+            emit_fmt!(b, "ld.shared.u64 {}, [{}+16];", o_hi, partner_addr)?;
+            emit_fmt!(b, "add.cc.u64 {}, {}, {};", c_lo, s_lo, o_lo)?;
+            emit_fmt!(b, "addc.cc.u64 {}, {}, {};", c_mid, s_mid, o_mid)?;
+            emit_fmt!(b, "addc.u64 {}, {}, {};", c_hi, s_hi, o_hi)?;
+            emit_fmt!(b, "st.shared.u64 [{}], {};", addr, c_lo)?;
+            emit_fmt!(b, "st.shared.u64 [{}+8], {};", addr, c_mid)?;
+            emit_fmt!(b, "st.shared.u64 [{}+16], {};", addr, c_hi)?;
+            b.emit_label(&format!("RED192_SKIP_{}_{}", tag, step))?;
+            emit_fmt!(b, "bar.sync 0;")?;
+        }
+
+        let p_zero = b.alloc.alloc("p");
+        let f_lo = b.alloc.alloc("rl");
+        let f_mid = b.alloc.alloc("rl");
+        let f_hi = b.alloc.alloc("rl");
+        let g_off = b.alloc.alloc("rd");
+        let g_addr = b.alloc.alloc("rd");
+        emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_zero, tid_x)?;
+        emit_fmt!(b, "@!{} bra RED192_DONE_{};", p_zero, tag)?;
+        emit_fmt!(b, "ld.shared.u64 {}, [{}];", f_lo, smem_base)?;
+        emit_fmt!(b, "ld.shared.u64 {}, [{}+8];", f_mid, smem_base)?;
+        emit_fmt!(b, "ld.shared.u64 {}, [{}+16];", f_hi, smem_base)?;
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 24;", g_off, ctaid)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", g_addr, out_ptr, g_off)?;
+        emit_fmt!(b, "st.global.u64 [{}], {};", g_addr, f_lo)?;
+        emit_fmt!(b, "st.global.u64 [{}+8], {};", g_addr, f_mid)?;
+        emit_fmt!(b, "st.global.u64 [{}+16], {};", g_addr, f_hi)?;
+        b.emit_label(&format!("RED192_DONE_{}", tag))?;
+        emit_fmt!(b, "bar.sync 0;")?;
+        Ok(())
+    };
+
+    emit_block_reduce_single(
         &mut b,
         0,
         &surv_acc,
@@ -999,20 +1282,40 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
         &surv_out_ptr,
     )?;
 
+    let mut max_smem_elem_bytes: u32 = 8;
     for (i, st_opt) in acc_states.iter().enumerate() {
         let (Some(st), Some(out_ptr)) = (st_opt.as_ref(), agg_out_ptrs[i].as_ref()) else {
             continue;
         };
-        emit_block_reduce(
-            &mut b,
-            i + 1,
-            &st.reg,
-            st.ptx_ty,
-            st.combine_op,
-            st.elem_bytes,
-            st.is_64_bit,
-            out_ptr,
-        )?;
+        match st {
+            AccState::Single {
+                reg,
+                ptx_ty,
+                combine_op,
+                elem_bytes,
+                is_64_bit,
+            } => {
+                max_smem_elem_bytes = max_smem_elem_bytes.max(*elem_bytes);
+                emit_block_reduce_single(
+                    &mut b,
+                    i + 1,
+                    reg,
+                    ptx_ty,
+                    combine_op,
+                    *elem_bytes,
+                    *is_64_bit,
+                    out_ptr,
+                )?;
+            }
+            AccState::Pair128 { lo, hi, op } => {
+                max_smem_elem_bytes = max_smem_elem_bytes.max(16);
+                emit_block_reduce_pair128(&mut b, i + 1, lo, hi, *op, out_ptr)?;
+            }
+            AccState::Sum192 { lo, mid, hi } => {
+                max_smem_elem_bytes = max_smem_elem_bytes.max(24);
+                emit_block_reduce_sum192(&mut b, i + 1, lo, mid, hi, out_ptr)?;
+            }
+        }
     }
 
     b.emit("ret;")?;
@@ -1027,7 +1330,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     for i in 0..next_param {
         writeln!(
             out,
-            "\t.param .u64 .ptr .global .align 16 {},",
+            "\t.param .u64 .ptr .global .align 8 {},",
             b.param_name(i)
         )
         .map_err(write_err)?;
@@ -1038,7 +1341,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     writeln!(
         out,
         "\t.shared .align 8 .b8 smem[{}];",
-        FUSED_SCALAR_BLOCK_SIZE * 8
+        FUSED_SCALAR_BLOCK_SIZE * max_smem_elem_bytes
     )
     .map_err(write_err)?;
     write_reg_decls(&mut out, &b.alloc)?;
