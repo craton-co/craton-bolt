@@ -40,7 +40,9 @@ use std::ptr;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
+    Array, ArrayRef, Date32Array, Decimal128Array, Float32Array, Float64Array, Int32Array,
+    Int64Array, RecordBatch, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray,
 };
 use arrow_schema::{DataType as ArrowDataType, Schema as ArrowSchema};
 use bytemuck::Pod;
@@ -63,8 +65,8 @@ use crate::jit::compile_ptx;
 use crate::jit::ptx_gen::{
     compile_fused_scalar_agg_kernel, FusedScalarAgg, FUSED_SCALAR_BLOCK_SIZE,
 };
-use crate::plan::logical_plan::{AggregateExpr, DataType, Expr, Field, Literal, Schema};
-use crate::plan::physical_plan::{AggregateSpec, KernelSpec, PhysicalPlan};
+use crate::plan::logical_plan::{AggregateExpr, DataType, Expr, Field, Literal, Schema, TimeUnit};
+use crate::plan::physical_plan::{AggregateSpec, ColumnIO, KernelSpec, Op, PhysicalPlan, Reg};
 
 /// PTX entry-point name for the pre-projection kernel.
 const PRE_KERNEL_ENTRY: &str = "bolt_pre_kernel";
@@ -193,11 +195,168 @@ pub fn execute_aggregate_with_pre(
 /// — the rewriter-emitted `__idx_<col>` dictionary-index columns, which live
 /// in the engine's dictionary registry — to its `(dtype, device pointer)`.
 /// The pointer must stay valid for the duration of this call.
+/// Fold `Op::IsNullCheck` instructions to boolean constants when every
+/// referenced input slot is proven null-free on the device (`null_count == 0`).
+/// Returns `None` if `spec` carries output validity or checks validity of an
+/// input slot that is not proven null-free.
+pub(crate) fn fold_null_free_is_null_checks(
+    spec: &KernelSpec,
+    null_free_inputs: &[bool],
+) -> Option<KernelSpec> {
+    if spec.output_has_validity.iter().any(|&v| v) {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(spec.ops.len());
+    for op in &spec.ops {
+        match op {
+            Op::IsNullCheck {
+                dst,
+                validity_input,
+                want_null,
+            } => {
+                if null_free_inputs.get(*validity_input).copied() != Some(true) {
+                    return None;
+                }
+                ops.push(Op::Const {
+                    dst: *dst,
+                    lit: Literal::Bool(!*want_null),
+                });
+            }
+            other => ops.push(other.clone()),
+        }
+    }
+    Some(KernelSpec {
+        ops,
+        input_has_validity: vec![false; spec.inputs.len()],
+        output_has_validity: vec![false; spec.outputs.len()],
+        ..spec.clone()
+    })
+}
+
+#[inline]
+pub(crate) fn add_i192(a: (u64, u64, i64), b: (u64, u64, i64)) -> (u64, u64, i64) {
+    let (lo, c0) = a.0.overflowing_add(b.0);
+    let (mid1, c1a) = a.1.overflowing_add(b.1);
+    let (mid, c1b) = mid1.overflowing_add(u64::from(c0));
+    let hi = a.2.wrapping_add(b.2).wrapping_add(i64::from(c1a || c1b));
+    (lo, mid, hi)
+}
+
+#[inline]
+pub(crate) fn i192_to_checked_i128((lo, mid, hi): (u64, u64, i64)) -> Option<i128> {
+    if hi != ((mid as i64) >> 63) {
+        return None;
+    }
+    Some((((mid as u128) << 64) | (lo as u128)) as i128)
+}
+
+/// Resident on-device fast path for bare-column scalar aggregates (`pre: None`,
+/// `group_by` empty): synthesises a zero-overhead identity `KernelSpec` over the
+/// referenced columns and delegates to [`try_execute_resident`].
+pub fn try_execute_resident_bare(
+    plan: &PhysicalPlan,
+    resident: &GpuTable,
+) -> BoltResult<Option<RecordBatch>> {
+    let PhysicalPlan::Aggregate {
+        table,
+        pre: None,
+        aggregate,
+    } = plan
+    else {
+        return Ok(None);
+    };
+    if !aggregate.group_by.is_empty() {
+        return Ok(None);
+    }
+    let mut used_names: Vec<String> = Vec::new();
+    for agg in &aggregate.aggregates {
+        match agg {
+            AggregateExpr::Count(e) => {
+                if let Some(name) = expr_agg::try_bare_column(e) {
+                    if !used_names.iter().any(|n| n == name) {
+                        used_names.push(name.to_string());
+                    }
+                } else if !matches!(e, Expr::Literal(l) if !matches!(l, Literal::Null)) {
+                    return Ok(None);
+                }
+            }
+            AggregateExpr::Sum(e)
+            | AggregateExpr::Min(e)
+            | AggregateExpr::Max(e)
+            | AggregateExpr::Avg(e) => {
+                let Some(name) = expr_agg::try_bare_column(e) else {
+                    return Ok(None);
+                };
+                if !used_names.iter().any(|n| n == name) {
+                    used_names.push(name.to_string());
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+
+    let mut cols: Vec<ColumnIO> = Vec::with_capacity(used_names.len());
+    let mut ops: Vec<Op> = Vec::with_capacity(used_names.len() * 2);
+    let mut next_reg: u32 = 0;
+    for (idx, name) in used_names.iter().enumerate() {
+        let Some(io) = aggregate.inputs.iter().find(|c| &c.name == name) else {
+            return Ok(None);
+        };
+        cols.push(io.clone());
+        if matches!(io.dtype, DataType::Decimal128(_, _)) {
+            let lo = Reg(next_reg);
+            let hi = Reg(next_reg + 1);
+            next_reg += 2;
+            ops.push(Op::LoadColumn128 {
+                dst_lo: lo,
+                dst_hi: hi,
+                col_idx: idx,
+            });
+            ops.push(Op::Store128 {
+                src_lo: lo,
+                src_hi: hi,
+                col_idx: idx,
+            });
+        } else {
+            let reg = Reg(next_reg);
+            next_reg += 1;
+            ops.push(Op::LoadColumn {
+                dst: reg,
+                col_idx: idx,
+                dtype: io.dtype,
+            });
+            ops.push(Op::Store {
+                src: reg,
+                col_idx: idx,
+                dtype: io.dtype,
+            });
+        }
+    }
+    let identity_spec = KernelSpec {
+        inputs: cols.clone(),
+        outputs: cols,
+        ops,
+        predicate: None,
+        register_count: next_reg,
+        input_has_validity: vec![false; used_names.len()],
+        output_has_validity: vec![false; used_names.len()],
+    };
+    let synth = PhysicalPlan::Aggregate {
+        table: table.clone(),
+        pre: Some(identity_spec),
+        aggregate: aggregate.clone(),
+    };
+    try_execute_resident(&synth, resident, &|_| None)
+}
+
 pub fn try_execute_resident(
     plan: &PhysicalPlan,
     resident: &GpuTable,
     synthetic: &dyn Fn(&str) -> Option<(DataType, CUdeviceptr)>,
 ) -> BoltResult<Option<RecordBatch>> {
+    if std::env::var("BOLT_DEVICE_PIPELINE").is_ok_and(|v| v == "0") {
+        return Ok(None);
+    }
     let (pre, aggregate) = match plan {
         PhysicalPlan::Aggregate { pre, aggregate, .. } => (pre, aggregate),
         _ => return Ok(None),
@@ -208,10 +367,7 @@ pub fn try_execute_resident(
     if !aggregate.group_by.is_empty() {
         return Ok(None);
     }
-    // The resident kernels take no validity parameters; `IS NULL` needs them.
-    if pre_spec.input_has_validity.iter().any(|&v| v)
-        || pre_spec.output_has_validity.iter().any(|&v| v)
-    {
+    if pre_spec.output_has_validity.iter().any(|&v| v) {
         return Ok(None);
     }
     let n_rows = resident.n_rows;
@@ -224,15 +380,15 @@ pub fn try_execute_resident(
     };
 
     // -- (1) Resolve resident input device pointers. Bail to the host path on
-    //        NULLs, a missing column, or a non-plain-numeric dtype.
+    //        actual NULLs, a missing column, or an unsupported dtype.
     let mut input_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(pre_spec.inputs.len());
+    let mut null_free_inputs: Vec<bool> = Vec::with_capacity(pre_spec.inputs.len());
     for io in &pre_spec.inputs {
         let Some(col) = resident.columns.iter().find(|c| c.name == io.name) else {
-            // Not a table column: a registry-resident dictionary index column
-            // (no NULL bitmap — NULL rows carry index 0) or bail to the host.
             match synthetic(&io.name) {
                 Some((dtype, ptr)) if dtype == io.dtype => {
                     input_ptrs.push(ptr);
+                    null_free_inputs.push(false);
                     continue;
                 }
                 _ => return Ok(None),
@@ -249,11 +405,17 @@ pub fn try_execute_resident(
             | GpuColumnData::I64 { .. }
             | GpuColumnData::F32 { .. }
             | GpuColumnData::F64 { .. }
-            | GpuColumnData::Bool(_) => {}
+            | GpuColumnData::Bool(_)
+            | GpuColumnData::Decimal128 { .. } => {}
             _ => return Ok(None),
         }
         input_ptrs.push(col.data.device_ptr());
+        null_free_inputs.push(true);
     }
+
+    let Some(pre_spec_no_val) = fold_null_free_is_null_checks(pre_spec, &null_free_inputs) else {
+        return Ok(None);
+    };
 
     // -- (2) Pre-resolve every aggregate BEFORE compiling/launching, so a
     //        fallback costs nothing. Supports SUM/MIN/MAX/COUNT/AVG.
@@ -282,6 +444,11 @@ pub fn try_execute_resident(
                         DataType::Float32 | DataType::Float64,
                         DataType::Float32 | DataType::Float64,
                     ) => true,
+                    (ReduceOp::Sum, DataType::Decimal128(_, s1), DataType::Decimal128(_, s2))
+                        if s1 == s2 =>
+                    {
+                        true
+                    }
                     (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32, d)
                         if d == in_dtype =>
                     {
@@ -294,6 +461,11 @@ pub fn try_execute_resident(
                     ) if d == in_dtype => true,
                     (ReduceOp::Min | ReduceOp::Max, DataType::Float32, DataType::Float32)
                     | (ReduceOp::Min | ReduceOp::Max, DataType::Float64, DataType::Float64) => true,
+                    (
+                        ReduceOp::Min | ReduceOp::Max,
+                        DataType::Decimal128(p1, s1),
+                        DataType::Decimal128(p2, s2),
+                    ) if p1 == p2 && s1 == s2 => true,
                     _ => false,
                 };
                 if !supported {
@@ -319,6 +491,7 @@ pub fn try_execute_resident(
                             | DataType::Float32
                             | DataType::Float64
                             | DataType::Bool
+                            | DataType::Decimal128(_, _)
                     )
                 {
                     return Ok(None);
@@ -342,15 +515,10 @@ pub fn try_execute_resident(
 
     // -- (3) Single-pass fused kernel: WHERE + pre-projection + block-reduce.
     const FUSED_SCALAR_ENTRY: &str = "bolt_fused_scalar_agg";
-    let pre_spec_no_val = KernelSpec {
-        input_has_validity: vec![false; pre_spec.inputs.len()],
-        output_has_validity: vec![false; pre_spec.outputs.len()],
-        ..pre_spec.clone()
-    };
     let module = module_cache::get_or_build_module(
         module_path!(),
         format!(
-            "fused_scalar:{}:{:?}:{:?}",
+            "fused_scalar_v2:{}:{:?}:{:?}",
             FUSED_SCALAR_ENTRY, pre_spec_no_val, plans
         ),
         None,
@@ -368,6 +536,8 @@ pub fn try_execute_resident(
         I64(GpuVec<i64>),
         F32(GpuVec<f32>),
         F64(GpuVec<f64>),
+        Pair128(GpuVec<u64>),
+        Sum192(GpuVec<u64>),
     }
     impl PartialBuf {
         fn ptr(&self) -> Option<CUdeviceptr> {
@@ -377,6 +547,7 @@ pub fn try_execute_resident(
                 PartialBuf::I64(v) => Some(v.device_ptr()),
                 PartialBuf::F32(v) => Some(v.device_ptr()),
                 PartialBuf::F64(v) => Some(v.device_ptr()),
+                PartialBuf::Pair128(v) | PartialBuf::Sum192(v) => Some(v.device_ptr()),
             }
         }
     }
@@ -395,12 +566,19 @@ pub fn try_execute_resident(
                 out_dtype,
                 ..
             } => match (op, in_dtype, out_dtype) {
-                (ReduceOp::Sum, DataType::Int32 | DataType::Int64, DataType::Int64) => {
-                    PartialBuf::I64(GpuVec::<i64>::zeros_async(n_blocks, stream.raw())?)
+                (
+                    ReduceOp::Sum,
+                    DataType::Int32 | DataType::Int64,
+                    DataType::Int32 | DataType::Int64,
+                ) => PartialBuf::Pair128(GpuVec::<u64>::zeros_async(n_blocks * 2, stream.raw())?),
+                (ReduceOp::Sum, DataType::Decimal128(_, _), DataType::Decimal128(_, _)) => {
+                    PartialBuf::Sum192(GpuVec::<u64>::zeros_async(n_blocks * 3, stream.raw())?)
                 }
-                (ReduceOp::Sum, DataType::Int32, DataType::Int32) => {
-                    PartialBuf::I32(GpuVec::<i32>::zeros_async(n_blocks, stream.raw())?)
-                }
+                (
+                    ReduceOp::Min | ReduceOp::Max,
+                    DataType::Decimal128(_, _),
+                    DataType::Decimal128(_, _),
+                ) => PartialBuf::Pair128(GpuVec::<u64>::zeros_async(n_blocks * 2, stream.raw())?),
                 (
                     ReduceOp::Sum,
                     DataType::Float32 | DataType::Float64,
@@ -469,32 +647,38 @@ pub fn try_execute_resident(
         let array = match *fa {
             FusedScalarAgg::Count => scalar_to_array(Scalar::I64(survivors as i64), out_dtype)?,
             _ if out_field.nullable && survivors == 0 => null_scalar_array(out_dtype)?,
-            FusedScalarAgg::Avg { .. } => {
+            FusedScalarAgg::Avg { in_dtype, .. } => {
                 let PartialBuf::F64(buf) = &partial_bufs[i] else {
                     unreachable!();
                 };
-                let sum = neumaier_sum_f64(buf.to_vec()?);
-                scalar_to_array(Scalar::F64(sum / (survivors as f64)), out_dtype)?
+                let mut sum = neumaier_sum_f64(buf.to_vec()?);
+                if let DataType::Decimal128(_, s) = in_dtype {
+                    sum /= 10f64.powi(s as i32);
+                }
+                let val = if survivors == 0 {
+                    0.0
+                } else {
+                    sum / (survivors as f64)
+                };
+                scalar_to_array(Scalar::F64(val), out_dtype)?
             }
             FusedScalarAgg::Reduce { op, .. } => {
                 let scalar = match &partial_bufs[i] {
                     PartialBuf::I32(buf) => {
                         let v = buf.to_vec()?;
                         let val = match op {
-                            ReduceOp::Sum => v.into_iter().fold(0i32, |a, b| a.wrapping_add(b)),
                             ReduceOp::Min => v.into_iter().fold(i32::MAX, i32::min),
                             ReduceOp::Max => v.into_iter().fold(i32::MIN, i32::max),
-                            ReduceOp::Count => unreachable!(),
+                            _ => unreachable!(),
                         };
                         Scalar::I32(val)
                     }
                     PartialBuf::I64(buf) => {
                         let v = buf.to_vec()?;
                         let val = match op {
-                            ReduceOp::Sum => v.into_iter().fold(0i64, |a, b| a.wrapping_add(b)),
                             ReduceOp::Min => v.into_iter().fold(i64::MAX, i64::min),
                             ReduceOp::Max => v.into_iter().fold(i64::MIN, i64::max),
-                            ReduceOp::Count => unreachable!(),
+                            _ => unreachable!(),
                         };
                         Scalar::I64(val)
                     }
@@ -527,6 +711,57 @@ pub fn try_execute_resident(
                             ReduceOp::Count => unreachable!(),
                         }
                     }
+                    PartialBuf::Pair128(buf) => {
+                        let raw = buf.to_vec()?;
+                        let unpack = |chunk: &[u64]| -> i128 {
+                            (((chunk[1] as u128) << 64) | (chunk[0] as u128)) as i128
+                        };
+                        match (op, out_dtype) {
+                            (ReduceOp::Sum, DataType::Int64) => {
+                                let sum128 = raw.chunks_exact(2).map(unpack).sum::<i128>();
+                                let v = i64::try_from(sum128).map_err(|_| {
+                                    BoltError::Type(
+                                        "SUM(integer) overflow: accumulator exceeds i64 range"
+                                            .to_string(),
+                                    )
+                                })?;
+                                Scalar::I64(v)
+                            }
+                            (ReduceOp::Sum, DataType::Int32) => {
+                                let sum128 = raw.chunks_exact(2).map(unpack).sum::<i128>();
+                                let v = i32::try_from(sum128).map_err(|_| {
+                                    BoltError::Type(
+                                        "SUM(integer) overflow: accumulator exceeds i32 range"
+                                            .to_string(),
+                                    )
+                                })?;
+                                Scalar::I32(v)
+                            }
+                            (ReduceOp::Min, DataType::Decimal128(_, _)) => {
+                                let v = raw.chunks_exact(2).map(unpack).fold(i128::MAX, i128::min);
+                                Scalar::Decimal128(v)
+                            }
+                            (ReduceOp::Max, DataType::Decimal128(_, _)) => {
+                                let v = raw.chunks_exact(2).map(unpack).fold(i128::MIN, i128::max);
+                                Scalar::Decimal128(v)
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    PartialBuf::Sum192(buf) => {
+                        let raw = buf.to_vec()?;
+                        let mut total = (0u64, 0u64, 0i64);
+                        for chunk in raw.chunks_exact(3) {
+                            total = add_i192(total, (chunk[0], chunk[1], chunk[2] as i64));
+                        }
+                        let v = i192_to_checked_i128(total).ok_or_else(|| {
+                            BoltError::Type(
+                                "SUM(Decimal128) precision overflow: accumulator exceeds i128 range"
+                                    .to_string(),
+                            )
+                        })?;
+                        Scalar::Decimal128(v)
+                    }
                     PartialBuf::None => unreachable!(),
                 };
                 scalar_to_array(scalar, out_dtype)?
@@ -534,7 +769,8 @@ pub fn try_execute_resident(
         };
         arrays.push(array);
     }
-    let arrow_schema = plan_schema_to_arrow_schema(&aggregate.output_schema)?;
+    let arrow_schema =
+        crate::exec::schema_convert::plan_schema_to_arrow_schema(&aggregate.output_schema)?;
     let batch = RecordBatch::try_new(arrow_schema, arrays).map_err(|e| {
         BoltError::Other(format!(
             "failed to build resident on-device aggregate RecordBatch: {e}"
@@ -1770,6 +2006,7 @@ enum Scalar {
     I64(i64),
     F32(f32),
     F64(f64),
+    Decimal128(i128),
 }
 
 /// Neumaier-compensated summation (an improved Kahan variant) over an `f64`
@@ -2008,6 +2245,32 @@ fn scalar_to_array(scalar: Scalar, out_dtype: DataType) -> BoltResult<ArrayRef> 
         // W8-B-007: SUM(Float32) accumulated in f64, rounded once here.
         (Scalar::F64(v), DataType::Float32) => {
             Ok(Arc::new(Float32Array::from(vec![v as f32])) as ArrayRef)
+        }
+        (Scalar::Decimal128(v), DataType::Decimal128(p, s)) => {
+            let arr = Decimal128Array::from(vec![v])
+                .with_precision_and_scale(p, s)
+                .map_err(|e| {
+                    BoltError::Type(format!("agg_with_pre: invalid Decimal128({p}, {s}): {e}"))
+                })?;
+            Ok(Arc::new(arr) as ArrayRef)
+        }
+        (Scalar::I32(v), DataType::Date32) => Ok(Arc::new(Date32Array::from(vec![v])) as ArrayRef),
+        (Scalar::I64(v), DataType::Timestamp(unit, tz)) => {
+            let tz_arc = tz.map(Arc::<str>::from);
+            Ok(match unit {
+                TimeUnit::Second => {
+                    Arc::new(TimestampSecondArray::from(vec![v]).with_timezone_opt(tz_arc))
+                }
+                TimeUnit::Millisecond => {
+                    Arc::new(TimestampMillisecondArray::from(vec![v]).with_timezone_opt(tz_arc))
+                }
+                TimeUnit::Microsecond => {
+                    Arc::new(TimestampMicrosecondArray::from(vec![v]).with_timezone_opt(tz_arc))
+                }
+                TimeUnit::Nanosecond => {
+                    Arc::new(TimestampNanosecondArray::from(vec![v]).with_timezone_opt(tz_arc))
+                }
+            })
         }
 
         (s, dt) => Err(BoltError::Type(format!(

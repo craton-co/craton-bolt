@@ -663,7 +663,7 @@ impl GpuColumn {
                 // present, exactly as `upload_dict_utf8` does for the
                 // DictUtf8 keys (same u8 element type, same lsb-first
                 // bitmap, same `None`-when-no-nulls contract).
-                let valid_mask = if let Some(nb) = da.nulls() {
+                let valid_mask = if let Some(nb) = da.nulls().filter(|nb| nb.null_count() > 0) {
                     Some(packed_validity_from_arrow_with_memory(
                         nb, n, topology, mode,
                     )?)
@@ -798,8 +798,8 @@ impl GpuColumn {
         }
         let keys = GpuVec::<i32>::from_slice(&keys_host)?;
 
-        // Optional validity: pack from the Arrow null buffer if present.
-        let valid_mask = if let Some(nb) = keys_arr.nulls() {
+        // Optional validity: pack from the Arrow null buffer if any nulls are present.
+        let valid_mask = if let Some(nb) = keys_arr.nulls().filter(|nb| nb.null_count() > 0) {
             let bits = pack_validity_from_arrow(nb, n_rows);
             Some(GpuVec::<u8>::from_slice(&bits)?)
         } else {
