@@ -115,8 +115,8 @@ use crate::jit::agg_kernels::ReduceOp;
 use crate::jit::hash_kernels::{
     compile_groupby_agg_kernel, compile_groupby_agg_kernel_with_validity,
     compile_groupby_decimal_kernel, compile_groupby_keys_kernel_dispatched, groupby_block_size,
-    GroupedDecimalOp, AGG_DECIMAL_KERNEL_ENTRY, AGG_KERNEL_ENTRY, I64_EMPTY_SENTINEL,
-    KEYS_KERNEL_ENTRY,
+    GroupedDecimalOp, AGG_DECIMAL_KERNEL_ENTRY, AGG_DECIMAL_SUM_CHECK_ENTRY, AGG_KERNEL_ENTRY,
+    I64_EMPTY_SENTINEL, KEYS_KERNEL_ENTRY,
 };
 use crate::plan::logical_plan::{sum_output_dtype, AggregateExpr, DataType, Field};
 #[cfg(test)]
@@ -340,27 +340,45 @@ fn build_identity_pre_spec(
     }
     let mut cols: Vec<crate::plan::physical_plan::ColumnIO> = Vec::with_capacity(used_names.len());
     let mut ops: Vec<crate::plan::physical_plan::Op> = Vec::with_capacity(used_names.len() * 2);
+    let mut next_reg: u32 = 0;
     for (idx, name) in used_names.iter().enumerate() {
         let io = aggregate.inputs.iter().find(|c| &c.name == name)?;
         cols.push(io.clone());
-        let reg = crate::plan::physical_plan::Reg(idx as u32);
-        ops.push(crate::plan::physical_plan::Op::LoadColumn {
-            dst: reg,
-            col_idx: idx,
-            dtype: io.dtype,
-        });
-        ops.push(crate::plan::physical_plan::Op::Store {
-            src: reg,
-            col_idx: idx,
-            dtype: io.dtype,
-        });
+        if matches!(io.dtype, DataType::Decimal128(_, _)) {
+            let lo = crate::plan::physical_plan::Reg(next_reg);
+            let hi = crate::plan::physical_plan::Reg(next_reg + 1);
+            next_reg += 2;
+            ops.push(crate::plan::physical_plan::Op::LoadColumn128 {
+                dst_lo: lo,
+                dst_hi: hi,
+                col_idx: idx,
+            });
+            ops.push(crate::plan::physical_plan::Op::Store128 {
+                src_lo: lo,
+                src_hi: hi,
+                col_idx: idx,
+            });
+        } else {
+            let reg = crate::plan::physical_plan::Reg(next_reg);
+            next_reg += 1;
+            ops.push(crate::plan::physical_plan::Op::LoadColumn {
+                dst: reg,
+                col_idx: idx,
+                dtype: io.dtype,
+            });
+            ops.push(crate::plan::physical_plan::Op::Store {
+                src: reg,
+                col_idx: idx,
+                dtype: io.dtype,
+            });
+        }
     }
     Some(crate::plan::physical_plan::KernelSpec {
         inputs: cols.clone(),
         outputs: cols,
         ops,
         predicate: None,
-        register_count: used_names.len() as u32,
+        register_count: next_reg,
         input_has_validity: vec![false; used_names.len()],
         output_has_validity: vec![false; used_names.len()],
     })
@@ -1324,14 +1342,24 @@ fn launch_decimal_agg_kernel(
 
     let module = module_cache::get_or_build_module(
         module_path!(),
-        format!("groupby_agg_decimal:{:?}", op),
+        format!("groupby_agg_decimal_v2:{:?}", op),
         None,
         || compile_groupby_decimal_kernel(op, false),
     )?;
     let function = module.function(AGG_DECIMAL_KERNEL_ENTRY)?;
 
-    // Per-slot lock table (init 0) + single-word overflow flag (init 0).
-    let lock_table = GpuVec::<u32>::zeros_async(k, stream.raw())?;
+    // Aux table at param_6: 192-bit high-sign limb (`i64[k]`) on SUM, or
+    // optimistic seqlock sequence counter (`u32[k]`) on MIN/MAX.
+    let sum_hi_table = if op == GroupedDecimalOp::Sum {
+        Some(GpuVec::<i64>::zeros_async(k, stream.raw())?)
+    } else {
+        None
+    };
+    let minmax_seq_table = if op != GroupedDecimalOp::Sum {
+        Some(GpuVec::<u32>::zeros_async(k, stream.raw())?)
+    } else {
+        None
+    };
     let overflow_flag = GpuVec::<u32>::zeros_async(1, stream.raw())?;
 
     let mut group_ptr: CUdeviceptr = group_col.device_ptr();
@@ -1340,11 +1368,12 @@ fn launch_decimal_agg_kernel(
     let mut acc_ptr: CUdeviceptr = acc_table.device_ptr();
     let mut n_rows_u32: u32 = n_rows_to_u32(n_rows)?;
     let mut k_param: u32 = k_u32;
-    let mut lock_ptr: CUdeviceptr = lock_table.device_ptr();
-    // param_7: the SUM signed-overflow FLAG (per-launch, distinct from the
-    // shared probe/lock overflow counter passed in as `overflow_ptr`).
+    let mut aux_ptr: CUdeviceptr = match (&sum_hi_table, &minmax_seq_table) {
+        (Some(hi), _) => hi.device_ptr(),
+        (_, Some(seq)) => seq.device_ptr(),
+        _ => unreachable!(),
+    };
     let mut sum_overflow_flag_ptr: CUdeviceptr = overflow_flag.device_ptr();
-    // param_8: the shared probe/lock OVERFLOW COUNTER (new Round 1 trailing arg).
     let mut overflow_counter: CUdeviceptr = overflow_ptr;
 
     let block = groupby_block_size();
@@ -1357,13 +1386,10 @@ fn launch_decimal_agg_kernel(
         &mut acc_ptr as *mut CUdeviceptr as *mut c_void,
         &mut n_rows_u32 as *mut u32 as *mut c_void,
         &mut k_param as *mut u32 as *mut c_void,
-        &mut lock_ptr as *mut CUdeviceptr as *mut c_void,
+        &mut aux_ptr as *mut CUdeviceptr as *mut c_void,
         &mut sum_overflow_flag_ptr as *mut CUdeviceptr as *mut c_void,
         &mut overflow_counter as *mut CUdeviceptr as *mut c_void,
     ];
-    // SAFETY: `function` is borrowed from a live module; every param points at
-    // a stack local that outlives the synchronize below, and the lock/overflow
-    // GpuVecs stay alive until after `stream.synchronize()`.
     unsafe {
         cuda_sys::check(cuda_sys::cuLaunchKernel(
             function.raw(),
@@ -1380,23 +1406,62 @@ fn launch_decimal_agg_kernel(
         ))?;
     }
 
-    // Read back the overflow flag (SUM only ever sets it).
-    let flag_pinned = overflow_flag.to_pinned_async(stream.raw())?;
-    stream.synchronize()?;
-    let overflowed = flag_pinned.as_slice().first().copied().unwrap_or(0) != 0;
-    drop(flag_pinned);
-    let _ = (
-        group_ptr,
-        keys_ptr,
-        input_ptr,
-        acc_ptr,
-        lock_ptr,
-        sum_overflow_flag_ptr,
-        overflow_counter,
-    );
-    drop(lock_table);
-    drop(overflow_flag);
-    Ok(overflowed)
+    if op == GroupedDecimalOp::Sum {
+        let check_fn = module.function(AGG_DECIMAL_SUM_CHECK_ENTRY)?;
+        let mut check_params: [*mut c_void; 4] = [
+            &mut acc_ptr as *mut CUdeviceptr as *mut c_void,
+            &mut aux_ptr as *mut CUdeviceptr as *mut c_void,
+            &mut sum_overflow_flag_ptr as *mut CUdeviceptr as *mut c_void,
+            &mut k_param as *mut u32 as *mut c_void,
+        ];
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                check_fn.raw(),
+                grid_x_for(k_param, block),
+                1,
+                1,
+                block,
+                1,
+                1,
+                0,
+                stream.raw(),
+                check_params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+        let flag_pinned = overflow_flag.to_pinned_async(stream.raw())?;
+        stream.synchronize()?;
+        let overflowed = flag_pinned.as_slice().first().copied().unwrap_or(0) != 0;
+        drop(flag_pinned);
+        let _ = (
+            group_ptr,
+            keys_ptr,
+            input_ptr,
+            acc_ptr,
+            aux_ptr,
+            sum_overflow_flag_ptr,
+            overflow_counter,
+            sum_hi_table,
+            minmax_seq_table,
+            overflow_flag,
+        );
+        Ok(overflowed)
+    } else {
+        stream.synchronize()?;
+        let _ = (
+            group_ptr,
+            keys_ptr,
+            input_ptr,
+            acc_ptr,
+            aux_ptr,
+            sum_overflow_flag_ptr,
+            overflow_counter,
+            sum_hi_table,
+            minmax_seq_table,
+            overflow_flag,
+        );
+        Ok(false)
+    }
 }
 
 // ---------------------------------------------------------------------------

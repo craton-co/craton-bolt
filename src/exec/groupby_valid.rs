@@ -256,6 +256,29 @@ pub fn execute_groupby_valid(
         ));
     }
 
+    // Delegate Decimal128 aggregates and temporal MIN/MAX on sentinel keys to
+    // `groupby_wide`, which supports arbitrary key values (including i64::MIN)
+    // and full Decimal128 / temporal semantics.
+    let needs_wide_agg = aggregate.aggregates.iter().any(|agg| match agg {
+        AggregateExpr::Sum(e) => bare_column_name(e)
+            .ok()
+            .and_then(|n| resolve_input(&aggregate.inputs, n).ok())
+            .is_some_and(|io| matches!(io.dtype, DataType::Decimal128(_, _))),
+        AggregateExpr::Min(e) | AggregateExpr::Max(e) => bare_column_name(e)
+            .ok()
+            .and_then(|n| resolve_input(&aggregate.inputs, n).ok())
+            .is_some_and(|io| {
+                matches!(
+                    io.dtype,
+                    DataType::Decimal128(_, _) | DataType::Date32 | DataType::Timestamp(_, _)
+                )
+            }),
+        _ => false,
+    });
+    if needs_wide_agg {
+        return crate::exec::groupby_wide::execute_groupby_wide(plan, table_batch);
+    }
+
     // Encode all group-by columns into i64 keys (host-side packing). Reuses
     // the same encoding contract as the classic path: distinct tuples map
     // to distinct i64s. The KEY DIFFERENCE versus `execute_groupby` is that

@@ -1515,30 +1515,24 @@ pub fn groupby_block_size() -> u32 {
 // `SUM(Decimal128) precision overflow` error the scalar/host path raises.
 
 /// Entry-point name of the grouped Decimal128 aggregate kernel emitted by
-/// [`compile_groupby_decimal_kernel`]. Distinct from [`AGG_KERNEL_ENTRY`]
-/// because its ABI carries extra pointers (the per-slot lock table, the SUM
-/// signed-overflow flag, and — like the integer kernels — the probe/lock
-/// overflow counter) and a 16-byte accumulator slot.
+/// [`compile_groupby_decimal_kernel`].
 pub const AGG_DECIMAL_KERNEL_ENTRY: &str = "bolt_groupby_agg_decimal";
+
+/// Companion post-pass entry emitted by [`compile_groupby_decimal_kernel`] on
+/// [`GroupedDecimalOp::Sum`] to check every 192-bit slot against signed `i128`
+/// range without taking per-row locks.
+pub(crate) const AGG_DECIMAL_SUM_CHECK_ENTRY: &str = "bolt_groupby_decimal_sum_check";
 
 /// Byte width of the `i128` input element / accumulator slot.
 const DECIMAL_ELEM_BYTES: usize = 16;
 
-/// Per-iteration `nanosleep.u32` back-off (ns) for the lock-acquire and
-/// CAS-retry spins. Mirrors `float_atomics::SPIN_BACKOFF_NS` — yields SM
-/// cycles to peer warps contending the same slot lock.
+/// Per-iteration `nanosleep.u32` back-off (ns) for optimistic seqlock retries.
 const DECIMAL_SPIN_BACKOFF_NS: u32 = 32;
 
-/// Upper bound on the per-slot lock-acquire spin in the grouped Decimal128
-/// kernel. The CAS lock loop (`DEC_LOCK_LOOP`) used to spin unbounded, which
-/// risks a warp-scheduler livelock under pathological contention. After this
-/// many failed `atom.cas` attempts the thread gives up acquiring the lock and
-/// bails into `DEC_OVERFLOW`, which atomically increments the host-visible
-/// overflow counter so the row's dropped contribution is surfaced rather than
-/// silently lost. Mirrors `valid_flag_kernels::SPIN_LIMIT` (1024): at ~32 ns
-/// back-off per iteration the worst-case wait stays well under ~33 us, which
-/// is generous by orders of magnitude versus the real lock-hold window.
-const DECIMAL_MAX_LOCK_ATTEMPTS: u32 = 1024;
+/// Defensive retry bound on optimistic seqlock acquisition for grouped
+/// `MIN`/`MAX(Decimal128)`. Non-improving candidates exit before touching the
+/// lock, so only strictly improving extrema contend.
+const DECIMAL_MAX_LOCK_ATTEMPTS: u32 = 1_048_576;
 
 /// Which grouped Decimal128 reduction [`compile_groupby_decimal_kernel`] emits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1748,113 +1742,105 @@ pub fn compile_groupby_decimal_kernel(
     .map_err(write_err)?;
     writeln!(ptx, "\tadd.s64 %rd13, %rd11, %rd12;").map_err(write_err)?; // %rd13 = slot addr
 
-    // Lock-word address: lock_table + slot * 4.
-    writeln!(ptx, "\tld.param.u64 %rd14, [{entry}_param_6];").map_err(write_err)?;
-    writeln!(ptx, "\tcvta.to.global.u64 %rd14, %rd14;").map_err(write_err)?;
-    writeln!(ptx, "\tmul.wide.u32 %rd15, %r8, 4;").map_err(write_err)?;
-    writeln!(ptx, "\tadd.s64 %rd16, %rd14, %rd15;").map_err(write_err)?; // %rd16 = lock addr
-
-    // --- Acquire the per-slot spin lock: CAS(lock, 0, 1) until we win. ---
-    // %r22 holds the CAS-observed prior value; we own the lock when it was 0.
-    // %r29 is the bounded-attempt counter: after DECIMAL_MAX_LOCK_ATTEMPTS
-    // failed acquisitions the thread bails into DEC_OVERFLOW rather than
-    // spinning forever (livelock hardening). The bound is purely defensive —
-    // under the host's load-factor invariant per-slot contention is tiny.
-    writeln!(ptx, "\tmov.u32 %r29, 0;").map_err(write_err)?;
-    writeln!(ptx, "DEC_LOCK_LOOP:").map_err(write_err)?;
-    writeln!(ptx, "\tatom.global.cas.b32 %r22, [%rd16], 0, 1;").map_err(write_err)?;
-    writeln!(ptx, "\tsetp.eq.s32 %p4, %r22, 0;").map_err(write_err)?;
-    writeln!(ptx, "\t@%p4 bra DEC_LOCKED;").map_err(write_err)?;
-    // Lost — another thread holds the lock. Bound the retry, then back off.
-    writeln!(ptx, "\tadd.u32 %r29, %r29, 1;").map_err(write_err)?;
-    writeln!(
-        ptx,
-        "\tsetp.gt.u32 %p10, %r29, {limit};",
-        limit = DECIMAL_MAX_LOCK_ATTEMPTS
-    )
-    .map_err(write_err)?;
-    writeln!(ptx, "\t@%p10 bra DEC_OVERFLOW;").map_err(write_err)?;
-    writeln!(
-        ptx,
-        "\tmov.u32 %nstime, {ns};",
-        ns = DECIMAL_SPIN_BACKOFF_NS
-    )
-    .map_err(write_err)?;
-    writeln!(ptx, "\tnanosleep.u32 %nstime;").map_err(write_err)?;
-    writeln!(ptx, "\tbra DEC_LOCK_LOOP;").map_err(write_err)?;
-    writeln!(ptx, "DEC_LOCKED:").map_err(write_err)?;
-    // Acquire fence: make the lock acquisition happen-before the slot loads.
-    writeln!(ptx, "\tmembar.gl;").map_err(write_err)?;
-
-    // --- Critical section: exclusive read-modify-write of the 16-byte slot. ---
-    // Load current accumulator (lo -> %rd20, hi -> %rd21).
-    writeln!(ptx, "\tld.global.u64 %rd20, [%rd13];").map_err(write_err)?;
-    writeln!(ptx, "\tld.global.u64 %rd21, [%rd13+8];").map_err(write_err)?;
-
     match op {
         GroupedDecimalOp::Sum => {
-            // 128-bit carry-chain add: new = acc + cand. Bit-for-bit identical
-            // to decimal_agg::compile_decimal_sum_kernel's combine.
-            //   %rd22 = lo sum (carry-out), %rd23 = hi sum (carry-in)
+            // Wait-free 192-bit signed carry-chain atomic add:
+            //   slot[0..16] in param_3 holds (lo: u64, mid: u64)
+            //   hi_table[slot] in param_6 holds (hi_sign: i64)
+            writeln!(ptx, "\tld.param.u64 %rd14, [{entry}_param_6];").map_err(write_err)?;
+            writeln!(ptx, "\tcvta.to.global.u64 %rd14, %rd14;").map_err(write_err)?;
+            writeln!(ptx, "\tmul.wide.u32 %rd15, %r8, 8;").map_err(write_err)?;
+            writeln!(ptx, "\tadd.s64 %rd16, %rd14, %rd15;").map_err(write_err)?;
+            writeln!(ptx, "\tshr.s64 %rd17, %rd7, 63;").map_err(write_err)?;
+            writeln!(ptx, "\tatom.global.add.u64 %rd20, [%rd13], %rd6;").map_err(write_err)?;
             writeln!(ptx, "\tadd.cc.u64 %rd22, %rd20, %rd6;").map_err(write_err)?;
-            writeln!(ptx, "\taddc.u64 %rd23, %rd21, %rd7;").map_err(write_err)?;
-            // Signed 128-bit overflow detection on the high words: overflow iff
-            // the two addends' signs match AND the result's sign differs.
-            //   same_sign = (acc_hi ^ cand_hi) >= 0  (top bit clear)
-            //   res_diff  = (acc_hi ^ sum_hi)  <  0  (top bit set)
-            //   overflow  = same_sign && res_diff
-            writeln!(ptx, "\txor.b64 %rd24, %rd21, %rd7;").map_err(write_err)?; // acc_hi ^ cand_hi
-            writeln!(ptx, "\tsetp.ge.s64 %p5, %rd24, 0;").map_err(write_err)?; // same_sign
-            writeln!(ptx, "\txor.b64 %rd25, %rd21, %rd23;").map_err(write_err)?; // acc_hi ^ sum_hi
-            writeln!(ptx, "\tsetp.lt.s64 %p6, %rd25, 0;").map_err(write_err)?; // res_diff
-            writeln!(ptx, "\tand.pred %p7, %p5, %p6;").map_err(write_err)?; // overflow
-                                                                            // On overflow: set the shared flag and do NOT store the wrapped
-                                                                            // result (leave the slot unchanged) — the host turns the flag into
-                                                                            // the same error the scalar/host SUM path raises.
-            writeln!(ptx, "\t@!%p7 bra DEC_STORE;").map_err(write_err)?;
-            writeln!(ptx, "\tld.param.u64 %rd30, [{entry}_param_7];").map_err(write_err)?;
-            writeln!(ptx, "\tcvta.to.global.u64 %rd30, %rd30;").map_err(write_err)?;
-            writeln!(ptx, "\tatom.global.exch.b32 %r23, [%rd30], 1;").map_err(write_err)?;
-            writeln!(ptx, "\tbra DEC_UNLOCK;").map_err(write_err)?;
-            writeln!(ptx, "DEC_STORE:").map_err(write_err)?;
-            writeln!(ptx, "\tst.global.u64 [%rd13], %rd22;").map_err(write_err)?;
-            writeln!(ptx, "\tst.global.u64 [%rd13+8], %rd23;").map_err(write_err)?;
+            writeln!(ptx, "\taddc.cc.u64 %rd23, %rd7, 0;").map_err(write_err)?;
+            writeln!(ptx, "\taddc.u64 %rd24, %rd17, 0;").map_err(write_err)?;
+            writeln!(ptx, "\tatom.global.add.u64 %rd21, [%rd13+8], %rd23;").map_err(write_err)?;
+            writeln!(ptx, "\tadd.cc.u64 %rd25, %rd21, %rd23;").map_err(write_err)?;
+            writeln!(ptx, "\taddc.u64 %rd26, %rd24, 0;").map_err(write_err)?;
+            writeln!(ptx, "\tsetp.eq.u64 %p5, %rd26, 0;").map_err(write_err)?;
+            writeln!(ptx, "\t@%p5 bra DEC_DONE;").map_err(write_err)?;
+            writeln!(ptx, "\tatom.global.add.u64 %rd27, [%rd16], %rd26;").map_err(write_err)?;
+            writeln!(ptx, "\tbra DEC_DONE;").map_err(write_err)?;
         }
         GroupedDecimalOp::Min | GroupedDecimalOp::Max => {
-            // 128-bit signed compare-and-select: replace the slot with the
-            // candidate when it wins. Signed-hi / unsigned-lo ordering — the
-            // exact rule in decimal_agg::emit_dec_minmax_combine and
-            // ptx_gen::emit_cmp_128, so GPU and host order i128s identically.
-            //   MIN: candidate wins when cand < acc
-            //   MAX: candidate wins when cand > acc
             let (hi_cmp, lo_cmp) = match op {
                 GroupedDecimalOp::Min => ("setp.lt.s64", "setp.lt.u64"),
                 GroupedDecimalOp::Max => ("setp.gt.s64", "setp.gt.u64"),
                 GroupedDecimalOp::Sum => unreachable!(),
             };
-            //   %p5 = (cand_hi <cmp> acc_hi)
+            // Sequence-word address: seq_table + slot * 4 (even = unlocked, odd = locked).
+            writeln!(ptx, "\tld.param.u64 %rd14, [{entry}_param_6];").map_err(write_err)?;
+            writeln!(ptx, "\tcvta.to.global.u64 %rd14, %rd14;").map_err(write_err)?;
+            writeln!(ptx, "\tmul.wide.u32 %rd15, %r8, 4;").map_err(write_err)?;
+            writeln!(ptx, "\tadd.s64 %rd16, %rd14, %rd15;").map_err(write_err)?;
+
+            writeln!(ptx, "\tmov.u32 %r29, 0;").map_err(write_err)?;
+            writeln!(ptx, "DEC_LOCK_LOOP:").map_err(write_err)?;
+            // Optimistic seqlock read: exit with zero atomics when candidate cannot win.
+            writeln!(ptx, "\tld.global.cg.u32 %r22, [%rd16];").map_err(write_err)?;
+            writeln!(ptx, "\tand.b32 %r23, %r22, 1;").map_err(write_err)?;
+            writeln!(ptx, "\tsetp.ne.u32 %p8, %r23, 0;").map_err(write_err)?;
+            writeln!(ptx, "\t@%p8 bra DEC_SPIN_WAIT;").map_err(write_err)?;
+            writeln!(ptx, "\tmembar.gl;").map_err(write_err)?;
+            writeln!(ptx, "\tld.global.cg.u64 %rd20, [%rd13];").map_err(write_err)?;
+            writeln!(ptx, "\tld.global.cg.u64 %rd21, [%rd13+8];").map_err(write_err)?;
+            writeln!(ptx, "\tmembar.gl;").map_err(write_err)?;
+            writeln!(ptx, "\tld.global.cg.u32 %r25, [%rd16];").map_err(write_err)?;
+            writeln!(ptx, "\tsetp.ne.u32 %p9, %r25, %r22;").map_err(write_err)?;
+            writeln!(ptx, "\t@%p9 bra DEC_SPIN_WAIT;").map_err(write_err)?;
+
             writeln!(ptx, "\t{} %p5, %rd7, %rd21;", hi_cmp).map_err(write_err)?;
-            //   %p6 = (cand_hi == acc_hi)
             writeln!(ptx, "\tsetp.eq.s64 %p6, %rd7, %rd21;").map_err(write_err)?;
-            //   %p7 = (cand_lo <cmp_u> acc_lo)
             writeln!(ptx, "\t{} %p7, %rd6, %rd20;", lo_cmp).map_err(write_err)?;
-            //   %p6 = %p6 && %p7  ; %p5 = %p5 || %p6  -> candidate wins
             writeln!(ptx, "\tand.pred %p6, %p6, %p7;").map_err(write_err)?;
             writeln!(ptx, "\tor.pred %p5, %p5, %p6;").map_err(write_err)?;
-            // selp each half: candidate when it wins, else keep the slot.
+            writeln!(ptx, "\t@!%p5 bra DEC_DONE;").map_err(write_err)?;
+
+            writeln!(ptx, "\tadd.u32 %r26, %r22, 1;").map_err(write_err)?;
+            writeln!(ptx, "\tatom.global.cas.b32 %r27, [%rd16], %r22, %r26;").map_err(write_err)?;
+            writeln!(ptx, "\tsetp.eq.u32 %p4, %r27, %r22;").map_err(write_err)?;
+            writeln!(ptx, "\t@%p4 bra DEC_LOCKED;").map_err(write_err)?;
+
+            writeln!(ptx, "DEC_SPIN_WAIT:").map_err(write_err)?;
+            writeln!(ptx, "\tadd.u32 %r29, %r29, 1;").map_err(write_err)?;
+            writeln!(
+                ptx,
+                "\tsetp.gt.u32 %p10, %r29, {limit};",
+                limit = DECIMAL_MAX_LOCK_ATTEMPTS
+            )
+            .map_err(write_err)?;
+            writeln!(ptx, "\t@%p10 bra DEC_OVERFLOW;").map_err(write_err)?;
+            writeln!(
+                ptx,
+                "\tmov.u32 %nstime, {ns};",
+                ns = DECIMAL_SPIN_BACKOFF_NS
+            )
+            .map_err(write_err)?;
+            writeln!(ptx, "\tnanosleep.u32 %nstime;").map_err(write_err)?;
+            writeln!(ptx, "\tbra DEC_LOCK_LOOP;").map_err(write_err)?;
+
+            writeln!(ptx, "DEC_LOCKED:").map_err(write_err)?;
+            writeln!(ptx, "\tmembar.gl;").map_err(write_err)?;
+            writeln!(ptx, "\tld.global.cg.u64 %rd20, [%rd13];").map_err(write_err)?;
+            writeln!(ptx, "\tld.global.cg.u64 %rd21, [%rd13+8];").map_err(write_err)?;
+            writeln!(ptx, "\t{} %p5, %rd7, %rd21;", hi_cmp).map_err(write_err)?;
+            writeln!(ptx, "\tsetp.eq.s64 %p6, %rd7, %rd21;").map_err(write_err)?;
+            writeln!(ptx, "\t{} %p7, %rd6, %rd20;", lo_cmp).map_err(write_err)?;
+            writeln!(ptx, "\tand.pred %p6, %p6, %p7;").map_err(write_err)?;
+            writeln!(ptx, "\tor.pred %p5, %p5, %p6;").map_err(write_err)?;
             writeln!(ptx, "\tselp.b64 %rd22, %rd6, %rd20, %p5;").map_err(write_err)?;
             writeln!(ptx, "\tselp.b64 %rd23, %rd7, %rd21, %p5;").map_err(write_err)?;
-            writeln!(ptx, "\tst.global.u64 [%rd13], %rd22;").map_err(write_err)?;
-            writeln!(ptx, "\tst.global.u64 [%rd13+8], %rd23;").map_err(write_err)?;
+            writeln!(ptx, "\tst.global.cg.u64 [%rd13], %rd22;").map_err(write_err)?;
+            writeln!(ptx, "\tst.global.cg.u64 [%rd13+8], %rd23;").map_err(write_err)?;
+            writeln!(ptx, "DEC_UNLOCK:").map_err(write_err)?;
+            writeln!(ptx, "\tmembar.gl;").map_err(write_err)?;
+            writeln!(ptx, "\tadd.u32 %r28, %r22, 2;").map_err(write_err)?;
+            writeln!(ptx, "\tatom.global.exch.b32 %r24, [%rd16], %r28;").map_err(write_err)?;
+            writeln!(ptx, "\tbra DEC_DONE;").map_err(write_err)?;
         }
     }
-
-    // --- Release the lock. ---
-    writeln!(ptx, "DEC_UNLOCK:").map_err(write_err)?;
-    // Release fence: make the slot stores globally visible before the unlock.
-    writeln!(ptx, "\tmembar.gl;").map_err(write_err)?;
-    writeln!(ptx, "\tatom.global.exch.b32 %r24, [%rd16], 0;").map_err(write_err)?;
-    writeln!(ptx, "\tbra DEC_DONE;").map_err(write_err)?;
 
     // DEC_OVERFLOW: reached when the bounded probe failed to find this row's
     // slot, or when the bounded lock-acquire gave up. In both cases NO lock is
@@ -1876,6 +1862,50 @@ pub fn compile_groupby_decimal_kernel(
     writeln!(ptx, "DEC_DONE:").map_err(write_err)?;
     writeln!(ptx, "\tret;").map_err(write_err)?;
     writeln!(ptx, "}}").map_err(write_err)?;
+
+    if op == GroupedDecimalOp::Sum {
+        let check = AGG_DECIMAL_SUM_CHECK_ENTRY;
+        writeln!(ptx).map_err(write_err)?;
+        writeln!(
+            ptx,
+            ".visible .entry {check}(\n\
+             \t.param .u64 p_acc,\n\
+             \t.param .u64 p_hi,\n\
+             \t.param .u64 p_flag,\n\
+             \t.param .u32 p_k\n\
+             )\n\
+             {{\n\
+             \t.reg .pred %p<3>;\n\
+             \t.reg .b32  %r<6>;\n\
+             \t.reg .b64  %rd<10>;\n\
+             \tmov.u32 %r0, %ctaid.x;\n\
+             \tmov.u32 %r1, %ntid.x;\n\
+             \tmov.u32 %r2, %tid.x;\n\
+             \tmad.lo.u32 %r3, %r0, %r1, %r2;\n\
+             \tld.param.u32 %r4, [p_k];\n\
+             \tsetp.ge.u32 %p0, %r3, %r4;\n\
+             \t@%p0 ret;\n\
+             \tld.param.u64 %rd0, [p_acc];\n\
+             \tld.param.u64 %rd1, [p_hi];\n\
+             \tcvta.to.global.u64 %rd0, %rd0;\n\
+             \tcvta.to.global.u64 %rd1, %rd1;\n\
+             \tmul.wide.u32 %rd2, %r3, 16;\n\
+             \tadd.u64 %rd3, %rd0, %rd2;\n\
+             \tld.global.s64 %rd4, [%rd3+8];\n\
+             \tshr.s64 %rd5, %rd4, 63;\n\
+             \tmul.wide.u32 %rd6, %r3, 8;\n\
+             \tadd.u64 %rd7, %rd1, %rd6;\n\
+             \tld.global.s64 %rd8, [%rd7];\n\
+             \tsetp.eq.s64 %p1, %rd8, %rd5;\n\
+             \t@%p1 ret;\n\
+             \tld.param.u64 %rd9, [p_flag];\n\
+             \tcvta.to.global.u64 %rd9, %rd9;\n\
+             \tatom.global.exch.b32 %r5, [%rd9], 1;\n\
+             \tret;\n\
+             }}"
+        )
+        .map_err(write_err)?;
+    }
 
     Ok(ptx)
 }
@@ -2798,83 +2828,79 @@ mod ptx_shape_tests {
         )));
     }
 
-    /// The per-slot spin lock must be BOUNDED: a runaway acquire loop is a
-    /// livelock hazard. After DECIMAL_MAX_LOCK_ATTEMPTS failed CASes the kernel
-    /// must bail into DEC_OVERFLOW rather than spinning forever.
+    /// MIN/MAX optimistic seqlock loop must be bounded and bail to DEC_OVERFLOW
+    /// rather than spinning forever under pathological contention.
     #[test]
     fn grouped_decimal_lock_loop_is_bounded() {
-        for op in [
-            GroupedDecimalOp::Sum,
-            GroupedDecimalOp::Min,
-            GroupedDecimalOp::Max,
-        ] {
+        for op in [GroupedDecimalOp::Min, GroupedDecimalOp::Max] {
             let ptx = compile_groupby_decimal_kernel(op, false).unwrap();
             assert!(
                 ptx.contains(&format!(
                     "setp.gt.u32 %p10, %r29, {};",
                     DECIMAL_MAX_LOCK_ATTEMPTS
                 )),
-                "{op:?} lock loop must compare its attempt counter against the bound:\n{ptx}"
+                "{op:?} seqlock loop must compare its attempt counter against the bound:\n{ptx}"
             );
             assert!(
                 ptx.contains("@%p10 bra DEC_OVERFLOW;"),
-                "{op:?} exhausted lock loop must branch to DEC_OVERFLOW:\n{ptx}"
+                "{op:?} exhausted seqlock loop must branch to DEC_OVERFLOW:\n{ptx}"
             );
         }
     }
 
-    /// The accumulator update MUST be guarded by a per-slot spin lock — a
-    /// `atom.global.cas.b32(lock,0,1)` acquire loop + `atom.global.exch.b32`
-    /// release, bracketed by `membar.gl` fences. This is the load-bearing
-    /// race-freedom mechanism; a regression that dropped it (or used a naive
-    /// two-word CAS) would tear the inter-word carry / the all-or-nothing pick.
+    /// MIN/MAX use an optimistic seqlock: lock-free snapshot read + fast exit for
+    /// non-improving rows, and CAS(seq, s, s+1) + membar.gl + exch(seq, s+2) for
+    /// strictly improving rows.
     #[test]
-    fn grouped_decimal_uses_per_slot_spinlock() {
-        for op in [
-            GroupedDecimalOp::Sum,
-            GroupedDecimalOp::Min,
-            GroupedDecimalOp::Max,
-        ] {
+    fn grouped_decimal_minmax_uses_optimistic_seqlock() {
+        for op in [GroupedDecimalOp::Min, GroupedDecimalOp::Max] {
             let ptx = compile_groupby_decimal_kernel(op, false).unwrap();
             assert!(
-                ptx.contains("atom.global.cas.b32 %r22, [%rd16], 0, 1;"),
-                "{op:?} missing lock-acquire CAS:\n{ptx}"
+                ptx.contains("ld.global.cg.u32 %r22, [%rd16];")
+                    && ptx.contains("@!%p5 bra DEC_DONE;"),
+                "{op:?} missing optimistic seqlock fast exit:\n{ptx}"
             );
             assert!(
-                ptx.contains("atom.global.exch.b32 %r24, [%rd16], 0;"),
-                "{op:?} missing lock-release exch:\n{ptx}"
+                ptx.contains("atom.global.cas.b32 %r27, [%rd16], %r22, %r26;"),
+                "{op:?} missing seqlock acquire CAS:\n{ptx}"
+            );
+            assert!(
+                ptx.contains("atom.global.exch.b32 %r24, [%rd16], %r28;"),
+                "{op:?} missing seqlock release exch:\n{ptx}"
             );
             assert_eq!(
                 ptx.matches("membar.gl;").count(),
-                2,
-                "{op:?} must fence acquire + release:\n{ptx}"
+                4,
+                "{op:?} must fence optimistic snapshot + exclusive acquire/release:\n{ptx}"
             );
             assert!(ptx.contains("DEC_LOCK_LOOP:"), "{op:?} missing lock loop");
             assert!(ptx.contains("DEC_UNLOCK:"), "{op:?} missing unlock label");
         }
     }
 
-    /// SUM emits the 128-bit carry-chain add + signed-overflow detection +
-    /// the shared overflow-flag write. It must NOT emit a compare-select.
+    /// SUM emits wait-free 192-bit atomic carry-chain add (zero locks) +
+    /// companion 192->128 signed overflow check kernel.
     #[test]
-    fn grouped_decimal_sum_is_carry_add_with_overflow() {
+    fn grouped_decimal_sum_is_wait_free_192bit_with_overflow_check() {
         let ptx = compile_groupby_decimal_kernel(GroupedDecimalOp::Sum, false).unwrap();
         assert!(
-            ptx.contains("add.cc.u64"),
-            "SUM needs carry-out add:\n{ptx}"
-        );
-        assert!(ptx.contains("addc.u64"), "SUM needs carry-in add:\n{ptx}");
-        // Overflow flag is set via exch on param_7 (the overflow pointer).
-        assert!(
-            ptx.contains(&format!(
-                "ld.param.u64 %rd30, [{}_param_7];",
-                AGG_DECIMAL_KERNEL_ENTRY
-            )),
-            "SUM must read the overflow-flag pointer:\n{ptx}"
+            ptx.contains("atom.global.add.u64 %rd20, [%rd13], %rd6;")
+                && ptx.contains("atom.global.add.u64 %rd21, [%rd13+8], %rd23;")
+                && ptx.contains("atom.global.add.u64 %rd27, [%rd16], %rd26;"),
+            "SUM must use 3-limb wait-free atom.global.add.u64:\n{ptx}"
         );
         assert!(
-            ptx.contains("atom.global.exch.b32 %r23, [%rd30], 1;"),
-            "SUM must raise the overflow flag on detected overflow:\n{ptx}"
+            ptx.contains("add.cc.u64") && ptx.contains("addc.cc.u64") && ptx.contains("addc.u64"),
+            "SUM needs 192-bit carry propagation:\n{ptx}"
+        );
+        assert!(
+            !ptx.contains("DEC_LOCK_LOOP:") && !ptx.contains("atom.global.cas.b32"),
+            "SUM must be wait-free without spinlocks:\n{ptx}"
+        );
+        assert!(
+            ptx.contains(&format!(".visible .entry {}(", AGG_DECIMAL_SUM_CHECK_ENTRY))
+                && ptx.contains("atom.global.exch.b32 %r5, [%rd9], 1;"),
+            "SUM must emit companion 192-bit overflow check entry:\n{ptx}"
         );
         assert!(
             !ptx.contains("selp.b64"),
@@ -2883,8 +2909,7 @@ mod ptx_shape_tests {
     }
 
     /// MIN/MAX emit the 128-bit signed-hi / unsigned-lo compare-and-select and
-    /// must NOT emit a carry-chain add (that would silently turn them into SUM)
-    /// nor touch the overflow flag.
+    /// must NOT emit a carry-chain add.
     #[test]
     fn grouped_decimal_minmax_is_compare_select_no_add() {
         let min = compile_groupby_decimal_kernel(GroupedDecimalOp::Min, false).unwrap();
@@ -2903,30 +2928,6 @@ mod ptx_shape_tests {
         assert!(
             !max.contains("add.cc.u64") && !max.contains("addc.u64"),
             "MAX must NOT carry-add:\n{max}"
-        );
-    }
-
-    /// The slot is loaded + stored as two 8-byte halves (hi at `+8`) with PLAIN
-    /// (non-atomic) loads/stores — correctness rests on the spin lock providing
-    /// exclusion, NOT on per-word atomicity of the 128-bit value.
-    #[test]
-    fn grouped_decimal_slot_is_plain_two_half_rmw() {
-        let ptx = compile_groupby_decimal_kernel(GroupedDecimalOp::Sum, false).unwrap();
-        assert!(
-            ptx.contains("ld.global.u64 %rd20, [%rd13];"),
-            "lo load:\n{ptx}"
-        );
-        assert!(
-            ptx.contains("ld.global.u64 %rd21, [%rd13+8];"),
-            "hi load:\n{ptx}"
-        );
-        assert!(
-            ptx.contains("st.global.u64 [%rd13], %rd22;"),
-            "lo store:\n{ptx}"
-        );
-        assert!(
-            ptx.contains("st.global.u64 [%rd13+8], %rd23;"),
-            "hi store:\n{ptx}"
         );
     }
 }
