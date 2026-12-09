@@ -574,6 +574,148 @@ enum StoredSource {
     Pair128(Reg, Reg, DataType),
 }
 
+/// Partition `compute_ops` (preserving SSA topological order) into `(pred_ops, post_ops)`
+/// so `pred_ops` evaluate only what `predicate` transitively needs and `post_ops`
+/// (payload/key column loads and arithmetic) execute only on rows that pass `predicate`.
+fn split_predicate_ops<'a>(
+    compute_ops: &[&'a Op],
+    predicate: Option<Reg>,
+) -> (Vec<&'a Op>, Vec<&'a Op>) {
+    let Some(pred_reg) = predicate else {
+        return (Vec::new(), compute_ops.to_vec());
+    };
+    let mut needed: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    needed.insert(pred_reg.id());
+    let mut in_pred = vec![false; compute_ops.len()];
+    for (idx, op) in compute_ops.iter().enumerate().rev() {
+        let defs_needed = match *op {
+            Op::LoadColumn { dst, .. }
+            | Op::Const { dst, .. }
+            | Op::Cast { dst, .. }
+            | Op::Binary { dst, .. }
+            | Op::IsNullCheck { dst, .. }
+            | Op::Select { dst, .. }
+            | Op::Not { dst, .. }
+            | Op::Cmp128 { dst, .. }
+            | Op::NarrowI128ToInt { dst, .. }
+            | Op::I128ToF64 { dst, .. } => needed.contains(&dst.id()),
+            Op::LoadColumn128 { dst_lo, dst_hi, .. }
+            | Op::Const128 { dst_lo, dst_hi, .. }
+            | Op::Add128 { dst_lo, dst_hi, .. }
+            | Op::Sub128 { dst_lo, dst_hi, .. }
+            | Op::Mul128 { dst_lo, dst_hi, .. }
+            | Op::WidenToI128 { dst_lo, dst_hi, .. }
+            | Op::Div128 { dst_lo, dst_hi, .. }
+            | Op::F64ToI128 { dst_lo, dst_hi, .. }
+            | Op::Select128 { dst_lo, dst_hi, .. } => {
+                needed.contains(&dst_lo.id()) || needed.contains(&dst_hi.id())
+            }
+            Op::Store { .. } | Op::Store128 { .. } => false,
+        };
+        if !defs_needed {
+            continue;
+        }
+        in_pred[idx] = true;
+        match *op {
+            Op::LoadColumn { .. }
+            | Op::Const { .. }
+            | Op::IsNullCheck { .. }
+            | Op::LoadColumn128 { .. }
+            | Op::Const128 { .. }
+            | Op::Store { .. }
+            | Op::Store128 { .. } => {}
+            Op::Cast { src, .. }
+            | Op::Not { src, .. }
+            | Op::WidenToI128 { src, .. }
+            | Op::F64ToI128 { src, .. } => {
+                needed.insert(src.id());
+            }
+            Op::Binary { lhs, rhs, .. } => {
+                needed.insert(lhs.id());
+                needed.insert(rhs.id());
+            }
+            Op::Select {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                needed.insert(cond.id());
+                needed.insert(then_val.id());
+                needed.insert(else_val.id());
+            }
+            Op::Add128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Sub128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Mul128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Cmp128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Div128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            } => {
+                needed.insert(a_lo.id());
+                needed.insert(a_hi.id());
+                needed.insert(b_lo.id());
+                needed.insert(b_hi.id());
+            }
+            Op::NarrowI128ToInt { src_lo, src_hi, .. } | Op::I128ToF64 { src_lo, src_hi, .. } => {
+                needed.insert(src_lo.id());
+                needed.insert(src_hi.id());
+            }
+            Op::Select128 {
+                cond,
+                then_lo,
+                then_hi,
+                else_lo,
+                else_hi,
+                ..
+            } => {
+                needed.insert(cond.id());
+                needed.insert(then_lo.id());
+                needed.insert(then_hi.id());
+                needed.insert(else_lo.id());
+                needed.insert(else_hi.id());
+            }
+        }
+    }
+    let mut pred_ops = Vec::new();
+    let mut post_ops = Vec::new();
+    for (idx, &op) in compute_ops.iter().enumerate() {
+        if in_pred[idx] {
+            pred_ops.push(op);
+        } else {
+            post_ops.push(op);
+        }
+    }
+    (pred_ops, post_ops)
+}
+
 pub(crate) fn compile_fused_scalar_agg_kernel(
     spec: &KernelSpec,
     aggs: &[FusedScalarAgg],
@@ -875,14 +1017,15 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
         }
     }
 
-    // Grid-stride loop.
+    // Grid-stride loop with predicate-first late materialization.
+    let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
     let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
     let p_done = b.alloc.alloc("p");
     b.emit_label("FUSED_LOOP")?;
     emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_done, idx, n_rows)?;
     emit_fmt!(b, "@{} bra FUSED_LOOP_END;", p_done)?;
 
-    for op in &compute_ops {
+    for op in &pred_ops {
         emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &idx)?;
     }
 
@@ -890,6 +1033,10 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
         let p_skip = b.alloc.alloc("p");
         emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_skip, b.alloc.get(pred_reg)?)?;
         emit_fmt!(b, "@{} bra FUSED_LOOP_NEXT;", p_skip)?;
+    }
+
+    for op in &post_ops {
+        emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &idx)?;
     }
 
     emit_fmt!(b, "add.u64 {}, {}, 1;", surv_acc, surv_acc)?;
@@ -2038,8 +2185,9 @@ pub(crate) fn compile_fused_groupby_kernel(
     emit_fmt!(b, "setp.ne.u32 {}, {}, 0;", p_early, ov_early)?;
     emit_fmt!(b, "@{} bra DONE;", p_early)?;
 
+    let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
     let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
-    for op in &compute_ops {
+    for op in &pred_ops {
         emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &tid)?;
     }
 
@@ -2047,6 +2195,10 @@ pub(crate) fn compile_fused_groupby_kernel(
         let p_skip = b.alloc.alloc("p");
         emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_skip, b.alloc.get(pred_reg)?)?;
         emit_fmt!(b, "@{} bra ROW_NEXT;", p_skip)?;
+    }
+
+    for op in &post_ops {
+        emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &tid)?;
     }
 
     let encode_key_u64 = |b: &mut PtxBuilder, gk: FusedGroupKey| -> BoltResult<String> {
@@ -2560,8 +2712,9 @@ pub(crate) fn compile_direct_groupby_kernel(
     emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_oob, tid, n_rows)?;
     emit_fmt!(b, "@{} bra {};", p_oob, loop_exit_label)?;
 
+    let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
     let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
-    for op in &compute_ops {
+    for op in &pred_ops {
         emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &tid)?;
     }
 
@@ -2569,6 +2722,10 @@ pub(crate) fn compile_direct_groupby_kernel(
         let p_skip = b.alloc.alloc("p");
         emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_skip, b.alloc.get(pred_reg)?)?;
         emit_fmt!(b, "@{} bra ROW_NEXT;", p_skip)?;
+    }
+
+    for op in &post_ops {
+        emit_op(&mut b, op, &input_ptrs, &[], &input_validity_ptrs, &tid)?;
     }
 
     let emit_idx = |b: &mut PtxBuilder, gk: FusedGroupKey, min_rl: &str| -> BoltResult<String> {
@@ -3716,19 +3873,18 @@ fn emit_load_128(
             input_ptrs.len()
         )));
     }
-    // PERF (codegen alloc): emit straight into `b.body` via `emit_fmt!`.
     let off = b.alloc.alloc("rd");
-    let addr_lo = b.alloc.alloc("rd");
-    let addr_hi = b.alloc.alloc("rd");
+    let addr = b.alloc.alloc("rd");
     emit_fmt!(b, "mul.wide.u32 {}, {}, 16;", off, tid)?;
-    emit_fmt!(b, "add.s64 {}, {}, {};", addr_lo, input_ptrs[col_idx], off)?;
-    emit_fmt!(b, "add.s64 {}, {}, 8;", addr_hi, addr_lo)?;
+    emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
     let (lo_name, hi_name) = b.alloc.assign_pair(dst_lo, dst_hi)?;
-    // Read-only-cache hint matches `emit_load`: input column buffers never
-    // alias outputs of the same kernel (see `.ptr .global .restrict` in
-    // `write_signature`), so `ld.global.nc` is sound.
-    emit_fmt!(b, "ld.global.nc.u64 {}, [{}];", lo_name, addr_lo)?;
-    emit_fmt!(b, "ld.global.nc.u64 {}, [{}];", hi_name, addr_hi)?;
+    emit_fmt!(
+        b,
+        "ld.global.nc.v2.u64 {{{}, {}}}, [{}];",
+        lo_name,
+        hi_name,
+        addr
+    )?;
     Ok(())
 }
 
@@ -7004,20 +7160,18 @@ mod decimal128_ir_tests {
     fn dec(prec: u8, scale: i8) -> DataType {
         DataType::Decimal128(prec, scale)
     }
-    /// `Op::LoadColumn128` should emit two `ld.global.nc.u64` loads — one
-    /// at byte offset `tid * 16` (low half) and one at `+8` (high half).
-    /// Mirrors the read-only-cache hint used by `Op::LoadColumn` so the
-    /// input column buffer doesn't pollute the L1 of stores.
+    /// `Op::LoadColumn128` on wide (`precision > 18`) Decimal128 emits a single
+    /// 16-byte vectorized `ld.global.nc.v2.u64` load at byte offset `tid * 16`.
     #[test]
-    fn load_column_128_emits_two_u64_loads() {
+    fn load_column_128_emits_vectorized_v2_u64_load() {
         let spec = KernelSpec {
             inputs: vec![ColumnIO {
                 name: "amt".into(),
-                dtype: dec(18, 2),
+                dtype: dec(38, 2),
             }],
             outputs: vec![ColumnIO {
                 name: "amt_out".into(),
-                dtype: dec(18, 2),
+                dtype: dec(38, 2),
             }],
             ops: vec![
                 Op::LoadColumn128 {
@@ -7037,21 +7191,125 @@ mod decimal128_ir_tests {
             output_has_validity: vec![],
         };
         let ptx = compile(&spec, "bolt_dec128_load").expect("compile");
-        // Two read-only-cache 64-bit loads (one per half).
-        let n_u64_loads = ptx.matches("ld.global.nc.u64").count();
         assert!(
-            n_u64_loads >= 2,
-            "expected >=2 ld.global.nc.u64 for Decimal128 row load, got {n_u64_loads}\n{ptx}"
+            ptx.contains("ld.global.nc.v2.u64 {"),
+            "expected vectorized ld.global.nc.v2.u64 for wide Decimal128 row load:\n{ptx}"
         );
-        // `mul.wide.u32 ..., 16;` is the stride-16 offset arithmetic.
         assert!(
             ptx.contains("mul.wide.u32") && ptx.contains(", 16;"),
             "expected `mul.wide.u32 ..., 16;` for tid*16 stride arithmetic\n{ptx}"
         );
-        // Hi-half address is lo-address + 8 (single `add.s64 ..., 8;`).
+    }
+
+    #[test]
+    fn fused_kernels_defer_non_predicate_loads_after_predicate_skip() {
+        // Query shape: SELECT k, SUM(val) FROM t WHERE filt > 0 GROUP BY k (and scalar SUM(val))
+        // `filt` is col 0 (i32), `k` is col 1 (i32), `val` is col 2 (f64).
+        // `val` (f64 -> `ld.global.nc.f64`) MUST appear AFTER the predicate skip branch!
+        let spec = KernelSpec {
+            inputs: vec![
+                ColumnIO {
+                    name: "filt".into(),
+                    dtype: DataType::Int32,
+                },
+                ColumnIO {
+                    name: "k".into(),
+                    dtype: DataType::Int32,
+                },
+                ColumnIO {
+                    name: "val".into(),
+                    dtype: DataType::Float64,
+                },
+            ],
+            outputs: vec![
+                ColumnIO {
+                    name: "k".into(),
+                    dtype: DataType::Int32,
+                },
+                ColumnIO {
+                    name: "val".into(),
+                    dtype: DataType::Float64,
+                },
+            ],
+            ops: vec![
+                Op::LoadColumn {
+                    dst: Reg(0),
+                    col_idx: 0,
+                    dtype: DataType::Int32,
+                },
+                Op::Const {
+                    dst: Reg(1),
+                    lit: crate::plan::logical_plan::Literal::Int32(0),
+                },
+                Op::Binary {
+                    dst: Reg(2),
+                    op: BinaryOp::Gt,
+                    lhs: Reg(0),
+                    rhs: Reg(1),
+                    dtype: DataType::Int32,
+                    result_dtype: DataType::Bool,
+                },
+                Op::LoadColumn {
+                    dst: Reg(3),
+                    col_idx: 1,
+                    dtype: DataType::Int32,
+                },
+                Op::LoadColumn {
+                    dst: Reg(4),
+                    col_idx: 2,
+                    dtype: DataType::Float64,
+                },
+                Op::Store {
+                    src: Reg(3),
+                    col_idx: 0,
+                    dtype: DataType::Int32,
+                },
+                Op::Store {
+                    src: Reg(4),
+                    col_idx: 1,
+                    dtype: DataType::Float64,
+                },
+            ],
+            predicate: Some(Reg(2)),
+            register_count: 5,
+            input_has_validity: vec![false; 3],
+            output_has_validity: vec![false; 2],
+        };
+        let s_ptx = compile_fused_scalar_agg_kernel(
+            &spec,
+            &[FusedScalarAgg::Reduce {
+                out_col: 1,
+                op: ReduceOp::Sum,
+                in_dtype: DataType::Float64,
+                out_dtype: DataType::Float64,
+            }],
+            "t_scalar",
+        )
+        .unwrap();
         assert!(
-            ptx.contains("add.s64") && ptx.contains(", 8;"),
-            "expected `add.s64 ..., 8;` for hi-half address offset\n{ptx}"
+            s_ptx.find("bra FUSED_LOOP_NEXT;").unwrap() < s_ptx.find("ld.global.nc.f64").unwrap(),
+            "scalar fused kernel must defer f64 payload load past predicate skip:\n{s_ptx}"
+        );
+
+        let keys = [FusedGroupKey {
+            out_col: 0,
+            dtype: DataType::Int32,
+        }];
+        let aggs = [FusedGroupAgg::Reduce {
+            out_col: 1,
+            op: ReduceOp::Sum,
+            in_dtype: DataType::Float64,
+        }];
+        let g_ptx = compile_fused_groupby_kernel(&spec, &keys, &aggs, "t_gb").unwrap();
+        assert!(
+            g_ptx.find("bra ROW_NEXT;").unwrap() < g_ptx.find("ld.global.nc.f64").unwrap(),
+            "hash fused groupby must defer f64 payload load past predicate skip:\n{g_ptx}"
+        );
+
+        let d_ptx = compile_direct_groupby_kernel(&spec, &keys, &aggs, Some(64), "t_dgb").unwrap();
+        assert!(
+            d_ptx.find("bra ROW_NEXT;").unwrap() < d_ptx.find("ld.global.nc.f64").unwrap(),
+            "direct fused groupby must defer f64 payload load past predicate skip:\n{d_ptx}"
         );
     }
     /// `Op::Store128` should emit two `st.global.u64` writes at the same

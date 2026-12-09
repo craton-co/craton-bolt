@@ -1174,14 +1174,17 @@ fn emit_load_128(
         )));
     }
     let off = b.alloc.alloc("rd");
-    let addr_lo = b.alloc.alloc("rd");
-    let addr_hi = b.alloc.alloc("rd");
+    let addr = b.alloc.alloc("rd");
     emit_fmt!(b, "mul.wide.u32 {}, {}, 16;", off, tid)?;
-    emit_fmt!(b, "add.s64 {}, {}, {};", addr_lo, input_ptrs[col_idx], off)?;
-    emit_fmt!(b, "add.s64 {}, {}, 8;", addr_hi, addr_lo)?;
+    emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
     let (lo_name, hi_name) = b.alloc.assign_pair(dst_lo, dst_hi)?;
-    emit_fmt!(b, "ld.global.nc.u64 {}, [{}];", lo_name, addr_lo)?;
-    emit_fmt!(b, "ld.global.nc.u64 {}, [{}];", hi_name, addr_hi)?;
+    emit_fmt!(
+        b,
+        "ld.global.nc.v2.u64 {{{}, {}}}, [{}];",
+        lo_name,
+        hi_name,
+        addr
+    )?;
     Ok(())
 }
 
