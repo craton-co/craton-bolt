@@ -530,35 +530,26 @@ pub fn try_execute_resident(
     let grid_x = crate::exec::launch::grid_x_for(n_rows_u32, FUSED_SCALAR_BLOCK_SIZE).min(1024);
     let n_blocks = grid_x as usize;
 
-    enum PartialBuf {
+    #[derive(Clone, Copy)]
+    enum PartialSlot {
         None,
-        I32(GpuVec<i32>),
-        I64(GpuVec<i64>),
-        F32(GpuVec<f32>),
-        F64(GpuVec<f64>),
-        Pair128(GpuVec<u64>),
-        Sum192(GpuVec<u64>),
-    }
-    impl PartialBuf {
-        fn ptr(&self) -> Option<CUdeviceptr> {
-            match self {
-                PartialBuf::None => None,
-                PartialBuf::I32(v) => Some(v.device_ptr()),
-                PartialBuf::I64(v) => Some(v.device_ptr()),
-                PartialBuf::F32(v) => Some(v.device_ptr()),
-                PartialBuf::F64(v) => Some(v.device_ptr()),
-                PartialBuf::Pair128(v) | PartialBuf::Sum192(v) => Some(v.device_ptr()),
-            }
-        }
+        I32(usize),
+        I64(usize),
+        F32(usize),
+        F64(usize),
+        Pair128(usize),
+        Sum192(usize),
     }
 
-    let surv_partials = GpuVec::<u64>::zeros_async(n_blocks, stream.raw())?;
-    let mut partial_bufs: Vec<PartialBuf> = Vec::with_capacity(plans.len());
+    let mut u64_cursor = n_blocks; // [0..n_blocks] holds per-block survivor counts
+    let mut partial_slots: Vec<PartialSlot> = Vec::with_capacity(plans.len());
     for fa in &plans {
-        let buf = match *fa {
-            FusedScalarAgg::Count => PartialBuf::None,
+        let slot = match *fa {
+            FusedScalarAgg::Count => PartialSlot::None,
             FusedScalarAgg::Avg { .. } => {
-                PartialBuf::F64(GpuVec::<f64>::zeros_async(n_blocks, stream.raw())?)
+                let off = u64_cursor;
+                u64_cursor += n_blocks;
+                PartialSlot::F64(off)
             }
             FusedScalarAgg::Reduce {
                 op,
@@ -570,45 +561,69 @@ pub fn try_execute_resident(
                     ReduceOp::Sum,
                     DataType::Int32 | DataType::Int64,
                     DataType::Int32 | DataType::Int64,
-                ) => PartialBuf::Pair128(GpuVec::<u64>::zeros_async(n_blocks * 2, stream.raw())?),
-                (ReduceOp::Sum, DataType::Decimal128(_, _), DataType::Decimal128(_, _)) => {
-                    PartialBuf::Sum192(GpuVec::<u64>::zeros_async(n_blocks * 3, stream.raw())?)
-                }
-                (
+                )
+                | (
                     ReduceOp::Min | ReduceOp::Max,
                     DataType::Decimal128(_, _),
                     DataType::Decimal128(_, _),
-                ) => PartialBuf::Pair128(GpuVec::<u64>::zeros_async(n_blocks * 2, stream.raw())?),
+                ) => {
+                    let off = u64_cursor;
+                    u64_cursor += n_blocks * 2;
+                    PartialSlot::Pair128(off)
+                }
+                (ReduceOp::Sum, DataType::Decimal128(_, _), DataType::Decimal128(_, _)) => {
+                    let off = u64_cursor;
+                    u64_cursor += n_blocks * 3;
+                    PartialSlot::Sum192(off)
+                }
                 (
                     ReduceOp::Sum,
                     DataType::Float32 | DataType::Float64,
                     DataType::Float32 | DataType::Float64,
-                ) => PartialBuf::F64(GpuVec::<f64>::zeros_async(n_blocks, stream.raw())?),
+                )
+                | (ReduceOp::Min | ReduceOp::Max, DataType::Float64, _) => {
+                    let off = u64_cursor;
+                    u64_cursor += n_blocks;
+                    PartialSlot::F64(off)
+                }
                 (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32, _) => {
-                    PartialBuf::I32(GpuVec::<i32>::zeros_async(n_blocks, stream.raw())?)
+                    let off = u64_cursor;
+                    u64_cursor += n_blocks.div_ceil(2);
+                    PartialSlot::I32(off)
                 }
                 (ReduceOp::Min | ReduceOp::Max, DataType::Int64 | DataType::Timestamp(_, _), _) => {
-                    PartialBuf::I64(GpuVec::<i64>::zeros_async(n_blocks, stream.raw())?)
+                    let off = u64_cursor;
+                    u64_cursor += n_blocks;
+                    PartialSlot::I64(off)
                 }
                 (ReduceOp::Min | ReduceOp::Max, DataType::Float32, _) => {
-                    PartialBuf::F32(GpuVec::<f32>::zeros_async(n_blocks, stream.raw())?)
-                }
-                (ReduceOp::Min | ReduceOp::Max, DataType::Float64, _) => {
-                    PartialBuf::F64(GpuVec::<f64>::zeros_async(n_blocks, stream.raw())?)
+                    let off = u64_cursor;
+                    u64_cursor += n_blocks.div_ceil(2);
+                    PartialSlot::F32(off)
                 }
                 _ => return Ok(None),
             },
         };
-        partial_bufs.push(buf);
+        partial_slots.push(slot);
     }
+
+    let scratch = GpuVec::<u64>::uninit(u64_cursor)?;
+    let base_ptr = scratch.device_ptr();
 
     let mut device_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(input_ptrs.len() + 1 + plans.len());
     device_ptrs.extend_from_slice(&input_ptrs);
-    device_ptrs.push(surv_partials.device_ptr());
-    for pb in &partial_bufs {
-        if let Some(p) = pb.ptr() {
-            device_ptrs.push(p);
-        }
+    device_ptrs.push(base_ptr);
+    for slot in &partial_slots {
+        let off = match *slot {
+            PartialSlot::None => continue,
+            PartialSlot::I32(o)
+            | PartialSlot::I64(o)
+            | PartialSlot::F32(o)
+            | PartialSlot::F64(o)
+            | PartialSlot::Pair128(o)
+            | PartialSlot::Sum192(o) => o,
+        };
+        device_ptrs.push(base_ptr + (off * 8) as u64);
     }
     let mut kernel_params: Vec<*mut c_void> = Vec::with_capacity(device_ptrs.len() + 1);
     for p in device_ptrs.iter_mut() {
@@ -633,13 +648,17 @@ pub fn try_execute_resident(
             ptr::null_mut(),
         ))?;
     }
+    scratch.mark_stream_use(stream.raw());
+    let pinned = scratch.to_pinned_async(stream.raw())?;
     stream.synchronize()?;
     drop(kernel_params);
     drop(device_ptrs);
+    drop(scratch);
 
-    let survivors: u64 = surv_partials.to_vec()?.into_iter().sum();
+    let raw_all = pinned.as_slice();
+    let survivors: u64 = raw_all[..n_blocks].iter().copied().sum();
 
-    // -- (4) Finish tiny cross-block reduction (<= 1024 elements) on host.
+    // -- (4) Finish tiny cross-block reduction (<= 1024 elements) from single pinned buffer.
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(plans.len());
     for (i, fa) in plans.iter().enumerate() {
         let out_field = &aggregate.output_schema.fields[i];
@@ -648,10 +667,11 @@ pub fn try_execute_resident(
             FusedScalarAgg::Count => scalar_to_array(Scalar::I64(survivors as i64), out_dtype)?,
             _ if out_field.nullable && survivors == 0 => null_scalar_array(out_dtype)?,
             FusedScalarAgg::Avg { in_dtype, .. } => {
-                let PartialBuf::F64(buf) = &partial_bufs[i] else {
+                let PartialSlot::F64(off) = partial_slots[i] else {
                     unreachable!();
                 };
-                let mut sum = neumaier_sum_f64(buf.to_vec()?);
+                let f64_slice: &[f64] = bytemuck::cast_slice(&raw_all[off..off + n_blocks]);
+                let mut sum = neumaier_sum_f64(f64_slice.iter().copied());
                 if let DataType::Decimal128(_, s) = in_dtype {
                     sum /= 10f64.powi(s as i32);
                 }
@@ -663,39 +683,43 @@ pub fn try_execute_resident(
                 scalar_to_array(Scalar::F64(val), out_dtype)?
             }
             FusedScalarAgg::Reduce { op, .. } => {
-                let scalar = match &partial_bufs[i] {
-                    PartialBuf::I32(buf) => {
-                        let v = buf.to_vec()?;
+                let scalar = match partial_slots[i] {
+                    PartialSlot::I32(off) => {
+                        let s32: &[i32] =
+                            &bytemuck::cast_slice(&raw_all[off..off + n_blocks.div_ceil(2)])
+                                [..n_blocks];
                         let val = match op {
-                            ReduceOp::Min => v.into_iter().fold(i32::MAX, i32::min),
-                            ReduceOp::Max => v.into_iter().fold(i32::MIN, i32::max),
+                            ReduceOp::Min => s32.iter().copied().fold(i32::MAX, i32::min),
+                            ReduceOp::Max => s32.iter().copied().fold(i32::MIN, i32::max),
                             _ => unreachable!(),
                         };
                         Scalar::I32(val)
                     }
-                    PartialBuf::I64(buf) => {
-                        let v = buf.to_vec()?;
+                    PartialSlot::I64(off) => {
+                        let s64: &[i64] = bytemuck::cast_slice(&raw_all[off..off + n_blocks]);
                         let val = match op {
-                            ReduceOp::Min => v.into_iter().fold(i64::MAX, i64::min),
-                            ReduceOp::Max => v.into_iter().fold(i64::MIN, i64::max),
+                            ReduceOp::Min => s64.iter().copied().fold(i64::MAX, i64::min),
+                            ReduceOp::Max => s64.iter().copied().fold(i64::MIN, i64::max),
                             _ => unreachable!(),
                         };
                         Scalar::I64(val)
                     }
-                    PartialBuf::F32(buf) => {
-                        let v = buf.to_vec()?;
+                    PartialSlot::F32(off) => {
+                        let sf32: &[f32] =
+                            &bytemuck::cast_slice(&raw_all[off..off + n_blocks.div_ceil(2)])
+                                [..n_blocks];
                         let val = match op {
-                            ReduceOp::Min => v.into_iter().fold(f32::INFINITY, f32::min),
-                            ReduceOp::Max => v.into_iter().fold(f32::NEG_INFINITY, f32::max),
+                            ReduceOp::Min => sf32.iter().copied().fold(f32::INFINITY, f32::min),
+                            ReduceOp::Max => sf32.iter().copied().fold(f32::NEG_INFINITY, f32::max),
                             _ => unreachable!(),
                         };
                         Scalar::F32(val)
                     }
-                    PartialBuf::F64(buf) => {
-                        let v = buf.to_vec()?;
+                    PartialSlot::F64(off) => {
+                        let sf64: &[f64] = bytemuck::cast_slice(&raw_all[off..off + n_blocks]);
                         match op {
                             ReduceOp::Sum => {
-                                let sum = neumaier_sum_f64(v);
+                                let sum = neumaier_sum_f64(sf64.iter().copied());
                                 if out_dtype == DataType::Float32 {
                                     Scalar::F32(sum as f32)
                                 } else {
@@ -703,16 +727,16 @@ pub fn try_execute_resident(
                                 }
                             }
                             ReduceOp::Min => {
-                                Scalar::F64(v.into_iter().fold(f64::INFINITY, f64::min))
+                                Scalar::F64(sf64.iter().copied().fold(f64::INFINITY, f64::min))
                             }
                             ReduceOp::Max => {
-                                Scalar::F64(v.into_iter().fold(f64::NEG_INFINITY, f64::max))
+                                Scalar::F64(sf64.iter().copied().fold(f64::NEG_INFINITY, f64::max))
                             }
                             ReduceOp::Count => unreachable!(),
                         }
                     }
-                    PartialBuf::Pair128(buf) => {
-                        let raw = buf.to_vec()?;
+                    PartialSlot::Pair128(off) => {
+                        let raw = &raw_all[off..off + n_blocks * 2];
                         let unpack = |chunk: &[u64]| -> i128 {
                             (((chunk[1] as u128) << 64) | (chunk[0] as u128)) as i128
                         };
@@ -748,8 +772,8 @@ pub fn try_execute_resident(
                             _ => unreachable!(),
                         }
                     }
-                    PartialBuf::Sum192(buf) => {
-                        let raw = buf.to_vec()?;
+                    PartialSlot::Sum192(off) => {
+                        let raw = &raw_all[off..off + n_blocks * 3];
                         let mut total = (0u64, 0u64, 0i64);
                         for chunk in raw.chunks_exact(3) {
                             total = add_i192(total, (chunk[0], chunk[1], chunk[2] as i64));
@@ -762,7 +786,7 @@ pub fn try_execute_resident(
                         })?;
                         Scalar::Decimal128(v)
                     }
-                    PartialBuf::None => unreachable!(),
+                    PartialSlot::None => unreachable!(),
                 };
                 scalar_to_array(scalar, out_dtype)?
             }
