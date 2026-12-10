@@ -547,8 +547,10 @@ pub fn compile(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
 /// Descriptor for one aggregate in [`compile_fused_scalar_agg_kernel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum FusedScalarAgg {
-    /// `COUNT(*)` or `COUNT(non-null col)` — reads the shared `surv_count_out` buffer.
+    /// `COUNT(*)` — reads the shared `surv_count_out` buffer.
     Count,
+    /// `COUNT(nullable_expr)` — counts surviving rows whose `out_col` inputs are all non-null.
+    CountCol { out_col: usize },
     /// `SUM` / `MIN` / `MAX` over `spec.outputs[out_col]`.
     Reduce {
         out_col: usize,
@@ -556,7 +558,7 @@ pub(crate) enum FusedScalarAgg {
         in_dtype: DataType,
         out_dtype: DataType,
     },
-    /// `AVG` over `spec.outputs[out_col]` — accumulates `f64` sum; divides by `surv_count` on host.
+    /// `AVG` over `spec.outputs[out_col]` — accumulates `f64` sum; divides by non-null count on host.
     Avg { out_col: usize, in_dtype: DataType },
 }
 
@@ -718,6 +720,71 @@ fn split_predicate_ops<'a>(
     (pred_ops, post_ops)
 }
 
+pub(crate) fn output_nullable_input_deps(spec: &KernelSpec) -> Vec<Vec<usize>> {
+    output_input_dependencies(spec)
+        .into_iter()
+        .map(|deps| {
+            deps.into_iter()
+                .filter(|&c| spec.input_has_validity.get(c) == Some(&true))
+                .collect()
+        })
+        .collect()
+}
+
+fn emit_input_validity_ptrs(
+    b: &mut PtxBuilder,
+    spec: &KernelSpec,
+    next_param: &mut usize,
+) -> BoltResult<Vec<Option<String>>> {
+    let mut ptrs = Vec::with_capacity(spec.inputs.len());
+    for i in 0..spec.inputs.len() {
+        if spec.input_has_validity.get(i) == Some(&true) {
+            let rd = b.alloc.alloc("rd");
+            emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, b.param_name(*next_param))?;
+            emit_fmt!(b, "cvta.to.global.u64 {}, {};", rd, rd)?;
+            *next_param += 1;
+            ptrs.push(Some(rd));
+        } else {
+            ptrs.push(None);
+        }
+    }
+    Ok(ptrs)
+}
+
+fn emit_combined_valid_pred(
+    b: &mut PtxBuilder,
+    deps: &[usize],
+    input_validity_ptrs: &[Option<String>],
+    tid: &str,
+) -> BoltResult<Option<String>> {
+    let mut active_ptrs: Vec<&str> = Vec::new();
+    for &c in deps {
+        if let Some(Some(vp)) = input_validity_ptrs.get(c) {
+            active_ptrs.push(vp.as_str());
+        }
+    }
+    if active_ptrs.is_empty() {
+        return Ok(None);
+    }
+    let off = b.alloc.alloc("rd");
+    emit_fmt!(b, "mul.wide.u32 {}, {}, 1;", off, tid)?;
+    let comb = b.alloc.alloc("r");
+    for (k, vp) in active_ptrs.iter().enumerate() {
+        let addr = b.alloc.alloc("rd");
+        let byte_r = b.alloc.alloc("r");
+        emit_fmt!(b, "add.s64 {}, {}, {};", addr, vp, off)?;
+        emit_fmt!(b, "ld.global.nc.u8 {}, [{}];", byte_r, addr)?;
+        if k == 0 {
+            emit_fmt!(b, "mov.b32 {}, {};", comb, byte_r)?;
+        } else {
+            emit_fmt!(b, "and.b32 {}, {}, {};", comb, comb, byte_r)?;
+        }
+    }
+    let p_ok = b.alloc.alloc("p");
+    emit_fmt!(b, "setp.ne.u32 {}, {}, 0;", p_ok, comb)?;
+    Ok(Some(p_ok))
+}
+
 pub(crate) fn compile_fused_scalar_agg_kernel(
     spec: &KernelSpec,
     aggs: &[FusedScalarAgg],
@@ -771,8 +838,11 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
         input_ptrs.push(rd);
     }
 
-    // Load surv_count_out pointer + per-non-Count aggregate partial output pointers.
+    // Load optional input validity pointers + surv_count_out + agg partials + per-agg val_cnt partials.
     let mut next_param = spec.inputs.len();
+    let input_validity_ptrs = emit_input_validity_ptrs(&mut b, spec, &mut next_param)?;
+    let out_valid_deps = output_nullable_input_deps(spec);
+
     let surv_out_ptr = b.alloc.alloc("rd");
     let surv_pname = b.param_name(next_param);
     emit_fmt!(b, "ld.param.u64 {}, [{}];", surv_out_ptr, surv_pname)?;
@@ -782,7 +852,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     let mut agg_out_ptrs: Vec<Option<String>> = Vec::with_capacity(aggs.len());
     for agg in aggs {
         match agg {
-            FusedScalarAgg::Count => agg_out_ptrs.push(None),
+            FusedScalarAgg::Count | FusedScalarAgg::CountCol { .. } => agg_out_ptrs.push(None),
             FusedScalarAgg::Reduce { .. } | FusedScalarAgg::Avg { .. } => {
                 let rd = b.alloc.alloc("rd");
                 let pname = b.param_name(next_param);
@@ -791,6 +861,29 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                 agg_out_ptrs.push(Some(rd));
                 next_param += 1;
             }
+        }
+    }
+
+    let mut val_cnt_out_ptrs: Vec<Option<String>> = Vec::with_capacity(aggs.len());
+    for agg in aggs {
+        let needs_vc = match *agg {
+            FusedScalarAgg::Count => false,
+            FusedScalarAgg::CountCol { .. } => true,
+            FusedScalarAgg::Reduce { out_col, .. } | FusedScalarAgg::Avg { out_col, .. } => {
+                out_valid_deps
+                    .get(out_col)
+                    .is_some_and(|deps| !deps.is_empty())
+            }
+        };
+        if needs_vc {
+            let rd = b.alloc.alloc("rd");
+            let pname = b.param_name(next_param);
+            emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, pname)?;
+            emit_fmt!(b, "cvta.to.global.u64 {}, {};", rd, rd)?;
+            val_cnt_out_ptrs.push(Some(rd));
+            next_param += 1;
+        } else {
+            val_cnt_out_ptrs.push(None);
         }
     }
 
@@ -837,9 +930,17 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     }
 
     let mut acc_states: Vec<Option<AccState>> = Vec::with_capacity(aggs.len());
-    for agg in aggs {
+    let mut val_cnt_regs: Vec<Option<String>> = Vec::with_capacity(aggs.len());
+    for (i, agg) in aggs.iter().enumerate() {
+        if val_cnt_out_ptrs[i].is_some() {
+            let vc = b.alloc.alloc("rl");
+            emit_fmt!(b, "mov.u64 {}, 0;", vc)?;
+            val_cnt_regs.push(Some(vc));
+        } else {
+            val_cnt_regs.push(None);
+        }
         match *agg {
-            FusedScalarAgg::Count => acc_states.push(None),
+            FusedScalarAgg::Count | FusedScalarAgg::CountCol { .. } => acc_states.push(None),
             FusedScalarAgg::Avg { .. } => {
                 let reg = b.alloc.alloc("fd");
                 emit_fmt!(b, "mov.f64 {}, 0d0000000000000000;", reg)?;
@@ -1021,7 +1122,6 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
 
     // Grid-stride loop with predicate-first late materialization.
     let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
-    let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
     let p_done = b.alloc.alloc("p");
     b.emit_label("FUSED_LOOP")?;
     emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_done, idx, n_rows)?;
@@ -1060,12 +1160,25 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     emit_fmt!(b, "add.u64 {}, {}, 1;", surv_acc, surv_acc)?;
 
     for (i, agg) in aggs.iter().enumerate() {
-        let Some(st) = acc_states[i].as_ref() else {
-            continue;
-        };
         let out_col = match *agg {
             FusedScalarAgg::Count => continue,
-            FusedScalarAgg::Reduce { out_col, .. } | FusedScalarAgg::Avg { out_col, .. } => out_col,
+            FusedScalarAgg::CountCol { out_col }
+            | FusedScalarAgg::Reduce { out_col, .. }
+            | FusedScalarAgg::Avg { out_col, .. } => out_col,
+        };
+        let deps = out_valid_deps.get(out_col).map_or(&[][..], Vec::as_slice);
+        let p_valid = emit_combined_valid_pred(&mut b, deps, &input_validity_ptrs, &idx)?;
+        if let Some(ref pv) = p_valid {
+            emit_fmt!(b, "@!{} bra SC_VSKIP_{};", pv, i)?;
+        }
+        if let Some(ref vc) = val_cnt_regs[i] {
+            emit_fmt!(b, "add.u64 {}, {}, 1;", vc, vc)?;
+        }
+        let Some(st) = acc_states[i].as_ref() else {
+            if p_valid.is_some() {
+                b.emit_label(&format!("SC_VSKIP_{i}"))?;
+            }
+            continue;
         };
         let stored = store_sources.get(out_col).and_then(|o| *o).ok_or_else(|| {
             BoltError::Other(format!("fused_scalar_agg: missing Store for col {out_col}"))
@@ -1210,6 +1323,9 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
                     "fused_scalar_agg: mismatched accumulator state for col {out_col}"
                 )));
             }
+        }
+        if p_valid.is_some() {
+            b.emit_label(&format!("SC_VSKIP_{i}"))?;
         }
     }
 
@@ -1482,6 +1598,20 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
             }
         }
     }
+    for (i, (vc_opt, out_opt)) in val_cnt_regs.iter().zip(&val_cnt_out_ptrs).enumerate() {
+        if let (Some(vc), Some(out_ptr)) = (vc_opt.as_ref(), out_opt.as_ref()) {
+            emit_block_reduce_single(
+                &mut b,
+                aggs.len() + 1 + i,
+                vc,
+                "u64",
+                "add.u64",
+                8,
+                true,
+                out_ptr,
+            )?;
+        }
+    }
 
     b.emit("ret;")?;
 
@@ -1527,6 +1657,9 @@ pub(crate) struct FusedGroupKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum FusedGroupAgg {
     CountRow,
+    CountCol {
+        out_col: usize,
+    },
     Reduce {
         out_col: usize,
         op: ReduceOp,
@@ -1541,13 +1674,18 @@ pub(crate) enum FusedGroupAgg {
 /// Block size for fused GROUP BY kernels.
 pub(crate) const FUSED_GROUPBY_BLOCK_SIZE: u32 = 256;
 
+#[allow(clippy::too_many_arguments)]
 fn emit_fused_slot_accumulators(
     b: &mut PtxBuilder,
     slot: &str,
+    tid: &str,
     present_bits_ptr: Option<&str>,
     count_ptr: Option<&str>,
     agg_ptrs: &[Option<String>],
+    val_cnt_ptrs: &[Option<String>],
     aggs: &[FusedGroupAgg],
+    agg_valid_deps: &[Vec<usize>],
+    input_validity_ptrs: &[Option<String>],
     store_sources: &[Option<StoredSource>],
     bail_label: &str,
 ) -> BoltResult<()> {
@@ -1638,15 +1776,33 @@ fn emit_fused_slot_accumulators(
     emit_fmt!(b, "and.b32 {}, {}, {};", r_earlier, r_peers, r_lmask)?;
     emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_leader, r_earlier)?;
 
-    // 2. Materialize per-lane initial accumulator states (keeping `src_*` immutable for shuffles).
+    // 2. Materialize per-lane initial accumulator states (keeping `src_*` immutable for shuffles,
+    // and substituting neutral identities on lanes whose aggregate input is SQL NULL).
     let mut warp_accs: Vec<WarpAcc> = Vec::with_capacity(aggs.len());
+    let mut warp_vcnts: Vec<Option<String>> = Vec::with_capacity(aggs.len());
     for (i, agg) in aggs.iter().enumerate() {
+        let deps = agg_valid_deps.get(i).map_or(&[][..], Vec::as_slice);
+        let p_vok_opt = emit_combined_valid_pred(b, deps, input_validity_ptrs, tid)?;
+        if let Some(ref p_vok) = p_vok_opt {
+            let r_vbal = b.alloc.alloc("r");
+            let r_vpeers = b.alloc.alloc("r");
+            let r_vcnt = b.alloc.alloc("r");
+            emit_fmt!(b, "vote.sync.ballot.b32 {}, {}, {};", r_vbal, p_vok, r_act)?;
+            emit_fmt!(b, "and.b32 {}, {}, {};", r_vpeers, r_peers, r_vbal)?;
+            emit_fmt!(b, "popc.b32 {}, {};", r_vcnt, r_vpeers)?;
+            warp_vcnts.push(Some(r_vcnt));
+        } else if matches!(agg, FusedGroupAgg::CountCol { .. }) {
+            warp_vcnts.push(Some(r_peer_cnt.clone()));
+        } else {
+            warp_vcnts.push(None);
+        }
+
         if agg_ptrs[i].is_none() {
             warp_accs.push(WarpAcc::None);
             continue;
         }
         let out_col = match *agg {
-            FusedGroupAgg::CountRow => {
+            FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => {
                 warp_accs.push(WarpAcc::None);
                 continue;
             }
@@ -1659,7 +1815,7 @@ fn emit_fused_slot_accumulators(
         })?;
 
         let wacc = match (*agg, stored) {
-            (FusedGroupAgg::CountRow, _) => WarpAcc::None,
+            (FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. }, _) => WarpAcc::None,
             (
                 FusedGroupAgg::Avg {
                     in_dtype: DataType::Decimal128(_, _),
@@ -1682,6 +1838,15 @@ fn emit_fused_slot_accumulators(
                     &p,
                 ) {
                     b.emit(&line)?;
+                }
+                if let Some(ref pv) = p_vok_opt {
+                    emit_fmt!(
+                        b,
+                        "selp.f64 {}, {}, 0d0000000000000000, {};",
+                        acc_fd,
+                        acc_fd,
+                        pv
+                    )?;
                 }
                 let (src_lo32, src_hi32) = split_b64(b, &acc_fd)?;
                 WarpAcc::F64Add {
@@ -1713,6 +1878,15 @@ fn emit_fused_slot_accumulators(
                         )));
                     }
                 }
+                if let Some(ref pv) = p_vok_opt {
+                    emit_fmt!(
+                        b,
+                        "selp.f64 {}, {}, 0d0000000000000000, {};",
+                        acc_fd,
+                        acc_fd,
+                        pv
+                    )?;
+                }
                 let (src_lo32, src_hi32) = split_b64(b, &acc_fd)?;
                 WarpAcc::F64Add {
                     src_lo32,
@@ -1728,8 +1902,16 @@ fn emit_fused_slot_accumulators(
                 },
                 StoredSource::Pair128(src_lo, src_hi, DataType::Decimal128(_, _)),
             ) => {
-                let lo_n = b.alloc.get(src_lo)?.to_string();
-                let hi_n = b.alloc.get(src_hi)?.to_string();
+                let mut lo_n = b.alloc.get(src_lo)?.to_string();
+                let mut hi_n = b.alloc.get(src_hi)?.to_string();
+                if let Some(ref pv) = p_vok_opt {
+                    let ml = b.alloc.alloc("rl");
+                    let mh = b.alloc.alloc("rl");
+                    emit_fmt!(b, "selp.b64 {}, {}, 0, {};", ml, lo_n, pv)?;
+                    emit_fmt!(b, "selp.b64 {}, {}, 0, {};", mh, hi_n, pv)?;
+                    lo_n = ml;
+                    hi_n = mh;
+                }
                 let (src0_lo32, src0_hi32) = split_b64(b, &lo_n)?;
                 let (src1_lo32, src1_hi32) = split_b64(b, &hi_n)?;
                 let acc_lo = b.alloc.alloc("rl");
@@ -1756,8 +1938,25 @@ fn emit_fused_slot_accumulators(
                 },
                 StoredSource::Pair128(src_lo, src_hi, DataType::Decimal128(_, _)),
             ) => {
-                let lo_n = b.alloc.get(src_lo)?.to_string();
-                let hi_n = b.alloc.get(src_hi)?.to_string();
+                let mut lo_n = b.alloc.get(src_lo)?.to_string();
+                let mut hi_n = b.alloc.get(src_hi)?.to_string();
+                if let Some(ref pv) = p_vok_opt {
+                    let id_lo = b.alloc.alloc("rl");
+                    let id_hi = b.alloc.alloc("rl");
+                    let ml = b.alloc.alloc("rl");
+                    let mh = b.alloc.alloc("rl");
+                    if op == ReduceOp::Min {
+                        emit_fmt!(b, "mov.u64 {}, 0xFFFFFFFFFFFFFFFF;", id_lo)?;
+                        emit_fmt!(b, "mov.u64 {}, 0x7FFFFFFFFFFFFFFF;", id_hi)?;
+                    } else {
+                        emit_fmt!(b, "mov.u64 {}, 0x0000000000000000;", id_lo)?;
+                        emit_fmt!(b, "mov.u64 {}, 0x8000000000000000;", id_hi)?;
+                    }
+                    emit_fmt!(b, "selp.b64 {}, {}, {}, {};", ml, lo_n, id_lo, pv)?;
+                    emit_fmt!(b, "selp.b64 {}, {}, {}, {};", mh, hi_n, id_hi, pv)?;
+                    lo_n = ml;
+                    hi_n = mh;
+                }
                 let (src0_lo32, src0_hi32) = split_b64(b, &lo_n)?;
                 let (src1_lo32, src1_hi32) = split_b64(b, &hi_n)?;
                 let acc_lo = b.alloc.alloc("rl");
@@ -1780,6 +1979,9 @@ fn emit_fused_slot_accumulators(
                     (ReduceOp::Sum, DataType::Int32) => {
                         let acc_rl = b.alloc.alloc("rl");
                         emit_fmt!(b, "cvt.s64.s32 {}, {};", acc_rl, src_phys)?;
+                        if let Some(ref pv) = p_vok_opt {
+                            emit_fmt!(b, "selp.b64 {}, {}, 0, {};", acc_rl, acc_rl, pv)?;
+                        }
                         let (src_lo32, src_hi32) = split_b64(b, &acc_rl)?;
                         WarpAcc::U64Add {
                             src_lo32,
@@ -1788,11 +1990,18 @@ fn emit_fused_slot_accumulators(
                         }
                     }
                     (ReduceOp::Sum, DataType::Int64) => {
-                        let (src_lo32, src_hi32) = split_b64(b, &src_phys)?;
+                        let v_src = if let Some(ref pv) = p_vok_opt {
+                            let m = b.alloc.alloc("rl");
+                            emit_fmt!(b, "selp.b64 {}, {}, 0, {};", m, src_phys, pv)?;
+                            m
+                        } else {
+                            src_phys
+                        };
+                        let (src_lo32, src_hi32) = split_b64(b, &v_src)?;
                         let acc_lo = b.alloc.alloc("rl");
                         let acc_hi = b.alloc.alloc("rl");
-                        emit_fmt!(b, "mov.b64 {}, {};", acc_lo, src_phys)?;
-                        emit_fmt!(b, "shr.s64 {}, {}, 63;", acc_hi, src_phys)?;
+                        emit_fmt!(b, "mov.b64 {}, {};", acc_lo, v_src)?;
+                        emit_fmt!(b, "shr.s64 {}, {}, 63;", acc_hi, v_src)?;
                         WarpAcc::I128Add {
                             src_lo32,
                             src_hi32,
@@ -1803,6 +2012,15 @@ fn emit_fused_slot_accumulators(
                     (ReduceOp::Sum, DataType::Float32) => {
                         let acc_fd = b.alloc.alloc("fd");
                         emit_fmt!(b, "cvt.f64.f32 {}, {};", acc_fd, src_phys)?;
+                        if let Some(ref pv) = p_vok_opt {
+                            emit_fmt!(
+                                b,
+                                "selp.f64 {}, {}, 0d0000000000000000, {};",
+                                acc_fd,
+                                acc_fd,
+                                pv
+                            )?;
+                        }
                         let (src_lo32, src_hi32) = split_b64(b, &acc_fd)?;
                         WarpAcc::F64Add {
                             src_lo32,
@@ -1813,6 +2031,15 @@ fn emit_fused_slot_accumulators(
                     (ReduceOp::Sum, DataType::Float64) => {
                         let acc_fd = b.alloc.alloc("fd");
                         emit_fmt!(b, "mov.f64 {}, {};", acc_fd, src_phys)?;
+                        if let Some(ref pv) = p_vok_opt {
+                            emit_fmt!(
+                                b,
+                                "selp.f64 {}, {}, 0d0000000000000000, {};",
+                                acc_fd,
+                                acc_fd,
+                                pv
+                            )?;
+                        }
                         let (src_lo32, src_hi32) = split_b64(b, &acc_fd)?;
                         WarpAcc::F64Add {
                             src_lo32,
@@ -1823,17 +2050,40 @@ fn emit_fused_slot_accumulators(
                     (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32) => {
                         let src_r = b.alloc.alloc("r");
                         let acc_r = b.alloc.alloc("r");
-                        emit_fmt!(b, "mov.b32 {}, {};", src_r, src_phys)?;
-                        emit_fmt!(b, "mov.b32 {}, {};", acc_r, src_phys)?;
+                        if let Some(ref pv) = p_vok_opt {
+                            let id = if op == ReduceOp::Min {
+                                "2147483647"
+                            } else {
+                                "-2147483648"
+                            };
+                            emit_fmt!(b, "selp.b32 {}, {}, {}, {};", src_r, src_phys, id, pv)?;
+                        } else {
+                            emit_fmt!(b, "mov.b32 {}, {};", src_r, src_phys)?;
+                        }
+                        emit_fmt!(b, "mov.b32 {}, {};", acc_r, src_r)?;
                         WarpAcc::S32MinMax { src_r, acc_r, op }
                     }
                     (
                         ReduceOp::Min | ReduceOp::Max,
                         DataType::Int64 | DataType::Timestamp(_, _),
                     ) => {
-                        let (src_lo32, src_hi32) = split_b64(b, &src_phys)?;
+                        let v_src = if let Some(ref pv) = p_vok_opt {
+                            let id = b.alloc.alloc("rl");
+                            let m = b.alloc.alloc("rl");
+                            let lit = if op == ReduceOp::Min {
+                                "9223372036854775807"
+                            } else {
+                                "-9223372036854775808"
+                            };
+                            emit_fmt!(b, "mov.s64 {}, {};", id, lit)?;
+                            emit_fmt!(b, "selp.b64 {}, {}, {}, {};", m, src_phys, id, pv)?;
+                            m
+                        } else {
+                            src_phys
+                        };
+                        let (src_lo32, src_hi32) = split_b64(b, &v_src)?;
                         let acc_rl = b.alloc.alloc("rl");
-                        emit_fmt!(b, "mov.b64 {}, {};", acc_rl, src_phys)?;
+                        emit_fmt!(b, "mov.b64 {}, {};", acc_rl, v_src)?;
                         WarpAcc::S64MinMax {
                             src_lo32,
                             src_hi32,
@@ -1842,16 +2092,34 @@ fn emit_fused_slot_accumulators(
                         }
                     }
                     (ReduceOp::Min | ReduceOp::Max, DataType::Float32) => {
-                        let src_r = b.alloc.alloc("r");
                         let acc_f = b.alloc.alloc("f");
-                        emit_fmt!(b, "mov.b32 {}, {};", src_r, src_phys)?;
-                        emit_fmt!(b, "mov.f32 {}, {};", acc_f, src_phys)?;
+                        if let Some(ref pv) = p_vok_opt {
+                            let id = if op == ReduceOp::Min {
+                                "0f7fc00000"
+                            } else {
+                                "0fff800000"
+                            };
+                            emit_fmt!(b, "selp.f32 {}, {}, {}, {};", acc_f, src_phys, id, pv)?;
+                        } else {
+                            emit_fmt!(b, "mov.f32 {}, {};", acc_f, src_phys)?;
+                        }
+                        let src_r = b.alloc.alloc("r");
+                        emit_fmt!(b, "mov.b32 {}, {};", src_r, acc_f)?;
                         WarpAcc::F32MinMax { src_r, acc_f, op }
                     }
                     (ReduceOp::Min | ReduceOp::Max, DataType::Float64) => {
-                        let (src_lo32, src_hi32) = split_b64(b, &src_phys)?;
                         let acc_fd = b.alloc.alloc("fd");
-                        emit_fmt!(b, "mov.f64 {}, {};", acc_fd, src_phys)?;
+                        if let Some(ref pv) = p_vok_opt {
+                            let id = if op == ReduceOp::Min {
+                                "0d7ff8000000000000"
+                            } else {
+                                "0dfff0000000000000"
+                            };
+                            emit_fmt!(b, "selp.f64 {}, {}, {}, {};", acc_fd, src_phys, id, pv)?;
+                        } else {
+                            emit_fmt!(b, "mov.f64 {}, {};", acc_fd, src_phys)?;
+                        }
+                        let (src_lo32, src_hi32) = split_b64(b, &acc_fd)?;
                         WarpAcc::F64MinMax {
                             src_lo32,
                             src_hi32,
@@ -2253,7 +2521,23 @@ fn emit_fused_slot_accumulators(
     }
 
     for (i, wacc) in warp_accs.iter().enumerate() {
+        if let Some(ref r_vcnt) = warp_vcnts[i] {
+            let p_vz = b.alloc.alloc("p");
+            emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_vz, r_vcnt)?;
+            emit_fmt!(b, "@{} bra WVC_SKIP_{};", p_vz, i)?;
+            if let Some(vc_ptr) = val_cnt_ptrs.get(i).and_then(|o| o.as_deref()) {
+                let off4 = b.alloc.alloc("rd");
+                let addr = b.alloc.alloc("rd");
+                let dummy = b.alloc.alloc("r");
+                emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", off4, slot)?;
+                emit_fmt!(b, "add.s64 {}, {}, {};", addr, vc_ptr, off4)?;
+                emit_fmt!(b, "atom.global.add.u32 {}, [{}], {};", dummy, addr, r_vcnt)?;
+            }
+        }
         let Some(acc_ptr) = agg_ptrs[i].as_ref() else {
+            if warp_vcnts[i].is_some() {
+                b.emit_label(&format!("WVC_SKIP_{i}"))?;
+            }
             continue;
         };
         match wacc {
@@ -2549,6 +2833,9 @@ fn emit_fused_slot_accumulators(
                 b.emit_label(&format!("DMM_DONE_{i}"))?;
             }
         }
+        if warp_vcnts[i].is_some() {
+            b.emit_label(&format!("WVC_SKIP_{i}"))?;
+        }
     }
     b.emit_label("WCOAL_SKIP")?;
     Ok(())
@@ -2617,6 +2904,20 @@ pub(crate) fn compile_fused_groupby_kernel(
     }
 
     let mut next_param = spec.inputs.len();
+    let input_validity_ptrs = emit_input_validity_ptrs(&mut b, spec, &mut next_param)?;
+    let out_valid_deps = output_nullable_input_deps(spec);
+    let agg_valid_deps: Vec<Vec<usize>> = aggs
+        .iter()
+        .map(|a| match *a {
+            FusedGroupAgg::CountRow => Vec::new(),
+            FusedGroupAgg::CountCol { out_col }
+            | FusedGroupAgg::Reduce { out_col, .. }
+            | FusedGroupAgg::Avg { out_col, .. } => {
+                out_valid_deps.get(out_col).cloned().unwrap_or_default()
+            }
+        })
+        .collect();
+
     let keys_table_ptr = b.alloc.alloc("rd");
     emit_fmt!(
         b,
@@ -2647,9 +2948,10 @@ pub(crate) fn compile_fused_groupby_kernel(
     )?;
     next_param += 1;
 
-    let needs_count = aggs
-        .iter()
-        .any(|a| matches!(a, FusedGroupAgg::CountRow | FusedGroupAgg::Avg { .. }));
+    let needs_count = aggs.iter().enumerate().any(|(i, a)| {
+        matches!(a, FusedGroupAgg::CountRow)
+            || (matches!(a, FusedGroupAgg::Avg { .. }) && agg_valid_deps[i].is_empty())
+    });
     let count_ptr = if needs_count {
         let rd = b.alloc.alloc("rd");
         emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, b.param_name(next_param))?;
@@ -2663,7 +2965,7 @@ pub(crate) fn compile_fused_groupby_kernel(
     let mut agg_ptrs: Vec<Option<String>> = Vec::with_capacity(aggs.len());
     for agg in aggs {
         match agg {
-            FusedGroupAgg::CountRow => agg_ptrs.push(None),
+            FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => agg_ptrs.push(None),
             FusedGroupAgg::Reduce { .. } | FusedGroupAgg::Avg { .. } => {
                 let rd = b.alloc.alloc("rd");
                 emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, b.param_name(next_param))?;
@@ -2671,6 +2973,19 @@ pub(crate) fn compile_fused_groupby_kernel(
                 agg_ptrs.push(Some(rd));
                 next_param += 1;
             }
+        }
+    }
+
+    let mut val_cnt_ptrs: Vec<Option<String>> = Vec::with_capacity(aggs.len());
+    for (i, agg) in aggs.iter().enumerate() {
+        if matches!(agg, FusedGroupAgg::CountCol { .. }) || !agg_valid_deps[i].is_empty() {
+            let rd = b.alloc.alloc("rd");
+            emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, b.param_name(next_param))?;
+            emit_fmt!(b, "cvta.to.global.u64 {}, {};", rd, rd)?;
+            val_cnt_ptrs.push(Some(rd));
+            next_param += 1;
+        } else {
+            val_cnt_ptrs.push(None);
         }
     }
 
@@ -2742,7 +3057,6 @@ pub(crate) fn compile_fused_groupby_kernel(
     emit_fmt!(b, "@{} bra DONE;", p_early)?;
 
     let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
-    let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
     for op in &pred_ops {
         emit_op(
             &mut b,
@@ -2937,10 +3251,14 @@ pub(crate) fn compile_fused_groupby_kernel(
     emit_fused_slot_accumulators(
         &mut b,
         &slot,
+        &tid,
         None,
         count_ptr.as_deref(),
         &agg_ptrs,
+        &val_cnt_ptrs,
         aggs,
+        &agg_valid_deps,
+        &input_validity_ptrs,
         &store_sources,
         "OVERFLOW",
     )?;
@@ -3052,6 +3370,7 @@ pub(crate) fn compile_direct_groupby_kernel(
     }
 
     let mut next_param = spec.inputs.len();
+    let input_validity_ptrs = emit_input_validity_ptrs(&mut b, spec, &mut next_param)?;
     let present_bits_ptr = b.alloc.alloc("rd");
     emit_fmt!(
         b,
@@ -3084,6 +3403,11 @@ pub(crate) fn compile_direct_groupby_kernel(
     for agg in aggs {
         match agg {
             FusedGroupAgg::CountRow => agg_ptrs.push(None),
+            FusedGroupAgg::CountCol { .. } => {
+                return Err(BoltError::Other(
+                    "direct_groupby: CountCol requires hash path".into(),
+                ));
+            }
             FusedGroupAgg::Reduce { .. } | FusedGroupAgg::Avg { .. } => {
                 let rd = b.alloc.alloc("rd");
                 emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, b.param_name(next_param))?;
@@ -3162,7 +3486,7 @@ pub(crate) fn compile_direct_groupby_kernel(
         let mut saccs: Vec<Option<String>> = Vec::with_capacity(aggs.len());
         for (i, agg) in aggs.iter().enumerate() {
             match *agg {
-                FusedGroupAgg::CountRow => saccs.push(None),
+                FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => saccs.push(None),
                 FusedGroupAgg::Avg { .. } => {
                     writeln!(
                         shmem_decls,
@@ -3223,7 +3547,7 @@ pub(crate) fn compile_direct_groupby_kernel(
             };
             let aa = b.alloc.alloc("rd");
             match *agg {
-                FusedGroupAgg::CountRow => {}
+                FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => {}
                 FusedGroupAgg::Avg { .. } => {
                     emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
                     emit_fmt!(b, "st.shared.f64 [{}], 0d0000000000000000;", aa)?;
@@ -3285,7 +3609,6 @@ pub(crate) fn compile_direct_groupby_kernel(
     emit_fmt!(b, "@{} bra {};", p_oob, loop_exit_label)?;
 
     let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
-    let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
     for op in &pred_ops {
         emit_op(
             &mut b,
@@ -3387,7 +3710,7 @@ pub(crate) fn compile_direct_groupby_kernel(
                 continue;
             };
             let out_col = match *agg {
-                FusedGroupAgg::CountRow => continue,
+                FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => continue,
                 FusedGroupAgg::Reduce { out_col, .. } | FusedGroupAgg::Avg { out_col, .. } => {
                     out_col
                 }
@@ -3403,7 +3726,7 @@ pub(crate) fn compile_direct_groupby_kernel(
             let src_phys = b.alloc.get(src_reg)?.to_string();
             let aa = b.alloc.alloc("rd");
             match *agg {
-                FusedGroupAgg::CountRow => {}
+                FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => {}
                 FusedGroupAgg::Avg { in_dtype, .. } => {
                     let f64_val = b.alloc.alloc("fd");
                     match in_dtype {
@@ -3484,13 +3807,19 @@ pub(crate) fn compile_direct_groupby_kernel(
             }
         }
     } else {
+        let empty_deps: Vec<Vec<usize>> = vec![Vec::new(); aggs.len()];
+        let empty_vc: Vec<Option<String>> = vec![None; aggs.len()];
         emit_fused_slot_accumulators(
             &mut b,
             &slot,
+            &tid,
             Some(&present_bits_ptr),
             count_ptr.as_deref(),
             &agg_ptrs,
+            &empty_vc,
             aggs,
+            &empty_deps,
+            &input_validity_ptrs,
             &store_sources,
             "DONE",
         )?;
@@ -3570,7 +3899,7 @@ pub(crate) fn compile_direct_groupby_kernel(
             let saa = b.alloc.alloc("rd");
             let gaa = b.alloc.alloc("rd");
             match *agg {
-                FusedGroupAgg::CountRow => {}
+                FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => {}
                 FusedGroupAgg::Avg { .. } => {
                     let v = b.alloc.alloc("fd");
                     let ign = b.alloc.alloc("fd");
@@ -3687,13 +4016,16 @@ pub(crate) fn compile_direct_groupby_kernel(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_unpack_agg_stores(
     b: &mut PtxBuilder,
     slot: &str,
     dst: &str,
     count_ptr: Option<&str>,
     acc_ptrs: &[Option<String>],
+    val_cnt_ptrs: &[Option<String>],
     out_agg_ptrs: &[String],
+    out_valid_ptrs: &[Option<String>],
     aggs: &[FusedGroupAgg],
 ) -> BoltResult<()> {
     let slot8 = b.alloc.alloc("rd");
@@ -3715,6 +4047,28 @@ fn emit_unpack_agg_stores(
 
     for (i, agg) in aggs.iter().enumerate() {
         let out_ptr = &out_agg_ptrs[i];
+        let vc_u32 = if let Some(vc_ptr) = val_cnt_ptrs.get(i).and_then(|o| o.as_deref()) {
+            let slot4 = b.alloc.alloc("rd");
+            let vaddr = b.alloc.alloc("rd");
+            let vc = b.alloc.alloc("r");
+            emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", slot4, slot)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", vaddr, vc_ptr, slot4)?;
+            emit_fmt!(b, "ld.global.nc.u32 {}, [{}];", vc, vaddr)?;
+            if let Some(ov_ptr) = out_valid_ptrs.get(i).and_then(|o| o.as_deref()) {
+                let doff1 = b.alloc.alloc("rd");
+                let ovaddr = b.alloc.alloc("rd");
+                let p_nz = b.alloc.alloc("p");
+                let vb = b.alloc.alloc("r");
+                emit_fmt!(b, "mul.wide.u32 {}, {}, 1;", doff1, dst)?;
+                emit_fmt!(b, "add.s64 {}, {}, {};", ovaddr, ov_ptr, doff1)?;
+                emit_fmt!(b, "setp.ne.u32 {}, {}, 0;", p_nz, vc)?;
+                emit_fmt!(b, "selp.b32 {}, 1, 0, {};", vb, p_nz)?;
+                emit_fmt!(b, "st.global.u8 [{}], {};", ovaddr, vb)?;
+            }
+            Some(vc)
+        } else {
+            None
+        };
         match *agg {
             FusedGroupAgg::CountRow => {
                 let cv = cnt_u32.as_ref().expect("count_ptr");
@@ -3724,8 +4078,22 @@ fn emit_unpack_agg_stores(
                 emit_fmt!(b, "add.s64 {}, {}, {};", oaddr, out_ptr, dst8)?;
                 emit_fmt!(b, "st.global.u64 [{}], {};", oaddr, c64)?;
             }
+            FusedGroupAgg::CountCol { .. } => {
+                let vc = vc_u32.as_ref().expect("val_cnt_ptr");
+                let c64 = b.alloc.alloc("rl");
+                let oaddr = b.alloc.alloc("rd");
+                emit_fmt!(b, "cvt.u64.u32 {}, {};", c64, vc)?;
+                emit_fmt!(b, "add.s64 {}, {}, {};", oaddr, out_ptr, dst8)?;
+                emit_fmt!(b, "st.global.u64 [{}], {};", oaddr, c64)?;
+            }
             FusedGroupAgg::Avg { in_dtype, .. } => {
-                let cv = cnt_u32.as_ref().expect("count_ptr");
+                let denom_u32 = if let Some(ref vc) = vc_u32 {
+                    let safe = b.alloc.alloc("r");
+                    emit_fmt!(b, "max.u32 {}, {}, 1;", safe, vc)?;
+                    safe
+                } else {
+                    cnt_u32.as_ref().expect("count_ptr").clone()
+                };
                 let aptr = acc_ptrs[i].as_ref().expect("acc_ptr");
                 let saddr = b.alloc.alloc("rd");
                 let oaddr = b.alloc.alloc("rd");
@@ -3734,7 +4102,7 @@ fn emit_unpack_agg_stores(
                 let avg_f = b.alloc.alloc("fd");
                 emit_fmt!(b, "add.s64 {}, {}, {};", saddr, aptr, slot8)?;
                 emit_fmt!(b, "ld.global.nc.f64 {}, [{}];", sum_f, saddr)?;
-                emit_fmt!(b, "cvt.rn.f64.u32 {}, {};", cnt_f, cv)?;
+                emit_fmt!(b, "cvt.rn.f64.u32 {}, {};", cnt_f, denom_u32)?;
                 emit_fmt!(b, "div.rn.f64 {}, {}, {};", avg_f, sum_f, cnt_f)?;
                 if let DataType::Decimal128(_, sc) = in_dtype {
                     if sc != 0 {
@@ -3874,7 +4242,7 @@ pub(crate) fn compile_direct_unpack_kernel(
     let mut acc_ptrs: Vec<Option<String>> = Vec::with_capacity(aggs.len());
     for agg in aggs {
         match agg {
-            FusedGroupAgg::CountRow => acc_ptrs.push(None),
+            FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => acc_ptrs.push(None),
             FusedGroupAgg::Reduce { .. } | FusedGroupAgg::Avg { .. } => {
                 acc_ptrs.push(Some(load_ptr(&mut b, &mut next_param)?));
             }
@@ -4036,13 +4404,16 @@ pub(crate) fn compile_direct_unpack_kernel(
         store_direct_key(&mut b, keys[0].dtype, &slot, &min0_rl, &out_key_ptrs[0])?;
     }
 
+    let empty_opt: Vec<Option<String>> = vec![None; aggs.len()];
     emit_unpack_agg_stores(
         &mut b,
         &slot,
         &dst,
         count_ptr.as_deref(),
         &acc_ptrs,
+        &empty_opt,
         &out_agg_ptrs,
+        &empty_opt,
         aggs,
     )?;
 
@@ -4110,6 +4481,7 @@ pub(crate) fn compile_direct_unpack_kernel(
 pub(crate) fn compile_hash_unpack_kernel(
     keys: &[FusedGroupKey],
     aggs: &[FusedGroupAgg],
+    agg_has_val_cnt: &[bool],
     emit_packed_keys: bool,
     kernel_name: &str,
 ) -> BoltResult<String> {
@@ -4127,9 +4499,10 @@ pub(crate) fn compile_hash_unpack_kernel(
 
     let group_slots_ptr = load_ptr(&mut b, &mut next_param)?;
     let keys_table_ptr = load_ptr(&mut b, &mut next_param)?;
-    let needs_count = aggs
-        .iter()
-        .any(|a| matches!(a, FusedGroupAgg::CountRow | FusedGroupAgg::Avg { .. }));
+    let needs_count = aggs.iter().enumerate().any(|(i, a)| {
+        matches!(a, FusedGroupAgg::CountRow)
+            || (matches!(a, FusedGroupAgg::Avg { .. }) && agg_has_val_cnt.get(i) != Some(&true))
+    });
     let count_ptr = if needs_count {
         Some(load_ptr(&mut b, &mut next_param)?)
     } else {
@@ -4139,10 +4512,19 @@ pub(crate) fn compile_hash_unpack_kernel(
     let mut acc_ptrs: Vec<Option<String>> = Vec::with_capacity(aggs.len());
     for agg in aggs {
         match agg {
-            FusedGroupAgg::CountRow => acc_ptrs.push(None),
+            FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => acc_ptrs.push(None),
             FusedGroupAgg::Reduce { .. } | FusedGroupAgg::Avg { .. } => {
                 acc_ptrs.push(Some(load_ptr(&mut b, &mut next_param)?));
             }
+        }
+    }
+
+    let mut val_cnt_ptrs: Vec<Option<String>> = Vec::with_capacity(aggs.len());
+    for i in 0..aggs.len() {
+        if agg_has_val_cnt.get(i) == Some(&true) {
+            val_cnt_ptrs.push(Some(load_ptr(&mut b, &mut next_param)?));
+        } else {
+            val_cnt_ptrs.push(None);
         }
     }
 
@@ -4160,6 +4542,14 @@ pub(crate) fn compile_hash_unpack_kernel(
     let mut out_agg_ptrs: Vec<String> = Vec::with_capacity(aggs.len());
     for _ in aggs {
         out_agg_ptrs.push(load_ptr(&mut b, &mut next_param)?);
+    }
+    let mut out_valid_ptrs: Vec<Option<String>> = Vec::with_capacity(aggs.len());
+    for (i, agg) in aggs.iter().enumerate() {
+        if agg_has_val_cnt.get(i) == Some(&true) && !matches!(agg, FusedGroupAgg::CountCol { .. }) {
+            out_valid_ptrs.push(Some(load_ptr(&mut b, &mut next_param)?));
+        } else {
+            out_valid_ptrs.push(None);
+        }
     }
 
     let n_groups_param_idx = next_param;
@@ -4256,7 +4646,9 @@ pub(crate) fn compile_hash_unpack_kernel(
         &dst,
         count_ptr.as_deref(),
         &acc_ptrs,
+        &val_cnt_ptrs,
         &out_agg_ptrs,
+        &out_valid_ptrs,
         aggs,
     )?;
 

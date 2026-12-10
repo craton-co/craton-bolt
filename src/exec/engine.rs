@@ -4353,6 +4353,7 @@ impl Engine {
                 // numerically-stable single-pass update; the executors fold
                 // per-group state on the host after the GPU keys kernel
                 // populates the slot table.
+                let mut skip_null_empty_groups = false;
                 let out = match (!aggregate.group_by.is_empty(), pre.is_some()) {
                     (true, true) => {
                         let synthetic = |name: &str| {
@@ -4376,7 +4377,10 @@ impl Engine {
                             Err(_) => None,
                         };
                         match fast {
-                            Some(b) => b,
+                            Some(b) => {
+                                skip_null_empty_groups = true;
+                                b
+                            }
                             None => {
                                 let inputs = pre.as_ref().map_or(&[][..], |p| p.inputs.as_slice());
                                 let batch = self.materialize_table_for_inputs(
@@ -4399,7 +4403,10 @@ impl Engine {
                             Err(_) => None,
                         };
                         match fast {
-                            Some(r) => r?,
+                            Some(r) => {
+                                skip_null_empty_groups = true;
+                                r?
+                            }
                             None => {
                                 let batch = self.materialize_table(table)?;
                                 crate::exec::groupby::execute_groupby(phys, &batch)?
@@ -4466,7 +4473,11 @@ impl Engine {
                         }
                     }
                 };
-                let out = self.null_empty_groups(phys, out)?;
+                let out = if skip_null_empty_groups {
+                    out
+                } else {
+                    self.null_empty_groups(phys, out)?
+                };
                 Ok(QueryHandle::from_record_batch(out))
             }
             // ----- wave-7 dispatch -----

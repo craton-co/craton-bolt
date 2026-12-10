@@ -63,9 +63,12 @@ use crate::jit::agg_kernels::{
 };
 use crate::jit::compile_ptx;
 use crate::jit::ptx_gen::{
-    compile_fused_scalar_agg_kernel, FusedScalarAgg, FUSED_SCALAR_BLOCK_SIZE,
+    compile_fused_scalar_agg_kernel, output_input_dependencies, output_nullable_input_deps,
+    FusedScalarAgg, FUSED_SCALAR_BLOCK_SIZE,
 };
-use crate::plan::logical_plan::{AggregateExpr, DataType, Expr, Field, Literal, Schema, TimeUnit};
+use crate::plan::logical_plan::{
+    AggregateExpr, BinaryOp, DataType, Expr, Field, Literal, Schema, TimeUnit,
+};
 use crate::plan::physical_plan::{AggregateSpec, ColumnIO, KernelSpec, Op, PhysicalPlan, Reg};
 
 /// PTX entry-point name for the pre-projection kernel.
@@ -195,17 +198,204 @@ pub fn execute_aggregate_with_pre(
 /// — the rewriter-emitted `__idx_<col>` dictionary-index columns, which live
 /// in the engine's dictionary registry — to its `(dtype, device pointer)`.
 /// The pointer must stay valid for the duration of this call.
-/// Fold `Op::IsNullCheck` instructions to boolean constants when every
-/// referenced input slot is proven null-free on the device (`null_count == 0`).
-/// Returns `None` if `spec` carries output validity or checks validity of an
-/// input slot that is not proven null-free.
-pub(crate) fn fold_null_free_is_null_checks(
-    spec: &KernelSpec,
-    null_free_inputs: &[bool],
-) -> Option<KernelSpec> {
-    if spec.output_has_validity.iter().any(|&v| v) {
-        return None;
+/// Resolved device pointers and rewritten [`KernelSpec`] for fused resident
+/// scalar / `GROUP BY` kernels when columns may carry validity bitmaps.
+pub(crate) struct ResolvedFusedInputs {
+    pub spec: KernelSpec,
+    pub input_ptrs: Vec<CUdeviceptr>,
+    pub validity_ptrs: Vec<CUdeviceptr>,
+    pub input_is_nullable: Vec<bool>,
+    pub _owned_validity_bufs: Vec<GpuVec<u8>>,
+}
+
+/// Returns `true` if any `Store` / `Store128` output transitively reaches a
+/// non-strict op (`Select`/`Select128` for `CASE`/`COALESCE`, `IsNullCheck`,
+/// `Const(Null)`, or boolean `AND`/`OR`) whose output validity is not simply
+/// the conjunction of its referenced input validities.
+fn store_ops_have_non_strict_nulls(spec: &KernelSpec) -> bool {
+    let mut needed = std::collections::HashSet::<u32>::new();
+    for op in &spec.ops {
+        match *op {
+            Op::Store { src, .. } => {
+                needed.insert(src.id());
+            }
+            Op::Store128 { src_lo, src_hi, .. } => {
+                needed.insert(src_lo.id());
+                needed.insert(src_hi.id());
+            }
+            _ => {}
+        }
     }
+    for op in spec.ops.iter().rev() {
+        let used = match *op {
+            Op::LoadColumn { dst, .. }
+            | Op::Const { dst, .. }
+            | Op::Cast { dst, .. }
+            | Op::Binary { dst, .. }
+            | Op::IsNullCheck { dst, .. }
+            | Op::Select { dst, .. }
+            | Op::Not { dst, .. }
+            | Op::Cmp128 { dst, .. }
+            | Op::NarrowI128ToInt { dst, .. }
+            | Op::I128ToF64 { dst, .. } => needed.contains(&dst.id()),
+            Op::LoadColumn128 { dst_lo, dst_hi, .. }
+            | Op::Const128 { dst_lo, dst_hi, .. }
+            | Op::Add128 { dst_lo, dst_hi, .. }
+            | Op::Sub128 { dst_lo, dst_hi, .. }
+            | Op::Mul128 { dst_lo, dst_hi, .. }
+            | Op::WidenToI128 { dst_lo, dst_hi, .. }
+            | Op::Div128 { dst_lo, dst_hi, .. }
+            | Op::F64ToI128 { dst_lo, dst_hi, .. }
+            | Op::Select128 { dst_lo, dst_hi, .. } => {
+                needed.contains(&dst_lo.id()) || needed.contains(&dst_hi.id())
+            }
+            Op::Store { .. } | Op::Store128 { .. } => false,
+        };
+        if !used {
+            continue;
+        }
+        match *op {
+            Op::Select { .. }
+            | Op::Select128 { .. }
+            | Op::IsNullCheck { .. }
+            | Op::Const {
+                lit: Literal::Null, ..
+            }
+            | Op::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                ..
+            } => return true,
+            Op::LoadColumn { .. }
+            | Op::Const { .. }
+            | Op::LoadColumn128 { .. }
+            | Op::Const128 { .. }
+            | Op::Store { .. }
+            | Op::Store128 { .. } => {}
+            Op::Cast { src, .. }
+            | Op::Not { src, .. }
+            | Op::WidenToI128 { src, .. }
+            | Op::F64ToI128 { src, .. } => {
+                needed.insert(src.id());
+            }
+            Op::Binary { lhs, rhs, .. } => {
+                needed.insert(lhs.id());
+                needed.insert(rhs.id());
+            }
+            Op::Add128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Sub128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Mul128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Div128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Cmp128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            } => {
+                needed.insert(a_lo.id());
+                needed.insert(a_hi.id());
+                needed.insert(b_lo.id());
+                needed.insert(b_hi.id());
+            }
+            Op::NarrowI128ToInt { src_lo, src_hi, .. } | Op::I128ToF64 { src_lo, src_hi, .. } => {
+                needed.insert(src_lo.id());
+                needed.insert(src_hi.id());
+            }
+        }
+    }
+    false
+}
+
+/// Resolve resident input value & validity pointers, unpacking packed `Decimal128`
+/// bitmaps on-GPU when needed, folding `Op::IsNullCheck` on null-free columns to
+/// constants, and wiring `input_has_validity` for genuinely nullable columns.
+pub(crate) fn resolve_fused_resident_inputs(
+    spec: &KernelSpec,
+    resident: &GpuTable,
+    synthetic: &dyn Fn(&str) -> Option<(DataType, CUdeviceptr)>,
+    stream: &CudaStream,
+) -> BoltResult<Option<ResolvedFusedInputs>> {
+    if spec.output_has_validity.iter().any(|&v| v) {
+        return Ok(None);
+    }
+    let n_in = spec.inputs.len();
+    let mut input_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(n_in);
+    let mut raw_vptrs: Vec<Option<CUdeviceptr>> = Vec::with_capacity(n_in);
+    let mut proven_null_free: Vec<bool> = Vec::with_capacity(n_in);
+    let mut owned_validity_bufs: Vec<GpuVec<u8>> = Vec::new();
+
+    for io in &spec.inputs {
+        let Some(col) = resident.columns.iter().find(|c| c.name == io.name) else {
+            match synthetic(&io.name) {
+                Some((dtype, ptr)) if dtype == io.dtype => {
+                    input_ptrs.push(ptr);
+                    raw_vptrs.push(None);
+                    proven_null_free.push(false);
+                    continue;
+                }
+                _ => return Ok(None),
+            }
+        };
+        if col.dtype != io.dtype {
+            return Ok(None);
+        }
+        let vptr = match &col.data {
+            GpuColumnData::I32 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            GpuColumnData::I64 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            GpuColumnData::F32 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            GpuColumnData::F64 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            GpuColumnData::Bool(_) => None,
+            GpuColumnData::BoolNullable { validity, .. } => Some(validity.device_ptr()),
+            GpuColumnData::Decimal128 { valid_mask, .. } => match valid_mask {
+                Some(packed) => {
+                    let unpacked = crate::exec::groupby_with_pre::unpack_packed_validity_on_gpu(
+                        packed,
+                        resident.n_rows,
+                        stream,
+                    )?;
+                    let p = unpacked.device_ptr();
+                    owned_validity_bufs.push(unpacked);
+                    Some(p)
+                }
+                None => None,
+            },
+            _ => return Ok(None),
+        };
+        input_ptrs.push(col.data.device_ptr());
+        proven_null_free.push(vptr.is_none());
+        raw_vptrs.push(vptr);
+    }
+
+    let input_is_nullable: Vec<bool> = raw_vptrs.iter().map(|v| v.is_some()).collect();
+    if input_is_nullable.iter().any(|&b| b) && store_ops_have_non_strict_nulls(spec) {
+        return Ok(None);
+    }
+
+    let mut needed_validity = vec![false; n_in];
     let mut ops = Vec::with_capacity(spec.ops.len());
     for op in &spec.ops {
         match op {
@@ -214,23 +404,54 @@ pub(crate) fn fold_null_free_is_null_checks(
                 validity_input,
                 want_null,
             } => {
-                if null_free_inputs.get(*validity_input).copied() != Some(true) {
-                    return None;
+                if proven_null_free.get(*validity_input) == Some(&true) {
+                    ops.push(Op::Const {
+                        dst: *dst,
+                        lit: Literal::Bool(!*want_null),
+                    });
+                } else if raw_vptrs.get(*validity_input).and_then(|o| *o).is_some() {
+                    needed_validity[*validity_input] = true;
+                    ops.push(op.clone());
+                } else {
+                    return Ok(None);
                 }
-                ops.push(Op::Const {
-                    dst: *dst,
-                    lit: Literal::Bool(!*want_null),
-                });
             }
             other => ops.push(other.clone()),
         }
     }
-    Some(KernelSpec {
+
+    let mut rewritten = KernelSpec {
         ops,
-        input_has_validity: vec![false; spec.inputs.len()],
+        input_has_validity: vec![false; n_in],
         output_has_validity: vec![false; spec.outputs.len()],
         ..spec.clone()
-    })
+    };
+    for deps in output_input_dependencies(&rewritten) {
+        for c in deps {
+            if input_is_nullable.get(c) == Some(&true) {
+                needed_validity[c] = true;
+            }
+        }
+    }
+    rewritten.input_has_validity = needed_validity.clone();
+
+    let mut validity_ptrs = Vec::new();
+    for (i, &need) in needed_validity.iter().enumerate() {
+        if need {
+            let Some(vp) = raw_vptrs[i] else {
+                return Ok(None);
+            };
+            validity_ptrs.push(vp);
+        }
+    }
+
+    Ok(Some(ResolvedFusedInputs {
+        spec: rewritten,
+        input_ptrs,
+        validity_ptrs,
+        input_is_nullable,
+        _owned_validity_bufs: owned_validity_bufs,
+    }))
 }
 
 #[inline]
@@ -379,49 +600,23 @@ pub fn try_execute_resident(
         return Ok(None);
     };
 
-    // -- (1) Resolve resident input device pointers. Bail to the host path on
-    //        actual NULLs, a missing column, or an unsupported dtype.
-    let mut input_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(pre_spec.inputs.len());
-    let mut null_free_inputs: Vec<bool> = Vec::with_capacity(pre_spec.inputs.len());
-    for io in &pre_spec.inputs {
-        let Some(col) = resident.columns.iter().find(|c| c.name == io.name) else {
-            match synthetic(&io.name) {
-                Some((dtype, ptr)) if dtype == io.dtype => {
-                    input_ptrs.push(ptr);
-                    null_free_inputs.push(false);
-                    continue;
-                }
-                _ => return Ok(None),
-            }
-        };
-        if col.dtype != io.dtype {
-            return Ok(None);
-        }
-        if col.data.validity_ptr().is_some() {
-            return Ok(None);
-        }
-        match &col.data {
-            GpuColumnData::I32 { .. }
-            | GpuColumnData::I64 { .. }
-            | GpuColumnData::F32 { .. }
-            | GpuColumnData::F64 { .. }
-            | GpuColumnData::Bool(_)
-            | GpuColumnData::Decimal128 { .. } => {}
-            _ => return Ok(None),
-        }
-        input_ptrs.push(col.data.device_ptr());
-        null_free_inputs.push(true);
-    }
-
-    let Some(pre_spec_no_val) = fold_null_free_is_null_checks(pre_spec, &null_free_inputs) else {
+    // -- (1) Resolve resident input value & validity pointers on device.
+    let stream = CudaStream::null();
+    let Some(resolved) = resolve_fused_resident_inputs(pre_spec, resident, synthetic, &stream)?
+    else {
         return Ok(None);
     };
+    let pre_spec_rewritten = &resolved.spec;
+    let out_valid_deps = output_nullable_input_deps(pre_spec_rewritten);
 
     // -- (2) Pre-resolve every aggregate BEFORE compiling/launching, so a
     //        fallback costs nothing. Supports SUM/MIN/MAX/COUNT/AVG.
     let out_ordinal = |expr: &Expr| -> Option<usize> {
         let name = expr_agg::try_bare_column(expr)?;
-        pre_spec.outputs.iter().position(|o| o.name == name)
+        pre_spec_rewritten
+            .outputs
+            .iter()
+            .position(|o| o.name == name)
     };
     if aggregate.output_schema.fields.len() != aggregate.aggregates.len() {
         return Ok(None);
@@ -434,7 +629,7 @@ pub fn try_execute_resident(
                 let Some(idx) = out_ordinal(e) else {
                     return Ok(None);
                 };
-                let in_dtype = pre_spec.outputs[idx].dtype;
+                let in_dtype = pre_spec_rewritten.outputs[idx].dtype;
                 let op = ReduceOp::from_agg(agg)?;
                 let supported = match (op, in_dtype, out_dtype) {
                     (ReduceOp::Sum, DataType::Int32 | DataType::Int64, DataType::Int64)
@@ -482,7 +677,7 @@ pub fn try_execute_resident(
                 let Some(idx) = out_ordinal(e) else {
                     return Ok(None);
                 };
-                let in_dtype = pre_spec.outputs[idx].dtype;
+                let in_dtype = pre_spec_rewritten.outputs[idx].dtype;
                 if out_dtype != DataType::Float64
                     || !matches!(
                         in_dtype,
@@ -502,11 +697,17 @@ pub fn try_execute_resident(
                 }
             }
             AggregateExpr::Count(e) => {
-                let counts_rows = matches!(e, Expr::Literal(l) if !matches!(l, Literal::Null));
-                if !counts_rows && out_ordinal(e).is_none() {
+                if matches!(e, Expr::Literal(l) if !matches!(l, Literal::Null)) {
+                    FusedScalarAgg::Count
+                } else if let Some(idx) = out_ordinal(e) {
+                    if out_valid_deps.get(idx).is_some_and(|d| !d.is_empty()) {
+                        FusedScalarAgg::CountCol { out_col: idx }
+                    } else {
+                        FusedScalarAgg::Count
+                    }
+                } else {
                     return Ok(None);
                 }
-                FusedScalarAgg::Count
             }
             _ => return Ok(None),
         };
@@ -518,15 +719,14 @@ pub fn try_execute_resident(
     let module = module_cache::get_or_build_module(
         module_path!(),
         format!(
-            "fused_scalar_v2:{}:{:?}:{:?}",
-            FUSED_SCALAR_ENTRY, pre_spec_no_val, plans
+            "fused_scalar_v3:{}:{:?}:{:?}",
+            FUSED_SCALAR_ENTRY, pre_spec_rewritten, plans
         ),
         None,
-        || compile_fused_scalar_agg_kernel(&pre_spec_no_val, &plans, FUSED_SCALAR_ENTRY),
+        || compile_fused_scalar_agg_kernel(pre_spec_rewritten, &plans, FUSED_SCALAR_ENTRY),
     )?;
     let function = module.function(FUSED_SCALAR_ENTRY)?;
 
-    let stream = CudaStream::null();
     let grid_x = crate::exec::launch::grid_x_for(n_rows_u32, FUSED_SCALAR_BLOCK_SIZE).min(1024);
     let n_blocks = grid_x as usize;
 
@@ -545,7 +745,7 @@ pub fn try_execute_resident(
     let mut partial_slots: Vec<PartialSlot> = Vec::with_capacity(plans.len());
     for fa in &plans {
         let slot = match *fa {
-            FusedScalarAgg::Count => PartialSlot::None,
+            FusedScalarAgg::Count | FusedScalarAgg::CountCol { .. } => PartialSlot::None,
             FusedScalarAgg::Avg { .. } => {
                 let off = u64_cursor;
                 u64_cursor += n_blocks;
@@ -607,11 +807,34 @@ pub fn try_execute_resident(
         partial_slots.push(slot);
     }
 
+    let mut val_cnt_slots: Vec<Option<usize>> = Vec::with_capacity(plans.len());
+    for fa in &plans {
+        let needs_vc = match *fa {
+            FusedScalarAgg::Count => false,
+            FusedScalarAgg::CountCol { .. } => true,
+            FusedScalarAgg::Reduce { out_col, .. } | FusedScalarAgg::Avg { out_col, .. } => {
+                out_valid_deps
+                    .get(out_col)
+                    .is_some_and(|deps| !deps.is_empty())
+            }
+        };
+        if needs_vc {
+            let off = u64_cursor;
+            u64_cursor += n_blocks;
+            val_cnt_slots.push(Some(off));
+        } else {
+            val_cnt_slots.push(None);
+        }
+    }
+
     let scratch = GpuVec::<u64>::uninit(u64_cursor)?;
     let base_ptr = scratch.device_ptr();
 
-    let mut device_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(input_ptrs.len() + 1 + plans.len());
-    device_ptrs.extend_from_slice(&input_ptrs);
+    let mut device_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(
+        resolved.input_ptrs.len() + resolved.validity_ptrs.len() + 1 + plans.len() * 2,
+    );
+    device_ptrs.extend_from_slice(&resolved.input_ptrs);
+    device_ptrs.extend_from_slice(&resolved.validity_ptrs);
     device_ptrs.push(base_ptr);
     for slot in &partial_slots {
         let off = match *slot {
@@ -624,6 +847,11 @@ pub fn try_execute_resident(
             | PartialSlot::Sum192(o) => o,
         };
         device_ptrs.push(base_ptr + (off * 8) as u64);
+    }
+    for vc_slot in &val_cnt_slots {
+        if let Some(off) = *vc_slot {
+            device_ptrs.push(base_ptr + (off * 8) as u64);
+        }
     }
     let mut kernel_params: Vec<*mut c_void> = Vec::with_capacity(device_ptrs.len() + 1);
     for p in device_ptrs.iter_mut() {
@@ -654,6 +882,7 @@ pub fn try_execute_resident(
     drop(kernel_params);
     drop(device_ptrs);
     drop(scratch);
+    drop(resolved);
 
     let raw_all = pinned.as_slice();
     let survivors: u64 = raw_all[..n_blocks].iter().copied().sum();
@@ -663,9 +892,15 @@ pub fn try_execute_resident(
     for (i, fa) in plans.iter().enumerate() {
         let out_field = &aggregate.output_schema.fields[i];
         let out_dtype = out_field.dtype;
+        let eff_cnt: u64 = match val_cnt_slots[i] {
+            Some(off) => raw_all[off..off + n_blocks].iter().copied().sum(),
+            None => survivors,
+        };
         let array = match *fa {
-            FusedScalarAgg::Count => scalar_to_array(Scalar::I64(survivors as i64), out_dtype)?,
-            _ if out_field.nullable && survivors == 0 => null_scalar_array(out_dtype)?,
+            FusedScalarAgg::Count | FusedScalarAgg::CountCol { .. } => {
+                scalar_to_array(Scalar::I64(eff_cnt as i64), out_dtype)?
+            }
+            _ if out_field.nullable && eff_cnt == 0 => null_scalar_array(out_dtype)?,
             FusedScalarAgg::Avg { in_dtype, .. } => {
                 let PartialSlot::F64(off) = partial_slots[i] else {
                     unreachable!();
@@ -675,10 +910,10 @@ pub fn try_execute_resident(
                 if let DataType::Decimal128(_, s) = in_dtype {
                     sum /= 10f64.powi(s as i32);
                 }
-                let val = if survivors == 0 {
+                let val = if eff_cnt == 0 {
                     0.0
                 } else {
-                    sum / (survivors as f64)
+                    sum / (eff_cnt as f64)
                 };
                 scalar_to_array(Scalar::F64(val), out_dtype)?
             }

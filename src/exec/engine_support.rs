@@ -868,12 +868,23 @@ impl crate::exec::engine::Engine {
         if targets.is_empty() || out.num_columns() != n_keys + aggregate.aggregates.len() {
             return Ok(out);
         }
-        // Only when the inputs hold NULLs at all.
-        let batch = self.materialize_table(table)?;
+        // Only when the inputs hold NULLs at all (check resident GpuTable first so GPU-resident
+        // tables are never downloaded to host RAM just to inspect null counts).
         let inputs: Vec<&str> = match pre {
             Some(p) => p.inputs.iter().map(|c| c.name.as_str()).collect(),
             None => aggregate.inputs.iter().map(|c| c.name.as_str()).collect(),
         };
+        if let Some(Some(gt)) = self.gpu_tables.borrow().get(table) {
+            if inputs.iter().all(|&n| {
+                gt.columns
+                    .iter()
+                    .find(|c| c.name == n)
+                    .is_some_and(|c| c.data.validity_ptr().is_none())
+            }) {
+                return Ok(out);
+            }
+        }
+        let batch = self.materialize_table(table)?;
         if !inputs
             .iter()
             .any(|n| batch.column_by_name(n).is_some_and(|c| c.null_count() > 0))
