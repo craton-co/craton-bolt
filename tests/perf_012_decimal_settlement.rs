@@ -641,3 +641,153 @@ fn decimal64_narrow_storage_for_precision_le_18() {
         exp_g0_d38
     );
 }
+
+#[test]
+#[ignore = "gpu: verifies resident multi-aggregate scalar execution packs heterogeneous partials into one buffer + one pinned D2H"]
+fn resident_scalar_multi_agg_packs_into_single_pinned_transfer() {
+    use arrow_array::{
+        ArrayRef, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
+    };
+    use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+    use craton_bolt::{pool_stats, Engine};
+    use std::sync::Arc;
+
+    let mut engine = Engine::new().unwrap();
+    // 131_072 rows -> 512 blocks: heterogeneous widths (4B, 8B, 16B, 24B per block) would
+    // hit 4 distinct pool size classes if allocated separately instead of packed into 1 buffer.
+    let n = 131_072usize;
+    let i32s: Vec<i32> = (0..n).map(|i| (i % 1000) as i32 - 400).collect();
+    let i64s: Vec<i64> = (0..n).map(|i| (i as i64) * 3 - 50_000).collect();
+    let f32s: Vec<f32> = (0..n).map(|i| (i % 250) as f32 * 0.5).collect();
+    let decs: Vec<i128> = (0..n).map(|i| ((i % 500) as i128) * 100 + 1).collect();
+
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a32", ArrowDataType::Int32, false),
+            ArrowField::new("a64", ArrowDataType::Int64, false),
+            ArrowField::new("f32", ArrowDataType::Float32, false),
+            ArrowField::new("dec", ArrowDataType::Decimal128(10, 2), false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(i32s.clone())) as ArrayRef,
+            Arc::new(Int64Array::from(i64s.clone())) as ArrayRef,
+            Arc::new(Float32Array::from(f32s.clone())) as ArrayRef,
+            Arc::new(
+                Decimal128Array::from(decs.clone())
+                    .with_precision_and_scale(10, 2)
+                    .unwrap(),
+            ) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("multi_sc", batch).unwrap();
+    // Warm resident GpuTable upload first so `pool_stats()` measures only query-time scratch allocs.
+    let _ = engine.sql("SELECT COUNT(*) FROM multi_sc").unwrap();
+
+    let b_before = pool_stats().bucket_count;
+    let res = engine
+        .sql(
+            "SELECT COUNT(*), MIN(a32), MAX(a64), MIN(f32), SUM(a64), SUM(dec), MIN(dec), MAX(dec), AVG(dec) \
+             FROM multi_sc WHERE a32 >= 0",
+        )
+        .unwrap()
+        .into_record_batch();
+    let b_after = pool_stats().bucket_count;
+    assert!(
+        b_after.saturating_sub(b_before) <= 1,
+        "expected single packed scratch buffer (<=1 new pool bucket), saw {b_before} -> {b_after}"
+    );
+
+    let mut exp_cnt = 0i64;
+    let mut exp_min32 = i32::MAX;
+    let mut exp_max64 = i64::MIN;
+    let mut exp_minf32 = f32::INFINITY;
+    let mut exp_sum64 = 0i64;
+    let mut exp_sumdec = 0i128;
+    let mut exp_mindec = i128::MAX;
+    let mut exp_maxdec = i128::MIN;
+    for i in 0..n {
+        if i32s[i] >= 0 {
+            exp_cnt += 1;
+            exp_min32 = exp_min32.min(i32s[i]);
+            exp_max64 = exp_max64.max(i64s[i]);
+            exp_minf32 = exp_minf32.min(f32s[i]);
+            exp_sum64 += i64s[i];
+            exp_sumdec += decs[i];
+            exp_mindec = exp_mindec.min(decs[i]);
+            exp_maxdec = exp_maxdec.max(decs[i]);
+        }
+    }
+    assert_eq!(
+        res.column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        exp_cnt
+    );
+    assert_eq!(
+        res.column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(0),
+        exp_min32
+    );
+    assert_eq!(
+        res.column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        exp_max64
+    );
+    assert_eq!(
+        res.column(3)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap()
+            .value(0),
+        exp_minf32
+    );
+    assert_eq!(
+        res.column(4)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        exp_sum64
+    );
+    assert_eq!(
+        res.column(5)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        exp_sumdec
+    );
+    assert_eq!(
+        res.column(6)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        exp_mindec
+    );
+    assert_eq!(
+        res.column(7)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        exp_maxdec
+    );
+    let got_avg = res
+        .column(8)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0);
+    let want_avg = (exp_sumdec as f64 / 100.0) / (exp_cnt as f64);
+    assert!((got_avg - want_avg).abs() < 1e-6, "{got_avg} vs {want_avg}");
+}
