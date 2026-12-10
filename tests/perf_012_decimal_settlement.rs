@@ -1082,3 +1082,363 @@ fn warp_coalesced_groupby_matches_exact_across_all_agg_types() {
         skew0_sumd10
     );
 }
+
+#[test]
+#[ignore = "gpu: verifies fused resident scalar and GROUP BY kernels execute columns with real NULLs on device"]
+fn resident_fused_kernels_execute_nullable_columns_on_device() {
+    use arrow_array::{
+        Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int32Array, Int64Array,
+        RecordBatch,
+    };
+    use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+    use craton_bolt::exec::gpu_table::GpuTable;
+    use craton_bolt::metrics::{metrics, Counter};
+    use craton_bolt::plan::physical_plan::populate_input_validity;
+    use craton_bolt::Engine;
+    use std::sync::Arc;
+
+    let mut engine = Engine::new().unwrap();
+    let n = 512usize;
+
+    // 4 groups:
+    // - k = 0: mixed valid + NULLs
+    // - k = 1: valid f64::NAN + NULLs (tests non-null NaN vs SQL NULL distinction)
+    // - k = 2: ALL value columns are NULL (tests all-NULL group -> SQL NULL while COUNT(*) > 0, COUNT(col) == 0)
+    // - k = 3: all non-null values
+    let keys: Vec<i32> = (0..n).map(|i| (i % 4) as i32).collect();
+    let vi32: Vec<Option<i32>> = (0..n)
+        .map(|i| match i % 4 {
+            2 => None,
+            0 if i % 8 == 0 => None,
+            _ => Some((i as i32) * 2 - 100),
+        })
+        .collect();
+    let vi64: Vec<Option<i64>> = (0..n)
+        .map(|i| match i % 4 {
+            2 => None,
+            0 if i % 12 == 0 => None,
+            _ => Some((i as i64 - 200) * 10_000),
+        })
+        .collect();
+    let vf64: Vec<Option<f64>> = (0..n)
+        .map(|i| match i % 4 {
+            2 => None,
+            1 => {
+                if i % 8 == 1 {
+                    Some(f64::NAN)
+                } else {
+                    None
+                }
+            }
+            0 if i % 16 == 0 => None,
+            _ => Some(i as f64 * 1.5),
+        })
+        .collect();
+    let dec10: Vec<Option<i128>> = (0..n)
+        .map(|i| match i % 4 {
+            2 => None,
+            0 if i % 8 == 4 => None,
+            _ => Some((i as i128 - 256) * 1250),
+        })
+        .collect();
+    let dec38: Vec<Option<i128>> = (0..n)
+        .map(|i| match i % 4 {
+            2 => None,
+            0 if i % 8 == 4 => None,
+            _ => Some(((i as i128) - 256) * (1_i128 << 65) + 7),
+        })
+        .collect();
+    let flag: Vec<Option<bool>> = (0..n)
+        .map(|i| if i % 9 == 0 { None } else { Some(i % 5 != 0) })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("k", ArrowDataType::Int32, false),
+            ArrowField::new("vi32", ArrowDataType::Int32, true),
+            ArrowField::new("vi64", ArrowDataType::Int64, true),
+            ArrowField::new("vf64", ArrowDataType::Float64, true),
+            ArrowField::new("dec10", ArrowDataType::Decimal128(10, 4), true),
+            ArrowField::new("dec38", ArrowDataType::Decimal128(38, 4), true),
+            ArrowField::new("flag", ArrowDataType::Boolean, true),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(keys.clone())) as ArrayRef,
+            Arc::new(Int32Array::from(vi32.clone())) as ArrayRef,
+            Arc::new(Int64Array::from(vi64.clone())) as ArrayRef,
+            Arc::new(Float64Array::from(vf64.clone())) as ArrayRef,
+            Arc::new(
+                Decimal128Array::from(dec10.clone())
+                    .with_precision_and_scale(10, 4)
+                    .unwrap(),
+            ) as ArrayRef,
+            Arc::new(
+                Decimal128Array::from(dec38.clone())
+                    .with_precision_and_scale(38, 4)
+                    .unwrap(),
+            ) as ArrayRef,
+            Arc::new(BooleanArray::from(flag.clone())) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    let gpu_table = GpuTable::from_record_batch(&batch).unwrap();
+    engine.register_table("null_res_t", batch).unwrap();
+    // Warm resident table upload before checking DevicePipelines deltas.
+    let _ = engine.sql("SELECT COUNT(*) FROM null_res_t").unwrap();
+
+    let provider = MemTableProvider::new().with_table(
+        "null_res_t",
+        Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("vi32", DataType::Int32, true),
+            Field::new("vi64", DataType::Int64, true),
+            Field::new("vf64", DataType::Float64, true),
+            Field::new("dec10", DataType::Decimal128(10, 4), true),
+            Field::new("dec38", DataType::Decimal128(38, 4), true),
+            Field::new("flag", DataType::Bool, true),
+        ]),
+    );
+    let compile_phys = |sql: &str| {
+        let logical =
+            run_to_fixpoint(&default_passes(), parse_sql(sql, &provider).unwrap()).unwrap();
+        let mut phys = lower_physical(&logical).unwrap();
+        populate_input_validity(&mut phys, &provider);
+        phys
+    };
+
+    // 1. Filtered resident scalar aggregate with nullable WHERE + nullable arithmetic + Decimal128.
+    let phys_sc = compile_phys(
+        "SELECT COUNT(*), COUNT(vi64), SUM(vi64 + CAST(vi32 AS BIGINT)), \
+         SUM(dec10), MIN(dec38), MAX(dec38), AVG(dec10) \
+         FROM null_res_t WHERE flag IS NOT NULL AND vi32 > -50",
+    );
+    let sc_res =
+        craton_bolt::exec::agg_with_pre::try_execute_resident(&phys_sc, &gpu_table, &|_| None)
+            .unwrap()
+            .expect("nullable scalar aggregate with WHERE must run on resident GPU fast path");
+    let surv_idxs: Vec<usize> = (0..n)
+        .filter(|&i| flag[i].is_some() && vi32[i].is_some_and(|v| v > -50))
+        .collect();
+    assert_eq!(
+        sc_res
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        surv_idxs.len() as i64
+    );
+    let exp_cnt_vi64 = surv_idxs.iter().filter(|&&i| vi64[i].is_some()).count() as i64;
+    assert_eq!(
+        sc_res
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        exp_cnt_vi64
+    );
+    let exp_sum_expr: i64 = surv_idxs
+        .iter()
+        .filter_map(|&i| Some(vi64[i]? + vi32[i]? as i64))
+        .sum();
+    assert_eq!(
+        sc_res
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        exp_sum_expr
+    );
+    let exp_sum_d10: i128 = surv_idxs.iter().filter_map(|&i| dec10[i]).sum();
+    let cnt_d10 = surv_idxs.iter().filter(|&&i| dec10[i].is_some()).count();
+    assert_eq!(
+        sc_res
+            .column(3)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        exp_sum_d10
+    );
+    let got_avg_d10 = sc_res
+        .column(6)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0);
+    let want_avg_d10 = (exp_sum_d10 as f64 / 10_000.0) / (cnt_d10 as f64);
+    assert!((got_avg_d10 - want_avg_d10).abs() < 1e-6);
+
+    // 2. All-NULL surviving rows (`k = 2`) must yield SQL NULL for SUM/MIN/MAX/AVG and 0 for COUNT(col).
+    let phys_all_null = compile_phys(
+        "SELECT COUNT(*), COUNT(dec10), SUM(vi64), MIN(vf64), SUM(dec10), MAX(dec38), AVG(dec10) \
+         FROM null_res_t WHERE k = 2",
+    );
+    let an_res =
+        craton_bolt::exec::agg_with_pre::try_execute_resident(&phys_all_null, &gpu_table, &|_| {
+            None
+        })
+        .unwrap()
+        .expect("all-null scalar aggregate must run on resident GPU fast path");
+    assert_eq!(
+        an_res
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        (n / 4) as i64
+    );
+    assert_eq!(
+        an_res
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        0
+    );
+    for col_i in 2..=6 {
+        assert!(
+            an_res.column(col_i).is_null(0),
+            "expected SQL NULL for col {col_i}"
+        );
+    }
+
+    // 3. Bare scalar aggregate (`pre = None`) with nullable Decimal128.
+    let bare_res = engine
+        .sql("SELECT COUNT(*), COUNT(dec10), SUM(dec10) FROM null_res_t")
+        .unwrap()
+        .into_record_batch();
+    assert_eq!(
+        bare_res
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        dec10.iter().filter(|v| v.is_some()).count() as i64
+    );
+
+    // 4. Resident fused GROUP BY with nullable WHERE + nullable aggregates + all-NULL group `k = 2` + NaN group `k = 1`.
+    let dp_before = metrics().counter(Counter::DevicePipelines).get();
+    let gb_res = engine
+        .sql(
+            "SELECT k, COUNT(*), COUNT(vi64), SUM(vi64), MIN(vf64), AVG(vf64), \
+             SUM(dec10), MIN(dec38), MAX(dec38) \
+             FROM null_res_t WHERE flag IS NULL OR flag = true GROUP BY k ORDER BY k",
+        )
+        .unwrap()
+        .into_record_batch();
+    let dp_after = metrics().counter(Counter::DevicePipelines).get();
+    assert!(
+        dp_after > dp_before,
+        "expected nullable resident GROUP BY to increment DevicePipelines ({dp_before} -> {dp_after})"
+    );
+    assert_eq!(gb_res.num_rows(), 4);
+
+    // Group k = 1: non-null f64::NAN must stay non-null NaN!
+    assert!(!gb_res.column(4).is_null(1));
+    assert!(gb_res
+        .column(4)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(1)
+        .is_nan());
+
+    // Group k = 2: all-NULL values -> COUNT(*) > 0, COUNT(vi64) == 0, all SUM/MIN/MAX/AVG are SQL NULL!
+    assert!(
+        gb_res
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(2)
+            > 0
+    );
+    assert_eq!(
+        gb_res
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(2),
+        0
+    );
+    for col_i in 3..=8 {
+        assert!(
+            gb_res.column(col_i).is_null(2),
+            "expected group k=2 col {col_i} to be SQL NULL"
+        );
+    }
+
+    // Group k = 0 & 3: exact sum/min/max/avg match against host filter.
+    for g in [0usize, 3usize] {
+        let g_idxs: Vec<usize> = (0..n)
+            .filter(|&i| (keys[i] as usize) == g && (flag[i].is_none() || flag[i] == Some(true)))
+            .collect();
+        let exp_c64 = g_idxs.iter().filter(|&&i| vi64[i].is_some()).count() as i64;
+        let exp_s64: i64 = g_idxs.iter().filter_map(|&i| vi64[i]).sum();
+        let exp_sd10: i128 = g_idxs.iter().filter_map(|&i| dec10[i]).sum();
+        let exp_mind38: i128 = g_idxs.iter().filter_map(|&i| dec38[i]).min().unwrap();
+        let exp_maxd38: i128 = g_idxs.iter().filter_map(|&i| dec38[i]).max().unwrap();
+        assert_eq!(
+            gb_res
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(g),
+            exp_c64
+        );
+        assert_eq!(
+            gb_res
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(g),
+            exp_s64
+        );
+        assert_eq!(
+            gb_res
+                .column(6)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(g),
+            exp_sd10
+        );
+        assert_eq!(
+            gb_res
+                .column(7)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(g),
+            exp_mind38
+        );
+        assert_eq!(
+            gb_res
+                .column(8)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(g),
+            exp_maxd38
+        );
+    }
+
+    // 5. Bare resident GROUP BY (`pre = None`) with nullable Decimal128.
+    let dp_bare_before = metrics().counter(Counter::DevicePipelines).get();
+    let gb_bare = engine
+        .sql("SELECT k, COUNT(dec10), SUM(dec10) FROM null_res_t GROUP BY k ORDER BY k")
+        .unwrap()
+        .into_record_batch();
+    assert!(metrics().counter(Counter::DevicePipelines).get() > dp_bare_before);
+    assert!(gb_bare.column(2).is_null(2));
+}

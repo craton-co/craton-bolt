@@ -4440,11 +4440,11 @@ fn lower_aggregate(
     }
     // `COUNT(*)` reaches the planner as `COUNT(<literal>)`, a computed feed
     // that needs the aggregate pre-kernel — which cannot output a `Utf8` /
-    // `Bool` / temporal / decimal feed, whether a group key or another
-    // aggregate's input (`COUNT(s), COUNT(*)`). Count through a non-nullable
-    // column instead (the same rows), which keeps the aggregate on the
-    // pre-kernel-free path; with no such column, bind the input with a
-    // synthetic row column (`lower_aggregate_over_input`).
+    // `Extended` feed, whether a group key or another aggregate's input
+    // (`COUNT(s), COUNT(*)`). Count through a non-nullable column instead
+    // (the same rows), which keeps the aggregate on the pre-kernel-free path;
+    // with no such column, bind the input with a synthetic row column
+    // (`lower_aggregate_over_input`).
     if aggregates.iter().any(is_count_star) {
         let input_schema = input.schema()?;
         let other_inputs = aggregates
@@ -4454,11 +4454,7 @@ fn lower_aggregate(
         let key_needs_passthrough = group_by.iter().chain(other_inputs).any(|e| {
             matches!(
                 e.dtype(&input_schema),
-                Ok(DataType::Utf8
-                    | DataType::Bool
-                    | DataType::Date32
-                    | DataType::Timestamp(_, _)
-                    | DataType::Decimal128(_, _))
+                Ok(DataType::Utf8 | DataType::Extended(_))
             )
         });
         if key_needs_passthrough {

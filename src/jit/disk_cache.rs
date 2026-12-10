@@ -282,6 +282,8 @@ enum KeySource {
 ///   - v5: 0.13.1 — narrow 8-byte `Decimal128(p <= 18)` loads, vectorized
 ///     `ld.global.nc.v2.u64` wide loads, predicate-first late materialization,
 ///     and warp-leader atomic coalescing in fused GROUP BY kernels.
+///   - v6: 0.13.1 — native input validity bitmaps and per-aggregate non-null
+///     value counts inside fused resident scalar & GROUP BY kernels.
 ///
 /// Defense-in-depth: [`codegen_salt`] *additionally* folds in an
 /// optional compile-time codegen fingerprint
@@ -290,7 +292,7 @@ enum KeySource {
 /// salt automatically on any codegen change, so a forgotten bump of this
 /// constant no longer silently serves stale PTX. Until that env var is
 /// wired up, this constant remains the load-bearing in-release guard.
-pub(crate) const CODEGEN_VERSION: u32 = 5;
+pub(crate) const CODEGEN_VERSION: u32 = 6;
 
 /// Optional build-time codegen fingerprint env var.
 ///
