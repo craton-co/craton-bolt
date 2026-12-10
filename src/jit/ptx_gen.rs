@@ -2489,7 +2489,9 @@ fn emit_fused_slot_accumulators(
         emit_fmt!(b, "shl.b32 {}, {}, {};", r_bmask, r_one, r_bit)?;
         emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", rd_woff, r_widx)?;
         emit_fmt!(b, "add.s64 {}, {}, {};", rd_waddr, pptr, rd_woff)?;
-        emit_fmt!(b, "ld.global.cg.u32 {}, [{}];", r_curw, rd_waddr)?;
+        // `present_bits` is monotone (0 -> 1), so L1 caching (`.ca`) is exact for `1`s and
+        // at worst triggers an idempotent `atom.global.or.b32` on a stale `0`.
+        emit_fmt!(b, "ld.global.u32 {}, [{}];", r_curw, rd_waddr)?;
         emit_fmt!(b, "and.b32 {}, {}, {};", r_hasb, r_curw, r_bmask)?;
         emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_setb, r_hasb)?;
         emit_fmt!(

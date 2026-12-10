@@ -789,6 +789,31 @@ impl<T: Pod> GpuBuffer<T> {
         Ok(())
     }
 
+    /// Enqueue an async D2H copy of the leading `dst.len()` elements (`<= self.len`) on `stream`.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub(crate) fn copy_prefix_to_async(&self, dst: &mut [T], stream: CUstream) -> BoltResult<()> {
+        let _span = tracing::info_span!(
+            "transfer",
+            direction = "d2h",
+            bytes = dst.len() * size_of::<T>(),
+        )
+        .entered();
+        if dst.len() > self.len {
+            return Err(BoltError::Memory(format!(
+                "GpuBuffer::copy_prefix_to_async out of bounds: dst={}, buffer={}",
+                dst.len(),
+                self.len
+            )));
+        }
+        if !dst.is_empty() {
+            unsafe {
+                cuda_sys::memcpy_d2h_async::<T>(dst.as_mut_ptr(), self.ptr, dst.len(), stream)?;
+            }
+        }
+        self.mark_stream_use(stream);
+        Ok(())
+    }
+
     /// Alias for [`copy_to_async`](Self::copy_to_async). Stage-3 callers
     /// use this name to make the pinned-host pairing intent explicit at
     /// the call site.

@@ -131,6 +131,7 @@ const RES_FILL_B32: &str = "bolt_res_fill_b32";
 const RES_FILL_DEC_MINMAX: &str = "bolt_res_fill_dec_minmax";
 const RES_BITSET_COUNTS: &str = "bolt_bitset_block_counts";
 const RES_UNPACK_BITS: &str = "bolt_res_unpack_bits";
+const RES_BLOCK_SCAN: &str = "bolt_bitset_block_scan";
 
 fn resident_groupby_ptx() -> String {
     format!(
@@ -304,8 +305,111 @@ WRITE_BLK:
     st.global.u8 [%rd4], %r7;
     ret;
 }}
+
+.visible .entry {RES_BLOCK_SCAN}(
+    .param .u64 p_in,
+    .param .u64 p_bases,
+    .param .u64 p_total,
+    .param .u32 p_n
+)
+{{
+    .shared .align 4 .b8 s_scan[4096];
+    .reg .pred %p<5>;
+    .reg .b32 %r<10>;
+    .reg .b64 %rd<10>;
+
+    mov.u32 %r0, %tid.x;
+    ld.param.u64 %rd0, [p_in];
+    ld.param.u64 %rd1, [p_bases];
+    ld.param.u64 %rd2, [p_total];
+    ld.param.u32 %r1, [p_n];
+    cvta.to.global.u64 %rd0, %rd0;
+    cvta.to.global.u64 %rd1, %rd1;
+
+    mov.u32 %r2, 0;
+    setp.ge.u32 %p0, %r0, %r1;
+    @%p0 bra BSCAN_LOAD_DONE;
+    mul.wide.u32 %rd3, %r0, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.u32 %r2, [%rd4];
+BSCAN_LOAD_DONE:
+    mov.u64 %rd5, s_scan;
+    mul.wide.u32 %rd6, %r0, 4;
+    add.u64 %rd7, %rd5, %rd6;
+    mov.u32 %r3, %r2;
+    st.shared.u32 [%rd7], %r3;
+    bar.sync 0;
+
+    mov.u32 %r4, 1;
+BSCAN_STEP:
+    mov.u32 %r5, 0;
+    setp.ge.u32 %p1, %r0, %r4;
+    @!%p1 bra BSCAN_BAR;
+    sub.u32 %r6, %r0, %r4;
+    mul.wide.u32 %rd8, %r6, 4;
+    add.u64 %rd9, %rd5, %rd8;
+    ld.shared.u32 %r5, [%rd9];
+BSCAN_BAR:
+    bar.sync 0;
+    add.u32 %r3, %r3, %r5;
+    st.shared.u32 [%rd7], %r3;
+    bar.sync 0;
+    shl.b32 %r4, %r4, 1;
+    setp.lt.u32 %p2, %r4, 1024;
+    @%p2 bra BSCAN_STEP;
+
+    @%p0 bra BSCAN_TOTAL;
+    sub.u32 %r7, %r3, %r2;
+    mul.wide.u32 %rd3, %r0, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    st.global.u32 [%rd4], %r7;
+BSCAN_TOTAL:
+    setp.ne.u32 %p3, %r0, 1023;
+    @%p3 ret;
+    setp.eq.u64 %p4, %rd2, 0;
+    @%p4 ret;
+    cvta.to.global.u64 %rd2, %rd2;
+    st.global.u32 [%rd2], %r3;
+    ret;
+}}
 "#
     )
+}
+
+fn launch_res_grid_op(
+    entry: &str,
+    grid_x: u32,
+    block_x: u32,
+    params: &mut [*mut c_void],
+    stream: &CudaStream,
+) -> BoltResult<()> {
+    if grid_x == 0 {
+        return Ok(());
+    }
+    let module = module_cache::get_or_build_module(
+        module_path!(),
+        "groupby_resident_ops_v4".to_string(),
+        None,
+        || Ok(resident_groupby_ptx()),
+    )?;
+    let function = module.function(entry)?;
+    cuda_sys::ensure_ctx_current()?;
+    unsafe {
+        cuda_sys::check(cuda_sys::cuLaunchKernel(
+            function.raw(),
+            grid_x,
+            1,
+            1,
+            block_x,
+            1,
+            1,
+            0,
+            stream.raw(),
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        ))?;
+    }
+    Ok(())
 }
 
 fn launch_res_op(
@@ -317,31 +421,14 @@ fn launch_res_op(
     if n == 0 {
         return Ok(());
     }
-    let module = module_cache::get_or_build_module(
-        module_path!(),
-        "groupby_resident_ops_v4".to_string(),
-        None,
-        || Ok(resident_groupby_ptx()),
-    )?;
-    let function = module.function(entry)?;
     let n_u32 = n_rows_to_u32(n)?;
-    cuda_sys::ensure_ctx_current()?;
-    unsafe {
-        cuda_sys::check(cuda_sys::cuLaunchKernel(
-            function.raw(),
-            grid_x_for(n_u32, PRE_BLOCK_SIZE),
-            1,
-            1,
-            PRE_BLOCK_SIZE,
-            1,
-            1,
-            0,
-            stream.raw(),
-            params.as_mut_ptr(),
-            ptr::null_mut(),
-        ))?;
-    }
-    Ok(())
+    launch_res_grid_op(
+        entry,
+        grid_x_for(n_u32, PRE_BLOCK_SIZE),
+        PRE_BLOCK_SIZE,
+        params,
+        stream,
+    )
 }
 
 fn fill_device_b64<T: Pod>(
@@ -830,6 +917,18 @@ fn try_execute_fused_resident_inner(
                 }
             }
         }
+        fn mark_stream_use(&self, stream: crate::cuda::cuda_sys::CUstream) {
+            match self {
+                OutGpuCol::U8(v) => v.mark_stream_use(stream),
+                OutGpuCol::I32(v) => v.mark_stream_use(stream),
+                OutGpuCol::I64(v) => v.mark_stream_use(stream),
+                OutGpuCol::F32(v) => v.mark_stream_use(stream),
+                OutGpuCol::F64(v) => v.mark_stream_use(stream),
+                OutGpuCol::Pair128(v) | OutGpuCol::Sum192(v) | OutGpuCol::Dec128(v) => {
+                    v.mark_stream_use(stream)
+                }
+            }
+        }
     }
     enum PendingPinned {
         U8(crate::cuda::PinnedHostBuffer<u8>),
@@ -841,6 +940,45 @@ fn try_execute_fused_resident_inner(
         Sum192(crate::cuda::PinnedHostBuffer<u64>),
         Dec128(crate::cuda::PinnedHostBuffer<u64>),
     }
+    impl PendingPinned {
+        unsafe fn truncate_groups(&mut self, groups: usize) {
+            match self {
+                PendingPinned::U8(b) => b.set_len(groups),
+                PendingPinned::I32(b) => b.set_len(groups),
+                PendingPinned::I64(b) => b.set_len(groups),
+                PendingPinned::F32(b) => b.set_len(groups),
+                PendingPinned::F64(b) => b.set_len(groups),
+                PendingPinned::Pair128(b) | PendingPinned::Dec128(b) => b.set_len(groups * 2),
+                PendingPinned::Sum192(b) => b.set_len(groups * 3),
+            }
+        }
+    }
+    let enqueue_download_prefix = |col: &OutGpuCol, groups: usize| -> BoltResult<PendingPinned> {
+        Ok(match col {
+            OutGpuCol::U8(v) => PendingPinned::U8(v.prefix_to_pinned_async(groups, stream.raw())?),
+            OutGpuCol::I32(v) => {
+                PendingPinned::I32(v.prefix_to_pinned_async(groups, stream.raw())?)
+            }
+            OutGpuCol::I64(v) => {
+                PendingPinned::I64(v.prefix_to_pinned_async(groups, stream.raw())?)
+            }
+            OutGpuCol::F32(v) => {
+                PendingPinned::F32(v.prefix_to_pinned_async(groups, stream.raw())?)
+            }
+            OutGpuCol::F64(v) => {
+                PendingPinned::F64(v.prefix_to_pinned_async(groups, stream.raw())?)
+            }
+            OutGpuCol::Pair128(v) => {
+                PendingPinned::Pair128(v.prefix_to_pinned_async(groups * 2, stream.raw())?)
+            }
+            OutGpuCol::Sum192(v) => {
+                PendingPinned::Sum192(v.prefix_to_pinned_async(groups * 3, stream.raw())?)
+            }
+            OutGpuCol::Dec128(v) => {
+                PendingPinned::Dec128(v.prefix_to_pinned_async(groups * 2, stream.raw())?)
+            }
+        })
+    };
     let enqueue_download = |col: &OutGpuCol| -> BoltResult<PendingPinned> {
         Ok(match col {
             OutGpuCol::U8(v) => PendingPinned::U8(v.to_pinned_async(stream.raw())?),
@@ -1277,10 +1415,15 @@ fn try_execute_fused_resident_inner(
         drop(params);
         drop(ptrs);
 
-        // Prefix-count `present_bits` across `n_words` u32 words (`<= 131_072` words).
+        // Prefix-count `present_bits` across `n_words` u32 words (`<= 131_072` words), scan
+        // `block_totals` (`<= 512` blocks) into `block_bases` + `total_groups` on GPU, and launch
+        // `bolt_direct_unpack` in one uninterrupted stream batch with zero H2D `block_bases` bounce.
         let n_blocks = n_words.div_ceil(PRE_BLOCK_SIZE as usize).max(1);
+        debug_assert!(n_blocks <= 1024);
         let word_offs = GpuVec::<u32>::uninit(n_words)?;
         let block_totals = GpuVec::<u32>::uninit(n_blocks)?;
+        let block_bases = GpuVec::<u32>::uninit(n_blocks)?;
+        let total_groups_gpu = GpuVec::<u32>::uninit(1)?;
         {
             let mut p_bits = present_bits.device_ptr();
             let mut p_woffs = word_offs.device_ptr();
@@ -1294,29 +1437,31 @@ fn try_execute_fused_resident_inner(
             ];
             launch_res_op(RES_BITSET_COUNTS, n_words, &mut cparams, &stream)?;
             word_offs.mark_stream_use(stream.raw());
+            block_totals.mark_stream_use(stream.raw());
         }
-        let bt_pinned = block_totals.to_pinned_async(stream.raw())?;
-        stream.synchronize()?;
-        let mut block_bases_host: Vec<u32> = Vec::with_capacity(n_blocks);
-        let mut total_groups: usize = 0;
-        for &cnt in bt_pinned.as_slice() {
-            block_bases_host.push(total_groups as u32);
-            total_groups += cnt as usize;
+        {
+            let mut p_btot = block_totals.device_ptr();
+            let mut p_bbases = block_bases.device_ptr();
+            let mut p_tot = total_groups_gpu.device_ptr();
+            let mut nb_u32 = n_rows_to_u32(n_blocks)?;
+            let mut sparams: [*mut c_void; 4] = [
+                &mut p_btot as *mut CUdeviceptr as *mut c_void,
+                &mut p_bbases as *mut CUdeviceptr as *mut c_void,
+                &mut p_tot as *mut CUdeviceptr as *mut c_void,
+                &mut nb_u32 as *mut u32 as *mut c_void,
+            ];
+            launch_res_grid_op(RES_BLOCK_SCAN, 1, 1024, &mut sparams, &stream)?;
+            block_bases.mark_stream_use(stream.raw());
+            total_groups_gpu.mark_stream_use(stream.raw());
         }
-        drop(bt_pinned);
 
-        if total_groups == 0 {
-            return finish_empty();
-        }
-
-        let block_bases = GpuVec::<u32>::from_slice_async(&block_bases_host, stream.raw())?;
         let mut out_key_cols: Vec<OutGpuCol> = Vec::with_capacity(n_keys);
         for gk in &fused_keys {
-            out_key_cols.push(alloc_key_out_col(gk.dtype, total_groups)?);
+            out_key_cols.push(alloc_key_out_col(gk.dtype, r_slots)?);
         }
         let mut out_agg_cols: Vec<OutGpuCol> = Vec::with_capacity(fused_aggs.len());
         for &fa in &fused_aggs {
-            out_agg_cols.push(alloc_agg_out_col(fa, total_groups)?);
+            out_agg_cols.push(alloc_agg_out_col(fa, r_slots)?);
         }
 
         let unpack_mod = module_cache::get_or_build_module(
@@ -1376,19 +1521,57 @@ fn try_execute_fused_resident_inner(
                 ptr::null_mut(),
             ))?;
         }
+        for kc in &out_key_cols {
+            kc.mark_stream_use(stream.raw());
+        }
+        for ac in &out_agg_cols {
+            ac.mark_stream_use(stream.raw());
+        }
         drop(uparams);
         drop(uptrs);
 
-        // Enqueue all compacted D2H transfers on `stream` and synchronize once.
-        let mut pending_keys: Vec<PendingPinned> = Vec::with_capacity(n_keys);
-        for kc in &out_key_cols {
-            pending_keys.push(enqueue_download(kc)?);
-        }
-        let mut pending_aggs: Vec<PendingPinned> = Vec::with_capacity(fused_aggs.len());
-        for ac in &out_agg_cols {
-            pending_aggs.push(enqueue_download(ac)?);
-        }
-        stream.synchronize()?;
+        // When `r_slots <= 16_384`, enqueue all D2H copies up front so the entire query drains in
+        // a single `stream.synchronize()` and truncates the pooled pinned buffers in-place.
+        let (pending_keys, pending_aggs) = if r_slots <= 16_384 {
+            let tot_pinned = total_groups_gpu.to_pinned_async(stream.raw())?;
+            let mut pkeys: Vec<PendingPinned> = Vec::with_capacity(n_keys);
+            for kc in &out_key_cols {
+                pkeys.push(enqueue_download(kc)?);
+            }
+            let mut paggs: Vec<PendingPinned> = Vec::with_capacity(fused_aggs.len());
+            for ac in &out_agg_cols {
+                paggs.push(enqueue_download(ac)?);
+            }
+            stream.synchronize()?;
+            let total_groups = tot_pinned.as_slice()[0] as usize;
+            if total_groups == 0 {
+                return finish_empty();
+            }
+            for pk in &mut pkeys {
+                unsafe { pk.truncate_groups(total_groups) };
+            }
+            for pa in &mut paggs {
+                unsafe { pa.truncate_groups(total_groups) };
+            }
+            (pkeys, paggs)
+        } else {
+            let tot_pinned = total_groups_gpu.to_pinned_async(stream.raw())?;
+            stream.synchronize()?;
+            let total_groups = tot_pinned.as_slice()[0] as usize;
+            if total_groups == 0 {
+                return finish_empty();
+            }
+            let mut pkeys: Vec<PendingPinned> = Vec::with_capacity(n_keys);
+            for kc in &out_key_cols {
+                pkeys.push(enqueue_download_prefix(kc, total_groups)?);
+            }
+            let mut paggs: Vec<PendingPinned> = Vec::with_capacity(fused_aggs.len());
+            for ac in &out_agg_cols {
+                paggs.push(enqueue_download_prefix(ac, total_groups)?);
+            }
+            stream.synchronize()?;
+            (pkeys, paggs)
+        };
 
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(n_keys + fused_aggs.len());
         for (pk, gk) in pending_keys.into_iter().zip(fused_keys.iter()) {
