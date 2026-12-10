@@ -791,3 +791,294 @@ fn resident_scalar_multi_agg_packs_into_single_pinned_transfer() {
     let want_avg = (exp_sumdec as f64 / 100.0) / (exp_cnt as f64);
     assert!((got_avg - want_avg).abs() < 1e-6, "{got_avg} vs {want_avg}");
 }
+
+#[test]
+#[ignore = "gpu: verifies warp-coalesced fused and direct GROUP BY across skewed, single-group, and float NaN edge cases"]
+fn warp_coalesced_groupby_matches_exact_across_all_agg_types() {
+    use arrow_array::{
+        ArrayRef, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
+    };
+    use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+    use craton_bolt::Engine;
+    use std::sync::Arc;
+
+    let mut engine = Engine::new().unwrap();
+    let n = 8192usize;
+
+    // Group keys:
+    // - `k_single`: 1 group (maximum 32-lane warp coalescing on every warp)
+    // - `k_skew`: 75% key 0, 25% spread across 1..2048 (exercises direct_groupby with shmem_slots = None AND mixed peer counts)
+    // - `k_sparse`: wide Int64 domain (> DIRECT_MAX_SLOTS) so open-addressing `compile_fused_groupby_kernel` runs with mixed collisions
+    let k_single: Vec<i32> = vec![7; n];
+    let k_skew: Vec<i32> = (0..n)
+        .map(|i| {
+            if i % 4 != 3 {
+                0
+            } else {
+                1 + ((i / 4) % 2047) as i32
+            }
+        })
+        .collect();
+    let k_sparse: Vec<i64> = (0..n)
+        .map(|i| {
+            if i % 3 == 0 {
+                0
+            } else {
+                ((i % 7) as i64) * 10_000_000
+            }
+        })
+        .collect();
+
+    let v_i32: Vec<i32> = (0..n).map(|i| (i as i32) * 3 - 5000).collect();
+    let v_i64: Vec<i64> = (0..n).map(|i| (i as i64 - 4096) * 1_000_000_000).collect();
+    let v_f32: Vec<f32> = (0..n)
+        .map(|i| {
+            if i == 17 {
+                f32::NAN
+            } else {
+                (i as f32) * 0.5 - 100.0
+            }
+        })
+        .collect();
+    let v_f64: Vec<f64> = (0..n)
+        .map(|i| {
+            if i == 33 {
+                f64::NAN
+            } else {
+                (i as f64) * 1.25 - 250.0
+            }
+        })
+        .collect();
+    let v_dec10: Vec<i128> = (0..n).map(|i| (i as i128 - 4096) * 10_005).collect();
+    let v_dec38: Vec<i128> = (0..n)
+        .map(|i| ((i as i128) - 4096) * (1_i128 << 66) + (i as i128))
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("k_single", ArrowDataType::Int32, false),
+            ArrowField::new("k_skew", ArrowDataType::Int32, false),
+            ArrowField::new("k_sparse", ArrowDataType::Int64, false),
+            ArrowField::new("vi32", ArrowDataType::Int32, false),
+            ArrowField::new("vi64", ArrowDataType::Int64, false),
+            ArrowField::new("vf32", ArrowDataType::Float32, false),
+            ArrowField::new("vf64", ArrowDataType::Float64, false),
+            ArrowField::new("dec10", ArrowDataType::Decimal128(18, 4), false),
+            ArrowField::new("dec38", ArrowDataType::Decimal128(38, 4), false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(k_single)) as ArrayRef,
+            Arc::new(Int32Array::from(k_skew.clone())) as ArrayRef,
+            Arc::new(Int64Array::from(k_sparse.clone())) as ArrayRef,
+            Arc::new(Int32Array::from(v_i32.clone())) as ArrayRef,
+            Arc::new(Int64Array::from(v_i64.clone())) as ArrayRef,
+            Arc::new(Float32Array::from(v_f32.clone())) as ArrayRef,
+            Arc::new(Float64Array::from(v_f64.clone())) as ArrayRef,
+            Arc::new(
+                Decimal128Array::from(v_dec10.clone())
+                    .with_precision_and_scale(18, 4)
+                    .unwrap(),
+            ) as ArrayRef,
+            Arc::new(
+                Decimal128Array::from(v_dec38.clone())
+                    .with_precision_and_scale(38, 4)
+                    .unwrap(),
+            ) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("wc_t", batch).unwrap();
+
+    // 1. Open-addressing fused GROUP BY (`k_sparse` has span 60M > DIRECT_MAX_SLOTS, plus Decimal128 Min/Max).
+    let res_sparse = engine
+        .sql(
+            "SELECT k_sparse, COUNT(*), SUM(vi32), SUM(vi64), MIN(vf32), MAX(vf32), \
+             MIN(vf64), MAX(vf64), SUM(dec10), SUM(dec38), MIN(dec38), MAX(dec38) \
+             FROM wc_t WHERE vi32 > -4000 GROUP BY k_sparse ORDER BY k_sparse",
+        )
+        .unwrap()
+        .into_record_batch();
+
+    let mut groups: std::collections::BTreeMap<i64, Vec<usize>> = std::collections::BTreeMap::new();
+    for i in 0..n {
+        if v_i32[i] > -4000 {
+            groups.entry(k_sparse[i]).or_default().push(i);
+        }
+    }
+    assert_eq!(res_sparse.num_rows(), groups.len());
+    let pg_cmp_f32 = |a: &f32, b: &f32| match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.partial_cmp(b).unwrap(),
+    };
+    let pg_cmp_f64 = |a: &f64, b: &f64| match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.partial_cmp(b).unwrap(),
+    };
+
+    for (row_idx, (&gk, idxs)) in groups.iter().enumerate() {
+        assert_eq!(
+            res_sparse
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(row_idx),
+            gk
+        );
+        assert_eq!(
+            res_sparse
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(row_idx),
+            idxs.len() as i64
+        );
+        let sum32: i64 = idxs.iter().map(|&i| v_i32[i] as i64).sum();
+        assert_eq!(
+            res_sparse
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(row_idx),
+            sum32
+        );
+        let sum64: i64 = idxs.iter().map(|&i| v_i64[i]).sum();
+        assert_eq!(
+            res_sparse
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(row_idx),
+            sum64
+        );
+        let exp_min_f32 = idxs.iter().map(|&i| v_f32[i]).min_by(pg_cmp_f32).unwrap();
+        let exp_max_f32 = idxs.iter().map(|&i| v_f32[i]).max_by(pg_cmp_f32).unwrap();
+        let got_min_f32 = res_sparse
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap()
+            .value(row_idx);
+        let got_max_f32 = res_sparse
+            .column(5)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap()
+            .value(row_idx);
+        assert_eq!(got_min_f32.is_nan(), exp_min_f32.is_nan());
+        if !exp_min_f32.is_nan() {
+            assert_eq!(got_min_f32, exp_min_f32);
+        }
+        assert_eq!(got_max_f32.is_nan(), exp_max_f32.is_nan());
+        if !exp_max_f32.is_nan() {
+            assert_eq!(got_max_f32, exp_max_f32);
+        }
+
+        let exp_min_f64 = idxs.iter().map(|&i| v_f64[i]).min_by(pg_cmp_f64).unwrap();
+        let exp_max_f64 = idxs.iter().map(|&i| v_f64[i]).max_by(pg_cmp_f64).unwrap();
+        let got_min_f64 = res_sparse
+            .column(6)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(row_idx);
+        let got_max_f64 = res_sparse
+            .column(7)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(row_idx);
+        assert_eq!(got_min_f64.is_nan(), exp_min_f64.is_nan());
+        if !exp_min_f64.is_nan() {
+            assert_eq!(got_min_f64, exp_min_f64);
+        }
+        assert_eq!(got_max_f64.is_nan(), exp_max_f64.is_nan());
+        if !exp_max_f64.is_nan() {
+            assert_eq!(got_max_f64, exp_max_f64);
+        }
+
+        let sum_d10: i128 = idxs.iter().map(|&i| v_dec10[i]).sum();
+        let sum_d38: i128 = idxs.iter().map(|&i| v_dec38[i]).sum();
+        let min_d38: i128 = idxs.iter().map(|&i| v_dec38[i]).min().unwrap();
+        let max_d38: i128 = idxs.iter().map(|&i| v_dec38[i]).max().unwrap();
+        assert_eq!(
+            res_sparse
+                .column(8)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(row_idx),
+            sum_d10
+        );
+        assert_eq!(
+            res_sparse
+                .column(9)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(row_idx),
+            sum_d38
+        );
+        assert_eq!(
+            res_sparse
+                .column(10)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(row_idx),
+            min_d38
+        );
+        assert_eq!(
+            res_sparse
+                .column(11)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(row_idx),
+            max_d38
+        );
+    }
+
+    // 2. Direct-indexed GROUP BY with `shmem_slots = None` (`k_skew` has 2048 slots > 1024).
+    let res_skew = engine
+        .sql("SELECT k_skew, COUNT(*), SUM(vi64), SUM(dec10) FROM wc_t GROUP BY k_skew ORDER BY k_skew LIMIT 1")
+        .unwrap()
+        .into_record_batch();
+    let skew0_cnt = k_skew.iter().filter(|&&k| k == 0).count() as i64;
+    let skew0_sum64: i64 = (0..n).filter(|&i| k_skew[i] == 0).map(|i| v_i64[i]).sum();
+    let skew0_sumd10: i128 = (0..n).filter(|&i| k_skew[i] == 0).map(|i| v_dec10[i]).sum();
+    assert_eq!(
+        res_skew
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        skew0_cnt
+    );
+    assert_eq!(
+        res_skew
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        skew0_sum64
+    );
+    assert_eq!(
+        res_skew
+            .column(3)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        skew0_sumd10
+    );
+}

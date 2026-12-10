@@ -279,6 +279,9 @@ enum KeySource {
 ///   - v4: 0.11.0 — the scalar `SUM(Float32)` reduction kernel widens each
 ///     load with `cvt.f64.f32` and reduces in f64 (W8-B-007); its partials
 ///     are now 8 bytes wide, so an old f32-partials entry must not be reused.
+///   - v5: 0.13.1 — narrow 8-byte `Decimal128(p <= 18)` loads, vectorized
+///     `ld.global.nc.v2.u64` wide loads, predicate-first late materialization,
+///     and warp-leader atomic coalescing in fused GROUP BY kernels.
 ///
 /// Defense-in-depth: [`codegen_salt`] *additionally* folds in an
 /// optional compile-time codegen fingerprint
@@ -287,7 +290,7 @@ enum KeySource {
 /// salt automatically on any codegen change, so a forgotten bump of this
 /// constant no longer silently serves stale PTX. Until that env var is
 /// wired up, this constant remains the load-bearing in-release guard.
-pub(crate) const CODEGEN_VERSION: u32 = 4;
+pub(crate) const CODEGEN_VERSION: u32 = 5;
 
 /// Optional build-time codegen fingerprint env var.
 ///
