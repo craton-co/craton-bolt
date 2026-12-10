@@ -268,6 +268,19 @@ impl<T: Pod> GpuVec<T> {
         pinned.mark_stream_use(stream);
         Ok(pinned)
     }
+
+    /// Async D2H of the leading `prefix_len` (`<= self.len()`) elements into a pooled [`PinnedHostBuffer<T>`].
+    pub(crate) fn prefix_to_pinned_async(
+        &self,
+        prefix_len: usize,
+        stream: CUstream,
+    ) -> BoltResult<PinnedHostBuffer<T>> {
+        let mut pinned = PinnedHostBuffer::<T>::new(prefix_len)?;
+        self.buffer
+            .copy_prefix_to_async(pinned.as_mut_slice(), stream)?;
+        pinned.mark_stream_use(stream);
+        Ok(pinned)
+    }
 }
 
 /// Shared (immutable) GPU view; mirrors `&[T]` semantics.

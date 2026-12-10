@@ -1166,4 +1166,55 @@ fn e2e_direct_shmem_replace_bounds_sparse_high_card_and_worker_drop() {
         "host-batch fused path must not increment DevicePipelines"
     );
     assert_eq!(hb_out.num_rows(), 6 * 5);
+
+    // 6) GPU `RES_BLOCK_SCAN` + single-sync (`r_slots <= 16_384`) and prefix-DMA (`r_slots > 16_384`)
+    //    across partial group survival and empty (`total_groups == 0`) post-WHERE result.
+    let med_n = 40_000usize;
+    let med_batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a", ArrowDataType::Int32, false),
+            ArrowField::new("b", ArrowDataType::Int32, false),
+            ArrowField::new("v64", ArrowDataType::Int64, false),
+            ArrowField::new("vf", ArrowDataType::Float64, false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(
+                (0..med_n).map(|i| (i % 50) as i32).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int32Array::from(
+                (0..med_n)
+                    .map(|i| ((i * 37) % 10_000) as i32)
+                    .collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Int64Array::from(
+                (0..med_n).map(|i| (i % 17 + 1) as i64).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Float64Array::from(vec![2.5f64; med_n])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("med_direct", med_batch).unwrap();
+    // `r_slots = 50 * 10001 = 500_050 > 16_384` (`n_blocks = 62`), filtered to `a < 10`.
+    let med_sub = engine
+        .sql("SELECT a, b, SUM(v64), SUM(vf), COUNT(*) FROM med_direct WHERE a < 10 GROUP BY a, b")
+        .unwrap()
+        .into_record_batch();
+    let med_cnt: i64 = med_sub
+        .column(4)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .values()
+        .iter()
+        .sum();
+    assert_eq!(
+        med_cnt,
+        (0..med_n).filter(|&i| (i % 50) < 10).count() as i64
+    );
+
+    let med_empty = engine
+        .sql("SELECT a, b, SUM(v64) FROM med_direct WHERE a > 999 GROUP BY a, b")
+        .unwrap()
+        .into_record_batch();
+    assert_eq!(med_empty.num_rows(), 0);
 }
