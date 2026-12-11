@@ -29,8 +29,9 @@ use std::sync::Arc;
 
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
-    Int32Array, Int64Array, RecordBatch, RecordBatchOptions, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+    Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
@@ -59,7 +60,7 @@ use crate::jit::ptx_gen::{
     compile_hash_unpack_kernel, output_input_dependencies, output_nullable_input_deps,
     FusedGroupAgg, FusedGroupKey, FUSED_GROUPBY_BLOCK_SIZE,
 };
-use crate::plan::logical_plan::{AggregateExpr, DataType, Expr, Literal, TimeUnit};
+use crate::plan::logical_plan::{AggregateExpr, BinaryOp, DataType, Expr, Literal, TimeUnit};
 use crate::plan::physical_plan::{AggregateSpec, ColumnIO, KernelSpec, Op, PhysicalPlan, Reg};
 
 /// PTX entry-point name for the pre-projection kernel.
@@ -523,22 +524,439 @@ pub(crate) fn unpack_packed_validity_on_gpu(
 /// intermediate columns to host RAM. Returns `Ok(None)` when any precondition
 /// is outside device coverage (nullable inputs/outputs, `Decimal128`/`Utf8`,
 /// wide `>64`-bit keys, `SUM(Int64)`, `VAR_*`/`STDDEV_*`, or sentinel collision).
-pub(crate) fn try_execute_resident(
-    plan: &PhysicalPlan,
+pub(crate) type SyntheticColInfo = (DataType, CUdeviceptr, Option<(i64, i64)>);
+
+fn int_type_bounds(dt: DataType) -> Option<(i128, i128)> {
+    match dt {
+        DataType::Bool => Some((0, 1)),
+        DataType::Int32 | DataType::Date32 => Some((i128::from(i32::MIN), i128::from(i32::MAX))),
+        DataType::Int64 | DataType::Timestamp(_, _) => {
+            Some((i128::from(i64::MIN), i128::from(i64::MAX)))
+        }
+        _ => None,
+    }
+}
+
+/// Propagate exact integer `[lo, hi]` bounds through `pre_spec.ops` for the outputs used as
+/// `GROUP BY` keys (`key_out_cols`), lazily scanning only the base device columns that feed them.
+fn infer_key_output_bounds(
+    pre_spec: &KernelSpec,
+    key_out_cols: &[usize],
+    input_ptrs: &[CUdeviceptr],
+    known_input_bounds: &[Option<(i64, i64)>],
+    n_rows: usize,
+    stream: &CudaStream,
+) -> Vec<Option<(i64, i64)>> {
+    let mut needed_regs: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+    for op in pre_spec.ops.iter().rev() {
+        match *op {
+            Op::Store { src, col_idx, .. } if key_out_cols.contains(&col_idx) => {
+                needed_regs.insert(src);
+            }
+            Op::Cast { dst, src, .. } if needed_regs.contains(&dst) => {
+                needed_regs.insert(src);
+            }
+            Op::Binary { dst, lhs, rhs, .. } if needed_regs.contains(&dst) => {
+                needed_regs.insert(lhs);
+                needed_regs.insert(rhs);
+            }
+            Op::Select {
+                dst,
+                then_val,
+                else_val,
+                ..
+            } if needed_regs.contains(&dst) => {
+                needed_regs.insert(then_val);
+                needed_regs.insert(else_val);
+            }
+            _ => {}
+        }
+    }
+
+    let mut in_cache: Vec<Option<Option<(i128, i128)>>> = vec![None; pre_spec.inputs.len()];
+    let mut reg_bounds: HashMap<Reg, (i128, i128)> = HashMap::new();
+    let mut out_bounds: Vec<Option<(i64, i64)>> = vec![None; pre_spec.outputs.len()];
+
+    for op in &pre_spec.ops {
+        match op {
+            Op::LoadColumn {
+                dst,
+                col_idx,
+                dtype,
+            } if needed_regs.contains(dst) => {
+                let b_opt = match in_cache.get(*col_idx).copied().flatten() {
+                    Some(cached) => cached,
+                    None => {
+                        let computed = if let Some((lo, hi)) =
+                            known_input_bounds.get(*col_idx).copied().flatten()
+                        {
+                            Some((i128::from(lo), i128::from(hi)))
+                        } else {
+                            match *dtype {
+                                DataType::Bool => Some((0, 1)),
+                                DataType::Int32 | DataType::Date32 => {
+                                    device_bounds_i32_ptr(input_ptrs[*col_idx], n_rows, stream)
+                                        .ok()
+                                        .map(|(lo, hi)| (i128::from(lo), i128::from(hi)))
+                                }
+                                DataType::Int64 | DataType::Timestamp(_, _) => {
+                                    device_bounds_i64_ptr(input_ptrs[*col_idx], n_rows, stream)
+                                        .ok()
+                                        .map(|(lo, hi)| (i128::from(lo), i128::from(hi)))
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(slot) = in_cache.get_mut(*col_idx) {
+                            *slot = Some(computed);
+                        }
+                        computed
+                    }
+                };
+                if let Some(iv) = b_opt {
+                    reg_bounds.insert(*dst, iv);
+                }
+            }
+            Op::Const { dst, lit } if needed_regs.contains(dst) => {
+                let iv = match lit {
+                    Literal::Bool(b) => Some((i128::from(*b), i128::from(*b))),
+                    Literal::Int32(v) | Literal::Date32(v) => {
+                        Some((i128::from(*v), i128::from(*v)))
+                    }
+                    Literal::Int64(v) | Literal::Timestamp(v, _, _) => {
+                        Some((i128::from(*v), i128::from(*v)))
+                    }
+                    _ => None,
+                };
+                if let Some(iv) = iv {
+                    reg_bounds.insert(*dst, iv);
+                }
+            }
+            Op::Cast { dst, src, from, to } if needed_regs.contains(dst) => {
+                if int_type_bounds(*from).is_some() {
+                    if let (Some(&(lo, hi)), Some((tmin, tmax))) =
+                        (reg_bounds.get(src), int_type_bounds(*to))
+                    {
+                        if lo >= tmin && hi <= tmax {
+                            reg_bounds.insert(*dst, (lo, hi));
+                        }
+                    }
+                }
+            }
+            Op::Binary {
+                dst,
+                op: bop,
+                lhs,
+                rhs,
+                result_dtype,
+                ..
+            } if needed_regs.contains(dst) => {
+                if let (Some(&(a0, a1)), Some(&(b0, b1)), Some((tmin, tmax))) = (
+                    reg_bounds.get(lhs),
+                    reg_bounds.get(rhs),
+                    int_type_bounds(*result_dtype),
+                ) {
+                    let iv = match *bop {
+                        BinaryOp::Add => a0.checked_add(b0).zip(a1.checked_add(b1)),
+                        BinaryOp::Sub => a0.checked_sub(b1).zip(a1.checked_sub(b0)),
+                        BinaryOp::Mul => {
+                            if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                                a0.checked_mul(b0),
+                                a0.checked_mul(b1),
+                                a1.checked_mul(b0),
+                                a1.checked_mul(b1),
+                            ) {
+                                Some((p0.min(p1).min(p2).min(p3), p0.max(p1).max(p2).max(p3)))
+                            } else {
+                                None
+                            }
+                        }
+                        BinaryOp::Div if b0 > 0 || b1 < 0 => {
+                            let c = [a0 / b0, a0 / b1, a1 / b0, a1 / b1];
+                            Some((*c.iter().min().unwrap(), *c.iter().max().unwrap()))
+                        }
+                        BinaryOp::Mod if b0 == b1 && b0 > 0 => {
+                            if a0 >= 0 {
+                                Some((0, (b0 - 1).min(a1)))
+                            } else {
+                                Some((-(b0 - 1), b0 - 1))
+                            }
+                        }
+                        BinaryOp::BitAnd if b0 == b1 && b0 >= 0 && a0 >= 0 => Some((0, b0.min(a1))),
+                        BinaryOp::Shr if b0 == b1 && (0..63).contains(&b0) => {
+                            Some((a0 >> b0, a1 >> b0))
+                        }
+                        _ => None,
+                    };
+                    if let Some((lo, hi)) = iv {
+                        if lo <= hi && lo >= tmin && hi <= tmax {
+                            reg_bounds.insert(*dst, (lo, hi));
+                        }
+                    }
+                }
+            }
+            Op::Select {
+                dst,
+                then_val,
+                else_val,
+                dtype,
+                ..
+            } if needed_regs.contains(dst) => {
+                if let (Some(&(t0, t1)), Some(&(e0, e1)), Some((tmin, tmax))) = (
+                    reg_bounds.get(then_val),
+                    reg_bounds.get(else_val),
+                    int_type_bounds(*dtype),
+                ) {
+                    let (lo, hi) = (t0.min(e0), t1.max(e1));
+                    if lo >= tmin && hi <= tmax {
+                        reg_bounds.insert(*dst, (lo, hi));
+                    }
+                }
+            }
+            Op::Store { src, col_idx, .. } if key_out_cols.contains(col_idx) => {
+                if let Some(&(lo, hi)) = reg_bounds.get(src) {
+                    if let (Ok(lo64), Ok(hi64)) = (i64::try_from(lo), i64::try_from(hi)) {
+                        out_bounds[*col_idx] = Some((lo64, hi64));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out_bounds
+}
+
+/// Resident `GROUP BY` entry point that also accelerates dictionary-encoded `Utf8`
+/// group keys directly on their resident `DictionaryColumnAny::I32` device buffers.
+pub(crate) fn try_execute_fused_resident_with_dicts(
+    pre_spec: &KernelSpec,
+    aggregate: &AggregateSpec,
     resident: &GpuTable,
-    synthetic: &dyn Fn(&str) -> Option<(DataType, CUdeviceptr)>,
+    dict_registry: &crate::exec::dict_registry::DictRegistry,
+    table_name: &str,
 ) -> BoltResult<Option<RecordBatch>> {
     if std::env::var("BOLT_DEVICE_PIPELINE").is_ok_and(|v| v == "0") {
         return Ok(None);
     }
-    let (pre, aggregate) = match plan {
-        PhysicalPlan::Aggregate { pre, aggregate, .. } => (pre, aggregate),
-        _ => return Ok(None),
+    let resolve_idx = |name: &str| -> Option<SyntheticColInfo> {
+        let original = name
+            .strip_prefix("__idx_")
+            .or_else(|| name.strip_prefix("__dict_key_"))?;
+        let dict = dict_registry.dictionary(table_name, original)?;
+        if dict.n_rows() != resident.n_rows {
+            return None;
+        }
+        Some((
+            dict.index_dtype(),
+            dict.indices_device_ptr(),
+            Some((0, dict.dictionary().len() as i64)),
+        ))
     };
-    let Some(pre_spec) = pre.as_ref() else {
+
+    let has_utf8 = pre_spec.inputs.iter().any(|io| io.dtype == DataType::Utf8)
+        || pre_spec.outputs.iter().any(|io| io.dtype == DataType::Utf8)
+        || aggregate.inputs.iter().any(|io| io.dtype == DataType::Utf8);
+    if !has_utf8 {
+        return try_execute_fused_resident_inner(pre_spec, aggregate, resident, &resolve_idx, true);
+    }
+
+    if aggregate.group_by.is_empty() || aggregate.group_by.len() > 2 {
+        return Ok(None);
+    }
+
+    // Verify every Utf8 input is a resident I32 dictionary column, and guard SQL NULL
+    // semantics (`COUNT(utf8_col)` or `IsNullCheck` on a nullable Utf8 column must not
+    // conflate `0 = NULL` with a non-null row).
+    let mut utf8_in_names: std::collections::HashMap<usize, (CUdeviceptr, i64, bool)> =
+        std::collections::HashMap::new();
+    for (idx, io) in pre_spec.inputs.iter().enumerate() {
+        if io.dtype == DataType::Utf8 {
+            let Some(crate::cuda::dictionary_any::DictionaryColumnAny::I32(d)) =
+                dict_registry.dictionary(table_name, &io.name)
+            else {
+                return Ok(None);
+            };
+            if d.n_rows != resident.n_rows {
+                return Ok(None);
+            }
+            let has_nulls = pre_spec
+                .input_has_validity
+                .get(idx)
+                .copied()
+                .unwrap_or(false)
+                || aggregate
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, aio)| aio.name == io.name)
+                    .and_then(|(aidx, _)| aggregate.input_has_validity.get(aidx).copied())
+                    .unwrap_or(true);
+            utf8_in_names.insert(
+                idx,
+                (d.indices.device_ptr(), d.dictionary.len() as i64, has_nulls),
+            );
+        }
+    }
+
+    let mut utf8_regs: std::collections::HashMap<Reg, usize> = std::collections::HashMap::new();
+    let mut utf8_out_to_in: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    for op in &pre_spec.ops {
+        match *op {
+            Op::LoadColumn {
+                dst,
+                col_idx,
+                dtype: DataType::Utf8,
+            } => {
+                if !utf8_in_names.contains_key(&col_idx) {
+                    return Ok(None);
+                }
+                utf8_regs.insert(dst, col_idx);
+            }
+            Op::Store {
+                src,
+                col_idx,
+                dtype: DataType::Utf8,
+            } => {
+                let Some(&in_idx) = utf8_regs.get(&src) else {
+                    return Ok(None);
+                };
+                utf8_out_to_in.insert(col_idx, in_idx);
+            }
+            Op::IsNullCheck { validity_input, .. }
+                if utf8_in_names
+                    .get(&validity_input)
+                    .is_some_and(|&(_, _, has_nulls)| has_nulls) =>
+            {
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
+
+    let Ok(name_to_pre_ord) = build_pre_output_index(pre_spec) else {
         return Ok(None);
     };
-    try_execute_fused_resident(pre_spec, aggregate, resident, synthetic)
+    // Only group-key outputs may carry Utf8; `COUNT(utf8_col)` is only sound when null-free.
+    for agg in &aggregate.aggregates {
+        if let AggregateExpr::Count(e) = agg {
+            if let Some(cname) = expr_agg::try_bare_column(e) {
+                if let Some(&pord) = name_to_pre_ord.get(cname) {
+                    if let Some(&in_idx) = utf8_out_to_in.get(&pord) {
+                        if utf8_in_names[&in_idx].2 {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut utf8_key_positions: Vec<(usize, String)> = Vec::new();
+    for (pos, &key_ord) in aggregate.group_by.iter().enumerate() {
+        let Some(kio) = aggregate.inputs.get(key_ord) else {
+            return Ok(None);
+        };
+        if kio.dtype == DataType::Utf8 {
+            let Some(&pord) = name_to_pre_ord.get(&kio.name) else {
+                return Ok(None);
+            };
+            let Some(&in_idx) = utf8_out_to_in.get(&pord) else {
+                return Ok(None);
+            };
+            utf8_key_positions.push((pos, pre_spec.inputs[in_idx].name.clone()));
+        }
+    }
+    if utf8_key_positions.is_empty() {
+        return Ok(None);
+    }
+
+    let mut rw_pre = pre_spec.clone();
+    let mut dict_synth: std::collections::HashMap<String, SyntheticColInfo> =
+        std::collections::HashMap::new();
+    for (idx, io) in rw_pre.inputs.iter_mut().enumerate() {
+        if io.dtype == DataType::Utf8 {
+            let (ptr, dlen, _) = utf8_in_names[&idx];
+            let synth_name = format!("__dict_gb_{}", io.name);
+            dict_synth.insert(synth_name.clone(), (DataType::Int32, ptr, Some((0, dlen))));
+            io.name = synth_name;
+            io.dtype = DataType::Int32;
+            if let Some(v) = rw_pre.input_has_validity.get_mut(idx) {
+                *v = false;
+            }
+        }
+    }
+    for (out_idx, io) in rw_pre.outputs.iter_mut().enumerate() {
+        if io.dtype == DataType::Utf8 {
+            if !utf8_out_to_in.contains_key(&out_idx) {
+                return Ok(None);
+            }
+            io.dtype = DataType::Int32;
+            if let Some(v) = rw_pre.output_has_validity.get_mut(out_idx) {
+                *v = false;
+            }
+        }
+    }
+    for op in &mut rw_pre.ops {
+        match op {
+            Op::LoadColumn { dtype, .. } | Op::Store { dtype, .. } if *dtype == DataType::Utf8 => {
+                *dtype = DataType::Int32;
+            }
+            _ => {}
+        }
+    }
+
+    let mut rw_agg = aggregate.clone();
+    for &key_ord in &rw_agg.group_by {
+        if rw_agg.inputs[key_ord].dtype == DataType::Utf8 {
+            rw_agg.inputs[key_ord].dtype = DataType::Int32;
+            if let Some(v) = rw_agg.input_has_validity.get_mut(key_ord) {
+                *v = false;
+            }
+        }
+    }
+    for &(pos, _) in &utf8_key_positions {
+        rw_agg.output_schema.fields[pos].dtype = DataType::Int32;
+    }
+
+    let combined_synth = |name: &str| -> Option<SyntheticColInfo> {
+        dict_synth.get(name).copied().or_else(|| resolve_idx(name))
+    };
+    let Some(code_batch) =
+        try_execute_fused_resident_inner(&rw_pre, &rw_agg, resident, &combined_synth, true)?
+    else {
+        return Ok(None);
+    };
+
+    let mut cols: Vec<ArrayRef> = code_batch.columns().to_vec();
+    for (pos, base_col_name) in utf8_key_positions {
+        let Some(dict) = dict_registry.dictionary(table_name, &base_col_name) else {
+            return Ok(None);
+        };
+        let dict_slice = dict.dictionary();
+        let codes = cols[pos]
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| {
+                BoltError::Other("expected Int32Array for Utf8 dict group key".into())
+            })?;
+        let str_arr: StringArray = codes
+            .values()
+            .iter()
+            .map(|&c| {
+                if c <= 0 {
+                    None
+                } else {
+                    dict_slice.get((c as usize) - 1).map(String::as_str)
+                }
+            })
+            .collect();
+        cols[pos] = Arc::new(str_arr);
+    }
+    let arrow_schema = build_output_arrow_schema(&aggregate.output_schema, &cols)?;
+    Ok(Some(RecordBatch::try_new(arrow_schema, cols).map_err(
+        |e| BoltError::Other(format!("failed to rebuild Utf8 GROUP BY batch: {e}")),
+    )?))
 }
 
 /// Host-`RecordBatch` counterpart to [`try_execute_fused_resident`]: uploads only
@@ -594,14 +1012,15 @@ pub(crate) fn try_execute_fused_resident(
     resident: &GpuTable,
     synthetic: &dyn Fn(&str) -> Option<(DataType, CUdeviceptr)>,
 ) -> BoltResult<Option<RecordBatch>> {
-    try_execute_fused_resident_inner(pre_spec, aggregate, resident, synthetic, true)
+    let wrapped = |name: &str| synthetic(name).map(|(dt, ptr)| (dt, ptr, None));
+    try_execute_fused_resident_inner(pre_spec, aggregate, resident, &wrapped, true)
 }
 
 fn try_execute_fused_resident_inner(
     pre_spec: &KernelSpec,
     aggregate: &AggregateSpec,
     resident: &GpuTable,
-    synthetic: &dyn Fn(&str) -> Option<(DataType, CUdeviceptr)>,
+    synthetic: &dyn Fn(&str) -> Option<SyntheticColInfo>,
     count_device_pipeline: bool,
 ) -> BoltResult<Option<RecordBatch>> {
     if aggregate.group_by.is_empty() {
@@ -616,6 +1035,17 @@ fn try_execute_fused_resident_inner(
     }
 
     let stream = CudaStream::null_or_default();
+    let known_input_bounds: Vec<Option<(i64, i64)>> = pre_spec
+        .inputs
+        .iter()
+        .map(|io| {
+            if resident.columns.iter().any(|col| col.name == io.name) {
+                None
+            } else {
+                synthetic(&io.name).and_then(|(_, _, bounds)| bounds)
+            }
+        })
+        .collect();
 
     // 1. Resolve resident input value & validity pointers on device.
     let Some(resolved) = crate::exec::agg_with_pre::resolve_fused_resident_inputs(
@@ -687,24 +1117,6 @@ fn try_execute_fused_resident_inner(
             original_dtype: key_io.dtype,
             bit_offset: if n_keys == 2 && pos == 0 { 32 } else { 0 },
         });
-    }
-    if total_key_bits > 64 {
-        return Ok(None);
-    }
-
-    // Map pass-through pre outputs (`LoadColumn -> Store`) back to their resident input index.
-    let mut reg_to_in_col: HashMap<Reg, usize> = HashMap::new();
-    let mut out_to_in_col: Vec<Option<usize>> = vec![None; pre_spec.outputs.len()];
-    for op in &pre_spec.ops {
-        match *op {
-            Op::LoadColumn { dst, col_idx, .. } => {
-                reg_to_in_col.insert(dst, col_idx);
-            }
-            Op::Store { src, col_idx, .. } if col_idx < out_to_in_col.len() => {
-                out_to_in_col[col_idx] = reg_to_in_col.get(&src).copied();
-            }
-            _ => {}
-        }
     }
 
     let mut fused_aggs: Vec<FusedGroupAgg> = Vec::with_capacity(aggregate.aggregates.len());
@@ -1221,26 +1633,19 @@ fn try_execute_fused_resident_inner(
     // shortcut: DIRECT_MAX_SLOTS = 4_194_304 (~33.5 MiB accumulator working set); wider sparse
     // key domains fall through to `compile_fused_groupby_kernel` open-addressing hash + compaction.
     const DIRECT_MAX_SLOTS: i128 = 4_194_304;
+    let key_out_cols: Vec<usize> = fused_keys.iter().map(|gk| gk.out_col).collect();
+    let inferred_out_bounds = infer_key_output_bounds(
+        pre_spec,
+        &key_out_cols,
+        &input_ptrs,
+        &known_input_bounds,
+        n_rows,
+        &stream,
+    );
     let mut direct_bounds: Option<Vec<(i64, u32)>> = Some(Vec::with_capacity(n_keys));
     let mut known_large_span = false;
     for gk in &fused_keys {
-        let Some(in_idx) = out_to_in_col.get(gk.out_col).and_then(|o| *o) else {
-            direct_bounds = None;
-            break;
-        };
-        let bounds = match gk.dtype {
-            DataType::Bool => Some((0i64, 1i64)),
-            DataType::Int32 | DataType::Date32 => {
-                device_bounds_i32_ptr(input_ptrs[in_idx], n_rows, &stream)
-                    .ok()
-                    .map(|(lo, hi)| (i64::from(lo), i64::from(hi)))
-            }
-            DataType::Int64 | DataType::Timestamp(_, _) => {
-                device_bounds_i64_ptr(input_ptrs[in_idx], n_rows, &stream).ok()
-            }
-            _ => None,
-        };
-        let Some((lo, hi)) = bounds else {
+        let Some((lo, hi)) = inferred_out_bounds.get(gk.out_col).copied().flatten() else {
             direct_bounds = None;
             break;
         };
@@ -1597,7 +2002,10 @@ fn try_execute_fused_resident_inner(
         )?));
     }
 
-    // 3B. Open-addressing fused hash-table path with active-slot GPU compaction.
+    // 3B. Open-addressing fused hash-table path with active-slot GPU compaction (<= 64-bit packed key).
+    if total_key_bits > 64 {
+        return Ok(None);
+    }
     const FUSED_GB_ENTRY: &str = "bolt_fused_groupby";
     let module = module_cache::get_or_build_debug_keyed(
         module_path!(),

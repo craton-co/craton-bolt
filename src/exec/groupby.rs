@@ -399,6 +399,14 @@ pub(crate) fn try_execute_groupby_resident_only(
     plan: &PhysicalPlan,
     resident: &crate::exec::gpu_table::GpuTable,
 ) -> Option<BoltResult<RecordBatch>> {
+    try_execute_groupby_resident_with_dicts(plan, resident, None)
+}
+
+pub(crate) fn try_execute_groupby_resident_with_dicts(
+    plan: &PhysicalPlan,
+    resident: &crate::exec::gpu_table::GpuTable,
+    dicts: Option<(&crate::exec::dict_registry::DictRegistry, &str)>,
+) -> Option<BoltResult<RecordBatch>> {
     if let Some(res) = crate::exec::groupby_shmem_exec::try_execute_resident_only(plan, resident) {
         return Some(res);
     }
@@ -414,12 +422,22 @@ pub(crate) fn try_execute_groupby_resident_only(
         return None;
     };
     let identity_spec = build_identity_pre_spec(aggregate)?;
-    match crate::exec::groupby_with_pre::try_execute_fused_resident(
-        &identity_spec,
-        aggregate,
-        resident,
-        &|_| None,
-    ) {
+    let res = match dicts {
+        Some((reg, tbl)) => crate::exec::groupby_with_pre::try_execute_fused_resident_with_dicts(
+            &identity_spec,
+            aggregate,
+            resident,
+            reg,
+            tbl,
+        ),
+        None => crate::exec::groupby_with_pre::try_execute_fused_resident(
+            &identity_spec,
+            aggregate,
+            resident,
+            &|_| None,
+        ),
+    };
+    match res {
         Ok(Some(b)) => Some(Ok(b)),
         Ok(None) => None,
         Err(e) => Some(Err(e)),

@@ -1255,3 +1255,141 @@ fn e2e_direct_shmem_replace_bounds_sparse_high_card_and_worker_drop() {
         "INSERT must invalidate execute_sql plan cache: {sum_before} -> {sum_after}"
     );
 }
+
+#[test]
+#[ignore = "requires CUDA runtime"]
+fn e2e_resident_utf8_dict_groupby_interval_bounds_and_presorted_order_by() {
+    use craton_bolt::metrics::{metrics, Counter};
+
+    let mut engine = craton_bolt::Engine::new().expect("Engine::new failed");
+
+    // 1) Resident 2-key dictionary `Utf8` GROUP BY (bare + `WHERE` + computed `SUM(price * qty)`
+    //    via `AggregateOverInput` fusion) + presorted `ORDER BY`.
+    let n = 2048usize;
+    let regions = ["APAC", "EMEA", "LATAM", "NA"];
+    let cats = ["books", "games", "music", "tools"];
+    let str_batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("region", ArrowDataType::Utf8, false),
+            ArrowField::new("cat", ArrowDataType::Utf8, false),
+            ArrowField::new("qty", ArrowDataType::Int32, false),
+            ArrowField::new("price", ArrowDataType::Float64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from_iter_values(
+                (0..n).map(|i| regions[(i * 3) % regions.len()]),
+            )) as ArrayRef,
+            Arc::new(StringArray::from_iter_values(
+                (0..n).map(|i| cats[((i / 4) + 1) % cats.len()]),
+            )) as ArrayRef,
+            Arc::new(Int32Array::from(
+                (0..n).map(|i| (i % 7 + 1) as i32).collect::<Vec<_>>(),
+            )) as ArrayRef,
+            Arc::new(Float64Array::from(
+                (0..n).map(|i| 10.0 + (i % 5) as f64).collect::<Vec<_>>(),
+            )) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("str_sales", str_batch).unwrap();
+
+    let dp0 = metrics().counter(Counter::DevicePipelines).get();
+    let r_bare = engine
+        .sql("SELECT region, cat, SUM(price), COUNT(*) FROM str_sales GROUP BY region, cat ORDER BY region, cat")
+        .unwrap()
+        .into_record_batch();
+    assert!(
+        metrics().counter(Counter::DevicePipelines).get() > dp0,
+        "resident 2-key Utf8 GROUP BY must run on GPU device pipeline"
+    );
+    assert_eq!(r_bare.num_rows(), 16);
+    let r_col0 = r_bare
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(r_col0.value(0), "APAC");
+    assert_eq!(r_col0.value(15), "NA");
+
+    let dp1 = metrics().counter(Counter::DevicePipelines).get();
+    let r_comp = engine
+        .sql("SELECT region, cat, SUM(price * qty) AS rev, COUNT(*) FROM str_sales WHERE qty >= 3 GROUP BY region, cat ORDER BY region DESC, cat ASC")
+        .unwrap()
+        .into_record_batch();
+    assert!(
+        metrics().counter(Counter::DevicePipelines).get() > dp1,
+        "AggregateOverInput Utf8 GROUP BY with WHERE + computed SUM must fuse onto GPU"
+    );
+    assert_eq!(r_comp.num_rows(), 16);
+    let rc0 = r_comp
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let rc1 = r_comp
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    // DESC on region, ASC on cat: first row must be ("NA", "books").
+    assert_eq!((rc0.value(0), rc1.value(0)), ("NA", "books"));
+
+    // 2) Nullable Utf8 key: `COUNT(*)` counts NULL-key rows while `COUNT(tag)` counts 0 for NULL group.
+    let null_str_batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("tag", ArrowDataType::Utf8, true),
+            ArrowField::new("v", ArrowDataType::Int32, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec![
+                Some("x"),
+                None,
+                Some("x"),
+                None,
+                Some("y"),
+            ])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("null_tags", null_str_batch).unwrap();
+    let r_cnt_star = engine
+        .sql("SELECT tag, SUM(v), COUNT(*) FROM null_tags GROUP BY tag ORDER BY tag NULLS FIRST")
+        .unwrap()
+        .into_record_batch();
+    assert_eq!(r_cnt_star.num_rows(), 3);
+    let nt = r_cnt_star
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let nstar = r_cnt_star
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert!(nt.is_null(0));
+    assert_eq!(nstar.values(), &[2, 2, 1]);
+
+    let r_cnt_col = engine
+        .sql(
+            "SELECT tag, COUNT(tag), COUNT(*) FROM null_tags GROUP BY tag ORDER BY tag NULLS FIRST",
+        )
+        .unwrap()
+        .into_record_batch();
+    let ncol = r_cnt_col
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(ncol.values(), &[0, 2, 1]);
+
+    // 3) Expression interval bounds propagation (`qty + 10`, `qty & 3`) -> direct-indexed `.shared` path.
+    let dp2 = metrics().counter(Counter::DevicePipelines).get();
+    let r_expr = engine
+        .sql("SELECT qty + 10 AS q_shift, qty & 3 AS q_mask, SUM(price), COUNT(*) FROM str_sales GROUP BY qty + 10, qty & 3 ORDER BY q_shift, q_mask")
+        .unwrap()
+        .into_record_batch();
+    assert!(metrics().counter(Counter::DevicePipelines).get() > dp2);
+    assert_eq!(r_expr.num_rows(), 7);
+}

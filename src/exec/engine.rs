@@ -3115,6 +3115,16 @@ impl Engine {
                 return self.aggregate_over_device(t, table, input_schema, aggregate);
             }
         }
+        // Fuse `AggregateOverInput` over a single-table `Utf8` + filter/computed-feed chain
+        // (`[Project <-] [Filter <-] StringProject(Passthrough)`) onto the resident GPU pipeline.
+        if !self.has_table(table) {
+            if let Some(batch) =
+                self.try_fuse_resident_aggregate_over_input(table, input, input_schema, aggregate)?
+            {
+                let batch = self.null_empty_groups(aggregate, batch)?;
+                return Ok(QueryHandle::from_record_batch(batch));
+            }
+        }
         let rows = self.execute(input)?.into_record_batch();
         if rows.num_columns() != input_schema.fields.len() {
             return Err(BoltError::Other(format!(
@@ -3160,6 +3170,292 @@ impl Engine {
         self.streaming_sources.borrow_mut().remove(table);
         self.gpu_tables.borrow_mut().remove(table);
         result
+    }
+
+    fn try_fuse_resident_aggregate_over_input(
+        &self,
+        outer_bind: &str,
+        input: &PhysicalPlan,
+        input_schema: &Schema,
+        aggregate: &PhysicalPlan,
+    ) -> BoltResult<Option<RecordBatch>> {
+        use crate::plan::logical_plan::Expr;
+        use crate::plan::physical_plan::StringProjectOutput;
+
+        fn unwrap_sp_chain(
+            node: &PhysicalPlan,
+        ) -> Option<(&str, Option<&Expr>, Option<&[Expr]>, Vec<String>)> {
+            let (mid, proj_exprs): (&PhysicalPlan, Option<&[Expr]>) = match node {
+                PhysicalPlan::Project {
+                    input: inner,
+                    exprs,
+                    ..
+                } => (inner.as_ref(), Some(exprs.as_slice())),
+                other => (other, None),
+            };
+            let (sp, filter_pred) = match mid {
+                PhysicalPlan::Filter {
+                    input: inner,
+                    predicate,
+                } => (inner.as_ref(), Some(predicate)),
+                other => (other, None),
+            };
+            let PhysicalPlan::StringProject {
+                table: tbl,
+                outputs: sp_outputs,
+                ..
+            } = sp
+            else {
+                return None;
+            };
+            let mut cols = Vec::with_capacity(sp_outputs.len());
+            for o in sp_outputs {
+                match o {
+                    StringProjectOutput::Passthrough { source } => cols.push(source.clone()),
+                    _ => return None,
+                }
+            }
+            Some((tbl.as_str(), filter_pred, proj_exprs, cols))
+        }
+
+        // Unwrap either a single `AggregateOverInput` (filter-only or computed-feed-only) or a
+        // 2-level nested `AggregateOverInput` (filter outer + `materialize_feeds` inner).
+        let (base_table, filter_pred, proj_exprs, passthrough_cols, eff_schema, agg_spec) =
+            match aggregate {
+                PhysicalPlan::Aggregate {
+                    pre: None,
+                    aggregate: agg_spec,
+                    ..
+                } => {
+                    let Some((tbl, fp, pe, pc)) = unwrap_sp_chain(input) else {
+                        return Ok(None);
+                    };
+                    (tbl, fp, pe, pc, input_schema, agg_spec)
+                }
+                PhysicalPlan::AggregateOverInput {
+                    input: inner_input,
+                    table: inner_bind,
+                    input_schema: inner_schema,
+                    aggregate: inner_agg,
+                } if !self.has_table(inner_bind) => {
+                    let PhysicalPlan::Aggregate {
+                        pre: None,
+                        aggregate: agg_spec,
+                        ..
+                    } = inner_agg.as_ref()
+                    else {
+                        return Ok(None);
+                    };
+                    let Some((outer_tbl, outer_fp, outer_pe, outer_pc)) = unwrap_sp_chain(input)
+                    else {
+                        return Ok(None);
+                    };
+                    // Outer projection (if any) must be a plain column passthrough matching `input_schema`.
+                    if let Some(ope) = outer_pe {
+                        if ope.len() != input_schema.fields.len()
+                            || ope
+                                .iter()
+                                .zip(&input_schema.fields)
+                                .any(|(e, f)| !matches!(e, Expr::Column(c) if c == &f.name))
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    let Some((inner_tbl, None, inner_pe, inner_pc)) = unwrap_sp_chain(inner_input)
+                    else {
+                        return Ok(None);
+                    };
+                    if inner_tbl != outer_bind {
+                        return Ok(None);
+                    }
+                    let _ = outer_pc;
+                    (
+                        outer_tbl,
+                        outer_fp,
+                        inner_pe,
+                        inner_pc,
+                        inner_schema,
+                        agg_spec,
+                    )
+                }
+                _ => return Ok(None),
+            };
+        let input_schema = eff_schema;
+        if agg_spec.group_by.is_empty() || agg_spec.group_by.len() > 2 {
+            return Ok(None);
+        }
+
+        let Ok(mut scan_schema) = crate::plan::TableProvider::schema(&self.provider, base_table)
+        else {
+            return Ok(None);
+        };
+        let Ok(resident) = self.ensure_gpu_table(base_table) else {
+            return Ok(None);
+        };
+        let reg = self.dict_registry.borrow();
+
+        let raw_exprs: Vec<Expr> = match proj_exprs {
+            Some(es) => es.to_vec(),
+            None => passthrough_cols.into_iter().map(Expr::Column).collect(),
+        };
+        if raw_exprs.len() != input_schema.fields.len() {
+            return Ok(None);
+        }
+
+        // Rewrite bare `Utf8` output columns to synthetic non-nullable `__dict_key_<col>` Int32
+        // columns (`NullSemantics` treats `__idx_` as nullable and appends hidden validity cols),
+        // build the fused `Projection` KernelSpec via `lower_physical`, and decode Utf8 keys after.
+        let mut utf8_out_to_base: HashMap<String, String> = HashMap::new();
+        let mut rewritten_exprs: Vec<Expr> = Vec::with_capacity(raw_exprs.len());
+        for (e, want_field) in raw_exprs.iter().zip(&input_schema.fields) {
+            if want_field.dtype == DataType::Utf8 {
+                let mut inner = e;
+                while let Expr::Alias(sub, _) = inner {
+                    inner = sub.as_ref();
+                }
+                let Expr::Column(base_col) = inner else {
+                    return Ok(None);
+                };
+                let Some(crate::cuda::dictionary_any::DictionaryColumnAny::I32(d)) =
+                    reg.dictionary(base_table, base_col)
+                else {
+                    return Ok(None);
+                };
+                if d.n_rows != resident.n_rows {
+                    return Ok(None);
+                }
+                for agg in &agg_spec.aggregates {
+                    if let crate::plan::logical_plan::AggregateExpr::Count(ce) = agg {
+                        if crate::exec::expr_agg::try_bare_column(ce)
+                            == Some(want_field.name.as_str())
+                        {
+                            // `COUNT(utf8_col)` must ignore NULL (`0`) codes; decline if nullable.
+                            if scan_schema.field(base_col).is_err_and(|_| true)
+                                || scan_schema.field(base_col).is_ok_and(|f| f.nullable)
+                            {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+                let dk_name = format!("__dict_key_{base_col}");
+                if scan_schema.field(&dk_name).is_err() {
+                    scan_schema.fields.push(crate::plan::Field::new(
+                        &dk_name,
+                        DataType::Int32,
+                        false,
+                    ));
+                }
+                utf8_out_to_base.insert(want_field.name.clone(), base_col.clone());
+                rewritten_exprs.push(Expr::Alias(
+                    Box::new(Expr::Column(dk_name)),
+                    want_field.name.clone(),
+                ));
+            } else {
+                let mut inner = e.clone();
+                if let Expr::Alias(sub, _) = inner {
+                    inner = *sub;
+                }
+                rewritten_exprs.push(Expr::Alias(Box::new(inner), want_field.name.clone()));
+            }
+        }
+
+        let base_scan = LogicalPlan::Scan {
+            table: base_table.to_string(),
+            projection: None,
+            schema: scan_schema,
+        };
+        let scan_or_filt = match filter_pred {
+            Some(p) => LogicalPlan::Filter {
+                input: Box::new(base_scan),
+                predicate: p.clone(),
+            },
+            None => base_scan,
+        };
+        let proj_logical = LogicalPlan::Project {
+            input: Box::new(scan_or_filt),
+            exprs: rewritten_exprs,
+        };
+        let Ok(mut proj_phys) = crate::plan::lower_physical(&proj_logical) else {
+            return Ok(None);
+        };
+        let nb = EngineProvider {
+            base: &self.provider,
+            tables: &self.tables,
+            streaming: self.streaming_sources.borrow(),
+        };
+        crate::plan::physical_plan::populate_input_validity(&mut proj_phys, &nb);
+        drop(nb);
+        let PhysicalPlan::Projection {
+            kernel: pre_spec, ..
+        } = proj_phys
+        else {
+            return Ok(None);
+        };
+
+        let mut rw_agg = agg_spec.clone();
+        let mut utf8_key_positions: Vec<(usize, String)> = Vec::new();
+        for (pos, &key_ord) in rw_agg.group_by.iter().enumerate() {
+            if rw_agg.inputs[key_ord].dtype == DataType::Utf8 {
+                let Some(base_col) = utf8_out_to_base.get(&rw_agg.inputs[key_ord].name) else {
+                    return Ok(None);
+                };
+                utf8_key_positions.push((pos, base_col.clone()));
+                rw_agg.inputs[key_ord].dtype = DataType::Int32;
+                if let Some(v) = rw_agg.input_has_validity.get_mut(key_ord) {
+                    *v = false;
+                }
+                rw_agg.output_schema.fields[pos].dtype = DataType::Int32;
+            }
+        }
+        // Any unused pass-through Utf8 input in `rw_agg.inputs` that is not referenced by
+        // `group_by` or `aggregates` is updated to `Int32` to match `pre_spec.outputs`.
+        for io in &mut rw_agg.inputs {
+            if io.dtype == DataType::Utf8 && utf8_out_to_base.contains_key(&io.name) {
+                io.dtype = DataType::Int32;
+            }
+        }
+
+        let Some(code_batch) =
+            crate::exec::groupby_with_pre::try_execute_fused_resident_with_dicts(
+                &pre_spec, &rw_agg, &resident, &reg, base_table,
+            )?
+        else {
+            return Ok(None);
+        };
+
+        let mut cols: Vec<ArrayRef> = code_batch.columns().to_vec();
+        for (pos, base_col) in utf8_key_positions {
+            let Some(dict) = reg.dictionary(base_table, &base_col) else {
+                return Ok(None);
+            };
+            let dict_slice = dict.dictionary();
+            let codes = cols[pos]
+                .as_any()
+                .downcast_ref::<arrow_array::Int32Array>()
+                .ok_or_else(|| BoltError::Other("expected Int32Array for Utf8 group key".into()))?;
+            let str_arr: arrow_array::StringArray = codes
+                .values()
+                .iter()
+                .map(|&c| {
+                    if c <= 0 {
+                        None
+                    } else {
+                        dict_slice.get((c as usize) - 1).map(String::as_str)
+                    }
+                })
+                .collect();
+            cols[pos] = Arc::new(str_arr);
+        }
+        let arrow_schema =
+            crate::exec::groupby_common::build_output_arrow_schema(&agg_spec.output_schema, &cols)?;
+        Ok(Some(RecordBatch::try_new(arrow_schema, cols).map_err(
+            |e| {
+                BoltError::Other(format!(
+                    "failed to rebuild Utf8 AggregateOverInput batch: {e}"
+                ))
+            },
+        )?))
     }
 
     /// [`Engine::materialize_table`] extended with every rewriter-synthesised
@@ -4356,25 +4652,14 @@ impl Engine {
                 let mut skip_null_empty_groups = false;
                 let out = match (!aggregate.group_by.is_empty(), pre.is_some()) {
                     (true, true) => {
-                        let synthetic = |name: &str| {
-                            let original = name.strip_prefix("__idx_")?;
-                            let registry = self.dict_registry.borrow();
-                            let dict = registry.dictionary(table, original)?;
-                            let ptr = match dict {
-                                crate::cuda::dictionary_any::DictionaryColumnAny::I32(d) => {
-                                    d.indices.device_ptr()
-                                }
-                                crate::cuda::dictionary_any::DictionaryColumnAny::I64(d) => {
-                                    d.indices.device_ptr()
-                                }
-                            };
-                            Some((dict.index_dtype(), ptr))
-                        };
-                        let fast = match self.ensure_gpu_table(table) {
-                            Ok(resident) => crate::exec::groupby_with_pre::try_execute_resident(
-                                phys, &resident, &synthetic,
-                            )?,
-                            Err(_) => None,
+                        let fast = match (self.ensure_gpu_table(table), pre.as_ref()) {
+                            (Ok(resident), Some(pre_spec)) => {
+                                let reg = self.dict_registry.borrow();
+                                crate::exec::groupby_with_pre::try_execute_fused_resident_with_dicts(
+                                    pre_spec, aggregate, &resident, &reg, table,
+                                )?
+                            }
+                            _ => None,
                         };
                         match fast {
                             Some(b) => {
@@ -4396,8 +4681,11 @@ impl Engine {
                     (true, false) => {
                         let fast = match self.ensure_gpu_table(table) {
                             Ok(resident) => {
-                                crate::exec::groupby::try_execute_groupby_resident_only(
-                                    phys, &resident,
+                                let reg = self.dict_registry.borrow();
+                                crate::exec::groupby::try_execute_groupby_resident_with_dicts(
+                                    phys,
+                                    &resident,
+                                    Some((&reg, table)),
                                 )
                             }
                             Err(_) => None,
