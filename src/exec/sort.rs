@@ -174,10 +174,136 @@ pub(crate) fn sort_key_values(values: &arrow_array::ArrayRef) -> arrow_array::Ar
     }
 }
 
+fn is_already_sorted(batch: &RecordBatch, sort_exprs: &[SortExpr]) -> bool {
+    use arrow_array::types::{Date32Type, Int32Type, Int64Type};
+    use arrow_array::{
+        cast::AsArray, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, TimestampSecondArray,
+    };
+    use std::cmp::Ordering;
+
+    let n = batch.num_rows();
+    if sort_exprs.is_empty() || sort_exprs.len() > 2 {
+        return false;
+    }
+    enum KeyCol<'a> {
+        I32(&'a [i32], Option<&'a arrow_buffer::NullBuffer>),
+        I64(&'a [i64], Option<&'a arrow_buffer::NullBuffer>),
+        Utf8(&'a StringArray),
+    }
+    let cmp_cell =
+        |kc: &KeyCol<'_>, a: usize, b: usize, desc: bool, nulls_first: bool| -> Ordering {
+            let is_null = |r: usize| match kc {
+                KeyCol::I32(_, nb) | KeyCol::I64(_, nb) => nb.is_some_and(|n| n.is_null(r)),
+                KeyCol::Utf8(sa) => sa.is_null(r),
+            };
+            match (is_null(a), is_null(b)) {
+                (true, true) => Ordering::Equal,
+                (true, false) => {
+                    if nulls_first {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                (false, true) => {
+                    if nulls_first {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                (false, false) => {
+                    let ord = match kc {
+                        KeyCol::I32(s, _) => s[a].cmp(&s[b]),
+                        KeyCol::I64(s, _) => s[a].cmp(&s[b]),
+                        KeyCol::Utf8(sa) => sa.value(a).cmp(sa.value(b)),
+                    };
+                    if desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                }
+            }
+        };
+
+    let mut keys: Vec<(KeyCol<'_>, bool, bool)> = Vec::with_capacity(sort_exprs.len());
+    for se in sort_exprs {
+        let Ok(col_name) = expr_to_column_name(&se.expr) else {
+            return false;
+        };
+        let Ok(idx) = batch.schema().index_of(&col_name) else {
+            return false;
+        };
+        let col = batch.column(idx);
+        let kc = match col.data_type() {
+            arrow_schema::DataType::Int32 => {
+                let a = col.as_primitive::<Int32Type>();
+                KeyCol::I32(a.values(), a.nulls())
+            }
+            arrow_schema::DataType::Date32 => {
+                let a = col.as_primitive::<Date32Type>();
+                KeyCol::I32(a.values(), a.nulls())
+            }
+            arrow_schema::DataType::Int64 => {
+                let a = col.as_primitive::<Int64Type>();
+                KeyCol::I64(a.values(), a.nulls())
+            }
+            arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Second, _) => {
+                let Some(a) = col.as_any().downcast_ref::<TimestampSecondArray>() else {
+                    return false;
+                };
+                KeyCol::I64(a.values(), a.nulls())
+            }
+            arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, _) => {
+                let Some(a) = col.as_any().downcast_ref::<TimestampMillisecondArray>() else {
+                    return false;
+                };
+                KeyCol::I64(a.values(), a.nulls())
+            }
+            arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, _) => {
+                let Some(a) = col.as_any().downcast_ref::<TimestampMicrosecondArray>() else {
+                    return false;
+                };
+                KeyCol::I64(a.values(), a.nulls())
+            }
+            arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, _) => {
+                let Some(a) = col.as_any().downcast_ref::<TimestampNanosecondArray>() else {
+                    return false;
+                };
+                KeyCol::I64(a.values(), a.nulls())
+            }
+            arrow_schema::DataType::Utf8 => {
+                let Some(sa) = col.as_any().downcast_ref::<StringArray>() else {
+                    return false;
+                };
+                KeyCol::Utf8(sa)
+            }
+            _ => return false,
+        };
+        keys.push((kc, se.descending, se.nulls_first));
+    }
+
+    for r in 1..n {
+        for &(ref kc, desc, nf) in &keys {
+            match cmp_cell(kc, r - 1, r, desc, nf) {
+                Ordering::Less => break,
+                Ordering::Equal => continue,
+                Ordering::Greater => return false,
+            }
+        }
+    }
+    true
+}
+
 /// Apply ORDER BY to the input handle.
 pub fn execute_sort(input: QueryHandle, sort_exprs: &[SortExpr]) -> BoltResult<QueryHandle> {
     let batch = input.into_record_batch();
     if batch.num_rows() == 0 || sort_exprs.is_empty() {
+        return Ok(QueryHandle::from_record_batch(batch));
+    }
+    if gpu_sort_override().is_none() && is_already_sorted(&batch, sort_exprs) {
         return Ok(QueryHandle::from_record_batch(batch));
     }
 
