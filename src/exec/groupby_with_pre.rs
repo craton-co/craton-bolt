@@ -57,7 +57,8 @@ use crate::jit::compile_ptx;
 use crate::jit::hash_kernels::{packed_validity_word_count, I64_EMPTY_SENTINEL};
 use crate::jit::ptx_gen::{
     compile_direct_groupby_kernel, compile_direct_unpack_kernel, compile_fused_groupby_kernel,
-    compile_hash_unpack_kernel, output_input_dependencies, output_nullable_input_deps,
+    compile_hash_unpack_kernel, compile_radix_count_kernel, compile_radix_scatter_kernel,
+    compile_radix_tile_agg_kernel, output_input_dependencies, output_nullable_input_deps,
     FusedGroupAgg, FusedGroupKey, FUSED_GROUPBY_BLOCK_SIZE,
 };
 use crate::plan::logical_plan::{AggregateExpr, BinaryOp, DataType, Expr, Literal, TimeUnit};
@@ -133,6 +134,8 @@ const RES_FILL_DEC_MINMAX: &str = "bolt_res_fill_dec_minmax";
 const RES_BITSET_COUNTS: &str = "bolt_bitset_block_counts";
 const RES_UNPACK_BITS: &str = "bolt_res_unpack_bits";
 const RES_BLOCK_SCAN: &str = "bolt_bitset_block_scan";
+const RES_U32_SCAN_BLOCKS: &str = "bolt_u32_scan_blocks";
+const RES_U32_ADD_BASES: &str = "bolt_u32_add_bases";
 
 fn resident_groupby_ptx() -> String {
     format!(
@@ -373,6 +376,108 @@ BSCAN_TOTAL:
     st.global.u32 [%rd2], %r3;
     ret;
 }}
+
+.visible .entry {RES_U32_SCAN_BLOCKS}(
+    .param .u64 p_in,
+    .param .u64 p_excl,
+    .param .u64 p_block_totals,
+    .param .u32 p_n
+)
+{{
+    .shared .align 4 .b8 s_scan[1024];
+    .reg .pred %p<5>;
+    .reg .b32 %r<13>;
+    .reg .b64 %rd<13>;
+
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %ctaid.x;
+    shl.b32 %r2, %r1, 8;
+    add.u32 %r3, %r2, %r0;
+    ld.param.u64 %rd0, [p_in];
+    ld.param.u64 %rd1, [p_excl];
+    ld.param.u64 %rd2, [p_block_totals];
+    ld.param.u32 %r4, [p_n];
+    cvta.to.global.u64 %rd0, %rd0;
+    cvta.to.global.u64 %rd1, %rd1;
+    cvta.to.global.u64 %rd2, %rd2;
+
+    mov.u32 %r5, 0;
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra USCAN_LOAD_DONE;
+    mul.wide.u32 %rd3, %r3, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.u32 %r5, [%rd4];
+USCAN_LOAD_DONE:
+    mov.u64 %rd8, s_scan;
+    mul.wide.u32 %rd9, %r0, 4;
+    add.u64 %rd10, %rd8, %rd9;
+    mov.u32 %r8, %r5;
+    st.shared.u32 [%rd10], %r8;
+    bar.sync 0;
+
+    mov.u32 %r9, 1;
+USCAN_STEP:
+    mov.u32 %r10, 0;
+    setp.ge.u32 %p1, %r0, %r9;
+    @!%p1 bra USCAN_BAR;
+    sub.u32 %r11, %r0, %r9;
+    mul.wide.u32 %rd11, %r11, 4;
+    add.u64 %rd12, %rd8, %rd11;
+    ld.shared.u32 %r10, [%rd12];
+USCAN_BAR:
+    bar.sync 0;
+    add.u32 %r8, %r8, %r10;
+    st.shared.u32 [%rd10], %r8;
+    bar.sync 0;
+    shl.b32 %r9, %r9, 1;
+    setp.lt.u32 %p2, %r9, 256;
+    @%p2 bra USCAN_STEP;
+
+    @%p0 bra USCAN_BLK;
+    sub.u32 %r12, %r8, %r5;
+    mul.wide.u32 %rd5, %r3, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    st.global.u32 [%rd6], %r12;
+USCAN_BLK:
+    setp.ne.u32 %p3, %r0, 255;
+    @%p3 ret;
+    mul.wide.u32 %rd7, %r1, 4;
+    add.u64 %rd7, %rd2, %rd7;
+    st.global.u32 [%rd7], %r8;
+    ret;
+}}
+
+.visible .entry {RES_U32_ADD_BASES}(
+    .param .u64 p_excl,
+    .param .u64 p_block_bases,
+    .param .u32 p_n
+)
+{{
+    .reg .pred %p<2>;
+    .reg .b32 %r<7>;
+    .reg .b64 %rd<7>;
+
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %ctaid.x;
+    shl.b32 %r2, %r1, 8;
+    add.u32 %r3, %r2, %r0;
+    ld.param.u32 %r4, [p_n];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 ret;
+    ld.param.u64 %rd0, [p_excl];
+    ld.param.u64 %rd1, [p_block_bases];
+    cvta.to.global.u64 %rd0, %rd0;
+    cvta.to.global.u64 %rd1, %rd1;
+    mul.wide.u32 %rd2, %r1, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    ld.global.nc.u32 %r5, [%rd3];
+    mul.wide.u32 %rd4, %r3, 4;
+    add.u64 %rd5, %rd0, %rd4;
+    ld.global.u32 %r6, [%rd5];
+    add.u32 %r6, %r6, %r5;
+    st.global.u32 [%rd5], %r6;
+    ret;
+}}
 "#
     )
 }
@@ -390,7 +495,7 @@ fn launch_res_grid_op(
     let module = module_cache::get_or_build_debug_keyed(
         module_path!(),
         RES_BITSET_COUNTS,
-        &"groupby_resident_ops_v4",
+        &"groupby_resident_ops_v5",
         None,
         || Ok(resident_groupby_ptx()),
     )?;
@@ -1698,26 +1803,24 @@ fn try_execute_fused_resident_inner(
     };
 
     if let Some((r_slots, span1_stride, key_bounds)) = direct_plan {
-        let shmem_slots = if r_slots <= 1024
-            && !fused_aggs.iter().any(|a| {
-                matches!(
-                    a,
-                    FusedGroupAgg::Reduce {
-                        op: ReduceOp::Min | ReduceOp::Max,
-                        in_dtype: DataType::Float32
-                            | DataType::Float64
-                            | DataType::Decimal128(_, _),
-                        ..
-                    } | FusedGroupAgg::Reduce {
-                        op: ReduceOp::Sum,
-                        in_dtype: DataType::Int64 | DataType::Decimal128(_, _),
-                        ..
-                    } | FusedGroupAgg::Avg {
-                        in_dtype: DataType::Decimal128(_, _),
-                        ..
-                    }
-                )
-            }) {
+        let can_shmem_aggs = !fused_aggs.iter().any(|a| {
+            matches!(
+                a,
+                FusedGroupAgg::Reduce {
+                    op: ReduceOp::Min | ReduceOp::Max,
+                    in_dtype: DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _),
+                    ..
+                } | FusedGroupAgg::Reduce {
+                    op: ReduceOp::Sum,
+                    in_dtype: DataType::Int64 | DataType::Decimal128(_, _),
+                    ..
+                } | FusedGroupAgg::Avg {
+                    in_dtype: DataType::Decimal128(_, _),
+                    ..
+                }
+            )
+        });
+        let shmem_slots = if r_slots <= 1024 && can_shmem_aggs {
             let pres_b = r_slots.div_ceil(4) * 4;
             let cnt_b = if needs_count { r_slots * 4 } else { 0 };
             let agg_b: usize = fused_aggs
@@ -1737,93 +1840,422 @@ fn try_execute_fused_resident_inner(
             None
         };
 
-        const DIRECT_GB_ENTRY: &str = "bolt_direct_groupby";
+        const TILE_SLOTS: usize = 2048;
+        const RADIX_SCATTER_BLOCKS: u32 = 60;
+        const RADIX_SCATTER_THREADS: u32 = 512;
+        const RADIX_MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+        let tile_shmem_bytes: usize = 256
+            + if needs_count { TILE_SLOTS * 4 } else { 0 }
+            + fused_aggs
+                .iter()
+                .map(|a| match *a {
+                    FusedGroupAgg::CountRow => 0,
+                    FusedGroupAgg::Reduce {
+                        op: ReduceOp::Min | ReduceOp::Max,
+                        in_dtype: DataType::Int32 | DataType::Date32,
+                        ..
+                    } => TILE_SLOTS * 4,
+                    _ => TILE_SLOTS * 8,
+                })
+                .sum::<usize>();
+        let val_row_bytes: usize = fused_aggs
+            .iter()
+            .map(|a| match *a {
+                FusedGroupAgg::CountRow => 0,
+                FusedGroupAgg::Reduce {
+                    in_dtype: DataType::Int32 | DataType::Date32 | DataType::Float32,
+                    ..
+                } => 4,
+                _ => 8,
+            })
+            .sum();
+        let scratch_bytes = n_rows.saturating_mul(2 + val_row_bytes);
+        let use_radix_tiles = can_shmem_aggs
+            && r_slots > 131_072
+            && n_rows >= 262_144
+            && tile_shmem_bytes <= 45_056
+            && scratch_bytes <= RADIX_MAX_SCRATCH_BYTES
+            && {
+                let pooled = crate::cuda::mem_pool::POOL.total_pooled_bytes();
+                let driver_free = cuda_sys::mem_get_info().map_or(0, |(f, _)| f);
+                scratch_bytes <= driver_free.saturating_add(pooled) / 3
+            };
+
         const DIRECT_UNPACK_ENTRY: &str = "bolt_direct_unpack";
-        let gb_mod = module_cache::get_or_build_debug_keyed(
-            module_path!(),
-            DIRECT_GB_ENTRY,
-            &(
-                "direct_gb_v3",
-                shmem_slots,
-                &pre_spec_no_val,
-                &fused_keys,
-                &fused_aggs,
-            ),
-            None,
-            || {
-                compile_direct_groupby_kernel(
-                    pre_spec_no_val,
-                    &fused_keys,
-                    &fused_aggs,
-                    shmem_slots,
-                    DIRECT_GB_ENTRY,
-                )
-            },
-        )?;
-        let gb_fn = gb_mod.function(DIRECT_GB_ENTRY)?;
-
         let n_words = r_slots.div_ceil(32);
-        let present_bits = GpuVec::<u32>::zeros_async(n_words, stream.raw())?;
-        let count_buf = if needs_count {
-            Some(GpuVec::<u32>::zeros_async(r_slots, stream.raw())?)
-        } else {
-            None
-        };
-        let Some(acc_bufs) = alloc_acc_bufs(r_slots)? else {
-            return Ok(None);
-        };
-
-        let mut ptrs: Vec<CUdeviceptr> =
-            Vec::with_capacity(input_ptrs.len() + validity_ptrs.len() + 2 + acc_bufs.len());
-        ptrs.extend_from_slice(input_ptrs);
-        ptrs.extend_from_slice(validity_ptrs);
-        ptrs.push(present_bits.device_ptr());
-        if let Some(cb) = &count_buf {
-            ptrs.push(cb.device_ptr());
-        }
-        for ab in &acc_bufs {
-            if let Some(p) = ab.ptr() {
-                ptrs.push(p);
-            }
-        }
         let mut min0_u64 = key_bounds[0].0 as u64;
         let mut min1_u64 = key_bounds.get(1).map_or(0, |x| x.0 as u64);
         let mut span1_u32 = span1_stride;
 
-        let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 4);
-        for p in ptrs.iter_mut() {
-            params.push(p as *mut CUdeviceptr as *mut c_void);
-        }
-        params.push(&mut n_rows_u32 as *mut u32 as *mut c_void);
-        params.push(&mut min0_u64 as *mut u64 as *mut c_void);
-        if n_keys == 2 {
-            params.push(&mut min1_u64 as *mut u64 as *mut c_void);
-            params.push(&mut span1_u32 as *mut u32 as *mut c_void);
-        }
+        let (present_bits, count_buf, acc_bufs) = if use_radix_tiles {
+            const RADIX_COUNT_ENTRY: &str = "bolt_radix_count";
+            const RADIX_SCATTER_ENTRY: &str = "bolt_radix_scatter";
+            const RADIX_TILE_ENTRY: &str = "bolt_radix_tile_agg";
 
-        let gb_grid = if shmem_slots.is_some() {
-            grid_x.min(240)
+            let count_mod = module_cache::get_or_build_debug_keyed(
+                module_path!(),
+                RADIX_COUNT_ENTRY,
+                &("radix_cnt_v1", &pre_spec_no_val, &fused_keys),
+                None,
+                || compile_radix_count_kernel(&pre_spec_no_val, &fused_keys, RADIX_COUNT_ENTRY),
+            )?;
+            let scatter_mod = module_cache::get_or_build_debug_keyed(
+                module_path!(),
+                RADIX_SCATTER_ENTRY,
+                &("radix_scat_v1", &pre_spec_no_val, &fused_keys, &fused_aggs),
+                None,
+                || {
+                    compile_radix_scatter_kernel(
+                        &pre_spec_no_val,
+                        &fused_keys,
+                        &fused_aggs,
+                        RADIX_SCATTER_ENTRY,
+                    )
+                },
+            )?;
+            let tile_mod = module_cache::get_or_build_debug_keyed(
+                module_path!(),
+                RADIX_TILE_ENTRY,
+                &("radix_tile_v1", &fused_aggs),
+                None,
+                || compile_radix_tile_agg_kernel(&fused_aggs, RADIX_TILE_ENTRY),
+            )?;
+            let count_fn = count_mod.function(RADIX_COUNT_ENTRY)?;
+            let scatter_fn = scatter_mod.function(RADIX_SCATTER_ENTRY)?;
+            let tile_fn = tile_mod.function(RADIX_TILE_ENTRY)?;
+
+            let n_parts = r_slots.div_ceil(TILE_SLOTS);
+            debug_assert!(n_parts <= 2048);
+            let m_hist = n_parts * (RADIX_SCATTER_BLOCKS as usize);
+            let n_hblocks = m_hist.div_ceil(PRE_BLOCK_SIZE as usize).max(1);
+            debug_assert!(n_hblocks <= 1024);
+
+            let block_hist = GpuVec::<u32>::uninit(m_hist)?;
+            let block_offs = GpuVec::<u32>::uninit(m_hist)?;
+            let hscan_btot = GpuVec::<u32>::uninit(n_hblocks)?;
+            let hscan_bbases = GpuVec::<u32>::uninit(n_hblocks)?;
+            let total_surv_gpu = GpuVec::<u32>::uninit(1)?;
+            let tmp_slot = GpuVec::<u16>::uninit(n_rows)?;
+            let mut tmp_aggs: Vec<Option<OutGpuCol>> = Vec::with_capacity(fused_aggs.len());
+            for &fa in &fused_aggs {
+                let col = match fa {
+                    FusedGroupAgg::CountRow => None,
+                    FusedGroupAgg::Avg { .. } => {
+                        Some(OutGpuCol::F64(GpuVec::<f64>::uninit(n_rows)?))
+                    }
+                    FusedGroupAgg::Reduce { in_dtype, .. } => Some(match in_dtype {
+                        DataType::Int32 | DataType::Date32 => {
+                            OutGpuCol::I32(GpuVec::<i32>::uninit(n_rows)?)
+                        }
+                        DataType::Float32 => OutGpuCol::F32(GpuVec::<f32>::uninit(n_rows)?),
+                        DataType::Float64 => OutGpuCol::F64(GpuVec::<f64>::uninit(n_rows)?),
+                        DataType::Int64 | DataType::Timestamp(_, _) => {
+                            OutGpuCol::I64(GpuVec::<i64>::uninit(n_rows)?)
+                        }
+                        _ => unreachable!(),
+                    }),
+                };
+                tmp_aggs.push(col);
+            }
+
+            let present_bits = GpuVec::<u32>::uninit(n_words)?;
+            let count_buf = if needs_count {
+                Some(GpuVec::<u32>::uninit(r_slots)?)
+            } else {
+                None
+            };
+            let mut acc_bufs: Vec<AccBuf> = Vec::with_capacity(fused_aggs.len());
+            for &fa in &fused_aggs {
+                let ab = match fa {
+                    FusedGroupAgg::CountRow => AccBuf::None,
+                    FusedGroupAgg::Avg { .. } => AccBuf::F64(GpuVec::<f64>::uninit(r_slots)?),
+                    FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
+                        (ReduceOp::Sum, DataType::Int32)
+                        | (
+                            ReduceOp::Min | ReduceOp::Max,
+                            DataType::Int64 | DataType::Timestamp(_, _),
+                        ) => AccBuf::I64(GpuVec::<i64>::uninit(r_slots)?),
+                        (ReduceOp::Sum, DataType::Float32 | DataType::Float64) => {
+                            AccBuf::F64(GpuVec::<f64>::uninit(r_slots)?)
+                        }
+                        (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32) => {
+                            AccBuf::I32(GpuVec::<i32>::uninit(r_slots)?)
+                        }
+                        _ => unreachable!(),
+                    },
+                };
+                acc_bufs.push(ab);
+            }
+
+            let mut n_parts_u32 = n_rows_to_u32(n_parts)?;
+            cuda_sys::ensure_ctx_current()?;
+
+            // 1a. `bolt_radix_count`
+            {
+                let mut cptrs: Vec<CUdeviceptr> = Vec::with_capacity(input_ptrs.len() + 1);
+                cptrs.extend_from_slice(&input_ptrs);
+                cptrs.push(block_hist.device_ptr());
+                let mut cparams: Vec<*mut c_void> = Vec::with_capacity(cptrs.len() + 5);
+                for p in cptrs.iter_mut() {
+                    cparams.push(p as *mut CUdeviceptr as *mut c_void);
+                }
+                cparams.push(&mut n_rows_u32 as *mut u32 as *mut c_void);
+                cparams.push(&mut n_parts_u32 as *mut u32 as *mut c_void);
+                cparams.push(&mut min0_u64 as *mut u64 as *mut c_void);
+                if n_keys == 2 {
+                    cparams.push(&mut min1_u64 as *mut u64 as *mut c_void);
+                    cparams.push(&mut span1_u32 as *mut u32 as *mut c_void);
+                }
+                unsafe {
+                    cuda_sys::check(cuda_sys::cuLaunchKernel(
+                        count_fn.raw(),
+                        RADIX_SCATTER_BLOCKS,
+                        1,
+                        1,
+                        RADIX_SCATTER_THREADS,
+                        1,
+                        1,
+                        0,
+                        stream.raw(),
+                        cparams.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ))?;
+                }
+                block_hist.mark_stream_use(stream.raw());
+            }
+
+            // 1b. Exclusive prefix sum over `block_hist[0..m_hist]` -> `block_offs` + `total_surv_gpu`.
+            {
+                let mut p_in = block_hist.device_ptr();
+                let mut p_excl = block_offs.device_ptr();
+                let mut p_btot = hscan_btot.device_ptr();
+                let mut mh_u32 = n_rows_to_u32(m_hist)?;
+                let mut p1: [*mut c_void; 4] = [
+                    &mut p_in as *mut CUdeviceptr as *mut c_void,
+                    &mut p_excl as *mut CUdeviceptr as *mut c_void,
+                    &mut p_btot as *mut CUdeviceptr as *mut c_void,
+                    &mut mh_u32 as *mut u32 as *mut c_void,
+                ];
+                launch_res_op(RES_U32_SCAN_BLOCKS, m_hist, &mut p1, &stream)?;
+                block_offs.mark_stream_use(stream.raw());
+                hscan_btot.mark_stream_use(stream.raw());
+
+                let mut p_bbases = hscan_bbases.device_ptr();
+                let mut p_tsurv = total_surv_gpu.device_ptr();
+                let mut nhb_u32 = n_rows_to_u32(n_hblocks)?;
+                let mut p2: [*mut c_void; 4] = [
+                    &mut p_btot as *mut CUdeviceptr as *mut c_void,
+                    &mut p_bbases as *mut CUdeviceptr as *mut c_void,
+                    &mut p_tsurv as *mut CUdeviceptr as *mut c_void,
+                    &mut nhb_u32 as *mut u32 as *mut c_void,
+                ];
+                launch_res_grid_op(RES_BLOCK_SCAN, 1, 1024, &mut p2, &stream)?;
+                hscan_bbases.mark_stream_use(stream.raw());
+                total_surv_gpu.mark_stream_use(stream.raw());
+
+                let mut p3: [*mut c_void; 3] = [
+                    &mut p_excl as *mut CUdeviceptr as *mut c_void,
+                    &mut p_bbases as *mut CUdeviceptr as *mut c_void,
+                    &mut mh_u32 as *mut u32 as *mut c_void,
+                ];
+                launch_res_op(RES_U32_ADD_BASES, m_hist, &mut p3, &stream)?;
+            }
+
+            // 1c. `bolt_radix_scatter`
+            {
+                let mut sptrs: Vec<CUdeviceptr> =
+                    Vec::with_capacity(input_ptrs.len() + 2 + tmp_aggs.len());
+                sptrs.extend_from_slice(&input_ptrs);
+                sptrs.push(block_offs.device_ptr());
+                sptrs.push(tmp_slot.device_ptr());
+                for ta in &tmp_aggs {
+                    if let Some(c) = ta {
+                        sptrs.push(c.ptr());
+                    }
+                }
+                let mut sparams: Vec<*mut c_void> = Vec::with_capacity(sptrs.len() + 5);
+                for p in sptrs.iter_mut() {
+                    sparams.push(p as *mut CUdeviceptr as *mut c_void);
+                }
+                sparams.push(&mut n_rows_u32 as *mut u32 as *mut c_void);
+                sparams.push(&mut n_parts_u32 as *mut u32 as *mut c_void);
+                sparams.push(&mut min0_u64 as *mut u64 as *mut c_void);
+                if n_keys == 2 {
+                    sparams.push(&mut min1_u64 as *mut u64 as *mut c_void);
+                    sparams.push(&mut span1_u32 as *mut u32 as *mut c_void);
+                }
+                unsafe {
+                    cuda_sys::check(cuda_sys::cuLaunchKernel(
+                        scatter_fn.raw(),
+                        RADIX_SCATTER_BLOCKS,
+                        1,
+                        1,
+                        RADIX_SCATTER_THREADS,
+                        1,
+                        1,
+                        0,
+                        stream.raw(),
+                        sparams.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ))?;
+                }
+                tmp_slot.mark_stream_use(stream.raw());
+                for ta in &tmp_aggs {
+                    if let Some(c) = ta {
+                        c.mark_stream_use(stream.raw());
+                    }
+                }
+            }
+
+            // 2. `bolt_radix_tile_agg`
+            {
+                let mut tptrs: Vec<CUdeviceptr> =
+                    Vec::with_capacity(4 + tmp_aggs.len() + 1 + acc_bufs.len());
+                tptrs.push(block_offs.device_ptr());
+                tptrs.push(total_surv_gpu.device_ptr());
+                tptrs.push(tmp_slot.device_ptr());
+                for ta in &tmp_aggs {
+                    if let Some(c) = ta {
+                        tptrs.push(c.ptr());
+                    }
+                }
+                tptrs.push(present_bits.device_ptr());
+                if let Some(cb) = &count_buf {
+                    tptrs.push(cb.device_ptr());
+                }
+                for ab in &acc_bufs {
+                    if let Some(p) = ab.ptr() {
+                        tptrs.push(p);
+                    }
+                }
+                let mut sblocks_u32 = RADIX_SCATTER_BLOCKS;
+                let mut r_slots_u32 = n_rows_to_u32(r_slots)?;
+                let mut nw_u32 = n_rows_to_u32(n_words)?;
+                let mut tparams: Vec<*mut c_void> = Vec::with_capacity(tptrs.len() + 4);
+                for p in tptrs.iter_mut() {
+                    tparams.push(p as *mut CUdeviceptr as *mut c_void);
+                }
+                tparams.push(&mut n_parts_u32 as *mut u32 as *mut c_void);
+                tparams.push(&mut sblocks_u32 as *mut u32 as *mut c_void);
+                tparams.push(&mut r_slots_u32 as *mut u32 as *mut c_void);
+                tparams.push(&mut nw_u32 as *mut u32 as *mut c_void);
+                unsafe {
+                    cuda_sys::check(cuda_sys::cuLaunchKernel(
+                        tile_fn.raw(),
+                        n_parts_u32,
+                        1,
+                        1,
+                        FUSED_GROUPBY_BLOCK_SIZE,
+                        1,
+                        1,
+                        0,
+                        stream.raw(),
+                        tparams.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ))?;
+                }
+                present_bits.mark_stream_use(stream.raw());
+                if let Some(cb) = &count_buf {
+                    cb.mark_stream_use(stream.raw());
+                }
+                for ab in &acc_bufs {
+                    match ab {
+                        AccBuf::None => {}
+                        AccBuf::I32(v) => v.mark_stream_use(stream.raw()),
+                        AccBuf::I64(v) => v.mark_stream_use(stream.raw()),
+                        AccBuf::F32(v) => v.mark_stream_use(stream.raw()),
+                        AccBuf::F64(v) => v.mark_stream_use(stream.raw()),
+                        AccBuf::Pair128(v) | AccBuf::Sum192(v) | AccBuf::DecMinMax(v) => {
+                            v.mark_stream_use(stream.raw())
+                        }
+                    }
+                }
+            }
+            (present_bits, count_buf, acc_bufs)
         } else {
-            grid_x.min(4096)
+            const DIRECT_GB_ENTRY: &str = "bolt_direct_groupby";
+            let gb_mod = module_cache::get_or_build_debug_keyed(
+                module_path!(),
+                DIRECT_GB_ENTRY,
+                &(
+                    "direct_gb_v3",
+                    shmem_slots,
+                    &pre_spec_no_val,
+                    &fused_keys,
+                    &fused_aggs,
+                ),
+                None,
+                || {
+                    compile_direct_groupby_kernel(
+                        &pre_spec_no_val,
+                        &fused_keys,
+                        &fused_aggs,
+                        shmem_slots,
+                        DIRECT_GB_ENTRY,
+                    )
+                },
+            )?;
+            let gb_fn = gb_mod.function(DIRECT_GB_ENTRY)?;
+
+            let present_bits = GpuVec::<u32>::zeros_async(n_words, stream.raw())?;
+            let count_buf = if needs_count {
+                Some(GpuVec::<u32>::zeros_async(r_slots, stream.raw())?)
+            } else {
+                None
+            };
+            let Some(acc_bufs) = alloc_acc_bufs(r_slots)? else {
+                return Ok(None);
+            };
+
+            let mut ptrs: Vec<CUdeviceptr> =
+                Vec::with_capacity(input_ptrs.len() + 2 + acc_bufs.len());
+            ptrs.extend_from_slice(&input_ptrs);
+            ptrs.push(present_bits.device_ptr());
+            if let Some(cb) = &count_buf {
+                ptrs.push(cb.device_ptr());
+            }
+            for ab in &acc_bufs {
+                if let Some(p) = ab.ptr() {
+                    ptrs.push(p);
+                }
+            }
+
+            let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 4);
+            for p in ptrs.iter_mut() {
+                params.push(p as *mut CUdeviceptr as *mut c_void);
+            }
+            params.push(&mut n_rows_u32 as *mut u32 as *mut c_void);
+            params.push(&mut min0_u64 as *mut u64 as *mut c_void);
+            if n_keys == 2 {
+                params.push(&mut min1_u64 as *mut u64 as *mut c_void);
+                params.push(&mut span1_u32 as *mut u32 as *mut c_void);
+            }
+
+            let gb_grid = if shmem_slots.is_some() {
+                grid_x.min(240)
+            } else {
+                grid_x.min(4096)
+            };
+            cuda_sys::ensure_ctx_current()?;
+            unsafe {
+                cuda_sys::check(cuda_sys::cuLaunchKernel(
+                    gb_fn.raw(),
+                    gb_grid,
+                    1,
+                    1,
+                    FUSED_GROUPBY_BLOCK_SIZE,
+                    1,
+                    1,
+                    0,
+                    stream.raw(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ))?;
+            }
+            drop(params);
+            drop(ptrs);
+            (present_bits, count_buf, acc_bufs)
         };
-        cuda_sys::ensure_ctx_current()?;
-        unsafe {
-            cuda_sys::check(cuda_sys::cuLaunchKernel(
-                gb_fn.raw(),
-                gb_grid,
-                1,
-                1,
-                FUSED_GROUPBY_BLOCK_SIZE,
-                1,
-                1,
-                0,
-                stream.raw(),
-                params.as_mut_ptr(),
-                ptr::null_mut(),
-            ))?;
-        }
-        drop(params);
-        drop(ptrs);
 
         // Prefix-count `present_bits` across `n_words` u32 words (`<= 131_072` words), scan
         // `block_totals` (`<= 512` blocks) into `block_bases` + `total_groups` on GPU, and launch

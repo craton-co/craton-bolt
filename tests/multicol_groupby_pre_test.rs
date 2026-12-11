@@ -1392,4 +1392,114 @@ fn e2e_resident_utf8_dict_groupby_interval_bounds_and_presorted_order_by() {
         .into_record_batch();
     assert!(metrics().counter(Counter::DevicePipelines).get() > dp2);
     assert_eq!(r_expr.num_rows(), 7);
+
+    // 4) 2-pass radix-tiled `.shared` GROUP BY (`r_slots > 131_072`, `n_rows >= 262_144`)
+    //    across 2-key and 1-key queries, multi-agg (`SUM`, `AVG`, `MIN`, `MAX`, `COUNT`),
+    //    `WHERE` filtering, and empty (`total_survivors == 0`) post-WHERE result.
+    let rad_n = 300_000usize;
+    let mut expected_rad: HashMap<(i32, i32), (f64, i64, i32, i32, i64)> = HashMap::new();
+    let mut rk1 = Vec::with_capacity(rad_n);
+    let mut rk2 = Vec::with_capacity(rad_n);
+    let mut rvf = Vec::with_capacity(rad_n);
+    let mut rvi = Vec::with_capacity(rad_n);
+    for i in 0..rad_n {
+        let a = (i % 50) as i32;
+        let b = ((i * 37) % 4_000) as i32;
+        let vf = ((i % 7) + 1) as f64 * 1.5;
+        let vi = ((i * 11) % 97) as i32 - 40;
+        rk1.push(a);
+        rk2.push(b);
+        rvf.push(vf);
+        rvi.push(vi);
+        if a < 40 {
+            let e = expected_rad
+                .entry((a, b))
+                .or_insert((0.0, 0, i32::MAX, i32::MIN, 0));
+            e.0 += vf;
+            e.1 += vi as i64;
+            e.2 = e.2.min(vi);
+            e.3 = e.3.max(vi);
+            e.4 += 1;
+        }
+    }
+    let rad_batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id1", ArrowDataType::Int32, false),
+            ArrowField::new("id2", ArrowDataType::Int32, false),
+            ArrowField::new("vf", ArrowDataType::Float64, false),
+            ArrowField::new("vi", ArrowDataType::Int32, false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(rk1)) as ArrayRef,
+            Arc::new(Int32Array::from(rk2)) as ArrayRef,
+            Arc::new(Float64Array::from(rvf)) as ArrayRef,
+            Arc::new(Int32Array::from(rvi)) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("rad_tbl", rad_batch).unwrap();
+
+    // `r_slots = 50 * 4001 = 200_050 > 131_072`, `rad_n = 300_000 >= 262_144` -> radix-tiled path!
+    let dp3 = metrics().counter(Counter::DevicePipelines).get();
+    let r_rad = engine
+        .sql("SELECT id1, id2, SUM(vf), SUM(vi), MIN(vi), MAX(vi), AVG(vf), COUNT(*) FROM rad_tbl WHERE id1 < 40 GROUP BY id1, id2")
+        .unwrap()
+        .into_record_batch();
+    assert!(metrics().counter(Counter::DevicePipelines).get() > dp3);
+    assert_eq!(r_rad.num_rows(), expected_rad.len());
+    let ca = r_rad
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let cb = r_rad
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let csf = r_rad
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let csi = r_rad
+        .column(3)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let cmn = r_rad
+        .column(4)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let cmx = r_rad
+        .column(5)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let cav = r_rad
+        .column(6)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let ccn = r_rad
+        .column(7)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    for row in 0..r_rad.num_rows() {
+        let want = expected_rad[&(ca.value(row), cb.value(row))];
+        assert!((csf.value(row) - want.0).abs() < 1e-6);
+        assert_eq!(csi.value(row), want.1);
+        assert_eq!(cmn.value(row), want.2);
+        assert_eq!(cmx.value(row), want.3);
+        assert!((cav.value(row) - want.0 / want.4 as f64).abs() < 1e-6);
+        assert_eq!(ccn.value(row), want.4);
+    }
+
+    let r_rad_empty = engine
+        .sql("SELECT id1, id2, SUM(vf), COUNT(*) FROM rad_tbl WHERE id1 > 999 GROUP BY id1, id2")
+        .unwrap()
+        .into_record_batch();
+    assert_eq!(r_rad_empty.num_rows(), 0);
 }
