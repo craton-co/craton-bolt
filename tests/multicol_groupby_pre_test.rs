@@ -1217,4 +1217,41 @@ fn e2e_direct_shmem_replace_bounds_sparse_high_card_and_worker_drop() {
         .unwrap()
         .into_record_batch();
     assert_eq!(med_empty.num_rows(), 0);
+
+    // 7) `execute_sql` plan-cache fast path + `get_or_build_debug_keyed` warm hit + DDL/DML invalidation.
+    let q_exec = "SELECT a, SUM(vf * 2.0) FROM med_direct WHERE a < 5 GROUP BY a;";
+    let r_exec1 = engine.execute_sql(q_exec).unwrap().into_record_batch();
+    let hits_before = metrics().counter(Counter::PtxCacheHits).get();
+    let r_exec2 = engine.execute_sql(q_exec).unwrap().into_record_batch();
+    assert!(
+        metrics().counter(Counter::PtxCacheHits).get() > hits_before,
+        "warm execute_sql query must hit debug-keyed PTX module cache"
+    );
+    assert_eq!(r_exec1.num_rows(), 5);
+    assert_eq!(r_exec2.num_rows(), 5);
+
+    engine
+        .execute_sql("INSERT INTO med_direct VALUES (3, 1, 100, 10.0);")
+        .unwrap();
+    let r_exec3 = engine.execute_sql(q_exec).unwrap().into_record_batch();
+    let sum_after: f64 = r_exec3
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .values()
+        .iter()
+        .sum();
+    let sum_before: f64 = r_exec1
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .values()
+        .iter()
+        .sum();
+    assert!(
+        (sum_after - (sum_before + 20.0)).abs() < 1e-6,
+        "INSERT must invalidate execute_sql plan cache: {sum_before} -> {sum_after}"
+    );
 }

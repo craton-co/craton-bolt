@@ -887,6 +887,15 @@ impl Engine {
             self.data_epoch.get(),
         )
     }
+
+    pub(crate) fn has_compiled_plan(&self, sql: &str) -> bool {
+        self.rewrites.is_empty()
+            && self
+                .compiled_plans
+                .borrow()
+                .map
+                .contains_key(&self.compiled_plan_key(sql))
+    }
 }
 
 /// Render a compiled plan for [`Engine::explain_sql`].

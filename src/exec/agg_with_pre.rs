@@ -716,12 +716,10 @@ pub fn try_execute_resident(
 
     // -- (3) Single-pass fused kernel: WHERE + pre-projection + block-reduce.
     const FUSED_SCALAR_ENTRY: &str = "bolt_fused_scalar_agg";
-    let module = module_cache::get_or_build_module(
+    let module = module_cache::get_or_build_debug_keyed(
         module_path!(),
-        format!(
-            "fused_scalar_v3:{}:{:?}:{:?}",
-            FUSED_SCALAR_ENTRY, pre_spec_rewritten, plans
-        ),
+        FUSED_SCALAR_ENTRY,
+        &("fused_scalar_v3", pre_spec_rewritten, &plans),
         None,
         || compile_fused_scalar_agg_kernel(pre_spec_rewritten, &plans, FUSED_SCALAR_ENTRY),
     )?;

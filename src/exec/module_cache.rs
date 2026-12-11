@@ -252,6 +252,7 @@ pub(crate) fn clear_all_caches() {
     HASHJOIN_CACHE.lock().clear();
     RADIXSORT_CACHE.lock().clear();
     COMPACTION_CACHE.lock().clear();
+    DEBUGSPEC_CACHE.lock().clear();
     // The lower PTX-text-hash cache in `jit_compiler` holds the actual loaded
     // `CudaModule` handles and keys WITHOUT any context/device — it is the real
     // source of cross-context stale handles, so it must be cleared too.
@@ -422,15 +423,39 @@ impl Default for LoadCounter {
 /// `PTX_CACHE_CAP_DEFAULT` in `jit::jit_compiler`.
 const KERNELSPEC_CACHE_CAP: usize = 256;
 
-/// `fmt::Write` → `Hasher` adapter so we can stream `Debug` output of a
-/// spec directly into a hasher with zero heap allocation.
-struct HasherWrite<'a, H: std::hash::Hasher>(&'a mut H);
+/// `fmt::Write` → dual-`Hasher` adapter so `hash128_for_device` streams a
+/// spec's `Debug` output once instead of twice, with zero heap allocation.
+struct DualHasherWrite<'a, H: std::hash::Hasher>(&'a mut H, &'a mut H);
 
-impl<H: std::hash::Hasher> std::fmt::Write for HasherWrite<'_, H> {
+impl<H: std::hash::Hasher> std::fmt::Write for DualHasherWrite<'_, H> {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.0.write(s.as_bytes());
+        let bytes = s.as_bytes();
+        self.0.write(bytes);
+        self.1.write(bytes);
         Ok(())
     }
+}
+
+/// Zero-allocation `fmt::Write` comparator that checks whether `write!(w, "{spec:?}")`
+/// equals an existing `target: &str` byte-for-byte without allocating a `String`.
+struct SliceEqWrite<'a>(&'a [u8]);
+
+impl std::fmt::Write for SliceEqWrite<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        match self.0.strip_prefix(s.as_bytes()) {
+            Some(rest) => {
+                self.0 = rest;
+                Ok(())
+            }
+            None => Err(std::fmt::Error),
+        }
+    }
+}
+
+fn debug_matches_str<S: std::fmt::Debug + ?Sized>(spec: &S, target: &str) -> bool {
+    use std::fmt::Write as _;
+    let mut w = SliceEqWrite(target.as_bytes());
+    write!(w, "{spec:?}").is_ok() && w.0.is_empty()
 }
 
 /// Compute the 128-bit content fingerprint `(hi, lo)` of a spec's `Debug`
@@ -467,14 +492,12 @@ fn hash128_for_device<S: std::fmt::Debug + ?Sized>(
     let mut hi = DefaultHasher::new();
     hi.write_u8(hi_byte);
     hi.write_i32(dev);
-    // Both arms are unreachable in practice; degrade to a benign cache miss
-    // rather than panic if Debug formatting ever fails.
-    let _ = write!(HasherWrite(&mut hi), "{:?}", spec);
 
     let mut lo = DefaultHasher::new();
     lo.write_u8(lo_byte);
     lo.write_i32(dev);
-    let _ = write!(HasherWrite(&mut lo), "{:?}", spec);
+
+    let _ = write!(DualHasherWrite(&mut hi, &mut lo), "{:?}", spec);
 
     (hi.finish(), lo.finish())
 }
@@ -594,6 +617,7 @@ impl<K: CacheKey> SpecCache<K> {
     ///
     /// The compare only runs after the hash already located an entry, so the
     /// warm-path cost is a single `String` equality test.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn get(&mut self, key: &K, expected_material: Option<&str>) -> Option<CacheEntry> {
         // Classify the lookup while holding only an immutable borrow of
         // `by_key`; bump the hit/miss counters afterwards so we never hold an
@@ -618,6 +642,43 @@ impl<K: CacheKey> SpecCache<K> {
                 // other spec's module. Count it as a miss; the caller
                 // recompiles for the real spec and (idempotent) insert keeps
                 // the incumbent entry.
+                log::warn!(
+                    "module_cache: spec-cache hash collision for entry {:?} — \
+                     stored material differs from request; rebuilding to avoid \
+                     serving the wrong kernel",
+                    key.entry(),
+                );
+                self.misses = self.misses.saturating_add(1);
+                None
+            }
+            GetOutcome::Miss => {
+                self.misses = self.misses.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    /// Zero-allocation counterpart to [`Self::get`]: streams `spec`'s `Debug`
+    /// output through [`SliceEqWrite`] on a hash hit instead of pre-allocating a
+    /// `String` on every warm lookup.
+    fn get_for_spec<S: std::fmt::Debug + ?Sized>(
+        &mut self,
+        key: &K,
+        spec: &S,
+    ) -> Option<CacheEntry> {
+        let outcome = match self.by_key.get(key) {
+            None => GetOutcome::Miss,
+            Some(entry) => match entry.key_material.as_deref() {
+                Some(have) if !debug_matches_str(spec, have) => GetOutcome::Collision,
+                _ => GetOutcome::Hit(entry.clone()),
+            },
+        };
+        match outcome {
+            GetOutcome::Hit(entry) => {
+                self.hits = self.hits.saturating_add(1);
+                Some(entry)
+            }
+            GetOutcome::Collision => {
                 log::warn!(
                     "module_cache: spec-cache hash collision for entry {:?} — \
                      stored material differs from request; rebuilding to avoid \
@@ -693,23 +754,23 @@ fn compose_disk_key(disk_prefix: &str, entry: &str, hi: u64, lo: u64) -> String 
 /// `CudaModule::from_ptx`, and store the result. Behaviour (lock scope,
 /// write-through, insert idempotence) is what each family open-coded before
 /// this consolidation; the codegen salt was added for JIT-M1.
-fn get_or_build_with_disk<K, F>(
+fn get_or_build_with_disk<K, S, F>(
     cache: &Lazy<Mutex<SpecCache<K>>>,
     key: K,
-    material: String,
+    spec: &S,
     disk_prefix: &str,
     compile: F,
 ) -> BoltResult<CudaModule>
 where
     K: CacheKey,
+    S: std::fmt::Debug + ?Sized,
     F: FnOnce() -> BoltResult<String>,
 {
-    // Fast path: in-memory hit. Hold the lock just long enough to clone. The
-    // `material` re-check (MED-fix) turns a hash collision into a miss so we
-    // never serve the wrong kernel.
-    if let Some(cached) = cache.lock().get(&key, Some(material.as_str())) {
+    // Fast path: zero-allocation in-memory hit (streams Debug bytes into `SliceEqWrite`).
+    if let Some(cached) = cache.lock().get_for_spec(&key, spec) {
         return Ok(cached.module);
     }
+    let material = key_material(spec);
     // In-memory miss: try the optional on-disk cache before paying for codegen.
     let disk = crate::jit::disk_cache::disk_cache();
     let disk_key = disk
@@ -845,12 +906,11 @@ where
     L: FnOnce(&str) -> BoltResult<CudaModule>,
 {
     let key = KernelSpecKey::new(spec, entry);
-    let material = key_material(spec);
-    // Fast path: hit. The `material` re-check (MED-fix) turns a hash collision
-    // into a miss so we never serve the wrong kernel.
-    if let Some(cached) = KERNELSPEC_CACHE.lock().get(&key, Some(material.as_str())) {
+    // Fast path: zero-allocation hit via streamed Debug re-check.
+    if let Some(cached) = KERNELSPEC_CACHE.lock().get_for_spec(&key, spec) {
         return Ok(cached.module);
     }
+    let material = key_material(spec);
     // Miss: run codegen + module load WITHOUT the cache lock held. Both
     // steps can be slow and we don't want to serialise unrelated misses.
     let ptx = timed_codegen(|| compile(spec))?;
@@ -1015,13 +1075,9 @@ where
     F: FnOnce(&ScalarAggSpec) -> BoltResult<String>,
 {
     let key = ScalarAggKey::new(spec, entry);
-    get_or_build_with_disk(
-        &SCALARAGG_CACHE,
-        key,
-        key_material(spec),
-        SCALAR_AGG_DISK_PREFIX,
-        || compile(spec),
-    )
+    get_or_build_with_disk(&SCALARAGG_CACHE, key, spec, SCALAR_AGG_DISK_PREFIX, || {
+        compile(spec)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,13 +1212,9 @@ where
     F: FnOnce(&HashJoinKernelSpec) -> BoltResult<String>,
 {
     let key = HashJoinKey::new(spec, entry);
-    get_or_build_with_disk(
-        &HASHJOIN_CACHE,
-        key,
-        key_material(spec),
-        HASH_JOIN_DISK_PREFIX,
-        || compile(spec),
-    )
+    get_or_build_with_disk(&HASHJOIN_CACHE, key, spec, HASH_JOIN_DISK_PREFIX, || {
+        compile(spec)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,13 +1371,9 @@ where
     F: FnOnce(&RadixSortKernelSpec) -> BoltResult<String>,
 {
     let key = RadixSortKey::new(spec, entry);
-    get_or_build_with_disk(
-        &RADIXSORT_CACHE,
-        key,
-        key_material(spec),
-        RADIX_SORT_DISK_PREFIX,
-        || compile(spec),
-    )
+    get_or_build_with_disk(&RADIXSORT_CACHE, key, spec, RADIX_SORT_DISK_PREFIX, || {
+        compile(spec)
+    })
 }
 
 /// Test-friendly variant of [`get_or_build_module_for_radix_sort`] that
@@ -1485,13 +1533,90 @@ where
     F: FnOnce(&CompactionKernelSpec) -> BoltResult<String>,
 {
     let key = CompactionKey::new(spec, entry);
-    get_or_build_with_disk(
-        &COMPACTION_CACHE,
+    get_or_build_with_disk(&COMPACTION_CACHE, key, spec, COMPACTION_DISK_PREFIX, || {
+        compile(spec)
+    })
+}
+
+const DEBUGSPEC_CACHE_CAP: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DebugSpecKey {
+    namespace: &'static str,
+    entry: &'static str,
+    hi: u64,
+    lo: u64,
+}
+
+impl DebugSpecKey {
+    fn new<S: std::fmt::Debug + ?Sized>(
+        namespace: &'static str,
+        entry: &'static str,
+        spec: &S,
+    ) -> Self {
+        let (hi, lo) = hash128(&(namespace, spec), 0x51, 0x52);
+        Self {
+            namespace,
+            entry,
+            hi,
+            lo,
+        }
+    }
+}
+
+impl CacheKey for DebugSpecKey {
+    fn hi(&self) -> u64 {
+        self.hi
+    }
+    fn lo(&self) -> u64 {
+        self.lo
+    }
+    fn entry(&self) -> &'static str {
+        self.entry
+    }
+}
+
+static DEBUGSPEC_CACHE: Lazy<Mutex<SpecCache<DebugSpecKey>>> =
+    Lazy::new(|| Mutex::new(SpecCache::new(DEBUGSPEC_CACHE_CAP)));
+
+/// Zero-allocation `Debug`-hashed counterpart to [`get_or_build_module`].
+///
+/// Streams `(namespace, spec)` into a 128-bit fingerprint and re-verifies `spec`
+/// via [`SliceEqWrite`] on a hit, avoiding `format!("{:?}", ...)` `String` heap
+/// allocations on warm executor queries while preserving exact collision safety.
+pub(crate) fn get_or_build_debug_keyed<S, F>(
+    namespace: &'static str,
+    entry: &'static str,
+    spec: &S,
+    local_counter: Option<&LoadCounter>,
+    compile: F,
+) -> BoltResult<CudaModule>
+where
+    S: std::fmt::Debug + ?Sized,
+    F: FnOnce() -> BoltResult<String>,
+{
+    let key = DebugSpecKey::new(namespace, entry, spec);
+    if let Some(cached) = DEBUGSPEC_CACHE.lock().get_for_spec(&key, spec) {
+        crate::metrics::metrics().inc(crate::metrics::Counter::PtxCacheHits);
+        return Ok(cached.module);
+    }
+    crate::metrics::metrics().inc(crate::metrics::Counter::PtxCacheMisses);
+    let material = key_material(spec);
+    let ptx = timed_codegen(compile)?;
+    let module = CudaModule::from_ptx(&ptx)?;
+    GLOBAL_LOAD_COUNT.fetch_add(1, Ordering::SeqCst);
+    if let Some(c) = local_counter {
+        c.0.fetch_add(1, Ordering::SeqCst);
+    }
+    DEBUGSPEC_CACHE.lock().insert(
         key,
-        key_material(spec),
-        COMPACTION_DISK_PREFIX,
-        || compile(spec),
-    )
+        CacheEntry {
+            ptx,
+            key_material: Some(material),
+            module: module.clone(),
+        },
+    );
+    Ok(module)
 }
 
 // ---------------------------------------------------------------------------
@@ -2057,6 +2182,21 @@ mod kernelspec_cache_tests {
             hits_before,
             hits_after,
         );
+    }
+
+    #[test]
+    fn debug_matches_str_checks_exact_bytes_without_false_prefix_matches() {
+        let tup = ("direct_gb_v3", Some(128u32), [1i32, 2, 3]);
+        let exact = format!("{tup:?}");
+        assert!(debug_matches_str(&tup, &exact));
+        assert!(!debug_matches_str(&tup, &exact[..exact.len() - 1]));
+        let mut longer = exact.clone();
+        longer.push('!');
+        assert!(!debug_matches_str(&tup, &longer));
+        assert!(!debug_matches_str(
+            &("direct_gb_v3", Some(64u32), [1i32, 2, 3]),
+            &exact
+        ));
     }
 }
 
@@ -2959,5 +3099,20 @@ mod radix_sort_cache_tests {
             hits_before,
             hits_after,
         );
+    }
+
+    #[test]
+    fn debug_matches_str_checks_exact_bytes_without_false_prefix_matches() {
+        let tup = ("direct_gb_v3", Some(128u32), [1i32, 2, 3]);
+        let exact = format!("{tup:?}");
+        assert!(debug_matches_str(&tup, &exact));
+        assert!(!debug_matches_str(&tup, &exact[..exact.len() - 1]));
+        let mut longer = exact.clone();
+        longer.push('!');
+        assert!(!debug_matches_str(&tup, &longer));
+        assert!(!debug_matches_str(
+            &("direct_gb_v3", Some(64u32), [1i32, 2, 3]),
+            &exact
+        ));
     }
 }

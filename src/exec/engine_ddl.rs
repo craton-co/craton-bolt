@@ -250,6 +250,9 @@ impl Engine {
     /// transaction.
     pub fn execute_sql(&mut self, sql: &str) -> BoltResult<QueryHandle> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
+        if self.txn.is_none() && self.views.borrow().is_empty() && self.has_compiled_plan(trimmed) {
+            return self.sql(trimmed);
+        }
         if is_maintenance_statement(trimmed) {
             crate::exec::cancel::check()?;
             self.ensure_transaction_usable()?;
@@ -269,6 +272,7 @@ impl Engine {
         if stmts.is_empty() {
             return Err(BoltError::Sql("no SQL statement to execute".into()));
         }
+        let single_stmt = stmts.len() == 1;
         let mut last = None;
         for stmt in stmts {
             let control = matches!(
@@ -298,7 +302,9 @@ impl Engine {
                     self.refresh_due_views()?;
                 }
                 match stmt {
-                    // `sql()` does its own query accounting.
+                    // `sql()` does its own query accounting; pass `trimmed` on single-statement
+                    // queries so `compiled_plans` caches under the exact input later calls probe.
+                    Statement::Query(_) if single_stmt => self.sql(trimmed),
                     Statement::Query(_) => self.sql(&stmt.to_string()),
                     other => self.count_statement(|e| e.execute_statement(other)),
                 }
