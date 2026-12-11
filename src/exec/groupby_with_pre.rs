@@ -386,9 +386,10 @@ fn launch_res_grid_op(
     if grid_x == 0 {
         return Ok(());
     }
-    let module = module_cache::get_or_build_module(
+    let module = module_cache::get_or_build_debug_keyed(
         module_path!(),
-        "groupby_resident_ops_v4".to_string(),
+        RES_BITSET_COUNTS,
+        &"groupby_resident_ops_v4",
         None,
         || Ok(resident_groupby_ptx()),
     )?;
@@ -1333,11 +1334,15 @@ fn try_execute_fused_resident_inner(
 
         const DIRECT_GB_ENTRY: &str = "bolt_direct_groupby";
         const DIRECT_UNPACK_ENTRY: &str = "bolt_direct_unpack";
-        let gb_mod = module_cache::get_or_build_module(
+        let gb_mod = module_cache::get_or_build_debug_keyed(
             module_path!(),
-            format!(
-                "direct_gb_v3:{}:{:?}:{:?}:{:?}:{:?}",
-                DIRECT_GB_ENTRY, shmem_slots, pre_spec_no_val, fused_keys, fused_aggs
+            DIRECT_GB_ENTRY,
+            &(
+                "direct_gb_v3",
+                shmem_slots,
+                &pre_spec_no_val,
+                &fused_keys,
+                &fused_aggs,
             ),
             None,
             || {
@@ -1464,12 +1469,10 @@ fn try_execute_fused_resident_inner(
             out_agg_cols.push(alloc_agg_out_col(fa, r_slots)?);
         }
 
-        let unpack_mod = module_cache::get_or_build_module(
+        let unpack_mod = module_cache::get_or_build_debug_keyed(
             module_path!(),
-            format!(
-                "direct_unpack_v2:{}:{:?}:{:?}",
-                DIRECT_UNPACK_ENTRY, fused_keys, fused_aggs
-            ),
+            DIRECT_UNPACK_ENTRY,
+            &("direct_unpack_v2", &fused_keys, &fused_aggs),
             None,
             || compile_direct_unpack_kernel(&fused_keys, &fused_aggs, DIRECT_UNPACK_ENTRY),
         )?;
@@ -1596,12 +1599,12 @@ fn try_execute_fused_resident_inner(
 
     // 3B. Open-addressing fused hash-table path with active-slot GPU compaction.
     const FUSED_GB_ENTRY: &str = "bolt_fused_groupby";
-    let module = module_cache::get_or_build_module(
+    let module = module_cache::get_or_build_debug_keyed(
         module_path!(),
-        format!(
-            "fused_gb_v3:{}:{:?}:{:?}:{:?}",
-            FUSED_GB_ENTRY, pre_spec_no_val, fused_keys, fused_aggs
-        ),
+        FUSED_GB_ENTRY,
+        &("fused_gb_v3", &pre_spec_no_val, &fused_keys, &fused_aggs),
+         HASH_UNPACK_ENTRY,
+        &("hash_unpack_v2", emit_packed, &fused_keys, &fused_aggs, &agg_has_val_cnt),
         None,
         || compile_fused_groupby_kernel(pre_spec_no_val, &fused_keys, &fused_aggs, FUSED_GB_ENTRY),
     )?;
@@ -1718,12 +1721,8 @@ fn try_execute_fused_resident_inner(
 
     const HASH_UNPACK_ENTRY: &str = "bolt_hash_unpack";
     let emit_packed = n_groups <= 65_536;
-    let unpack_mod = module_cache::get_or_build_module(
+    let unpack_mod = module_cache::get_or_build_debug_keyed(
         module_path!(),
-        format!(
-            "hash_unpack_v2:{}:{}:{:?}:{:?}:{:?}",
-            HASH_UNPACK_ENTRY, emit_packed, fused_keys, fused_aggs, agg_has_val_cnt
-        ),
         None,
         || {
             compile_hash_unpack_kernel(
