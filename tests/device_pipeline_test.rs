@@ -244,3 +244,77 @@ fn declined_shapes_fall_back() {
     );
     let _ = before;
 }
+
+#[test]
+#[ignore = "gpu:e2e — high-cardinality bounded direct-radix and unbounded hash-partitioned GROUP BY"]
+fn high_card_partitioned_and_direct_radix_match_reference() {
+    let mut engine = Engine::new().expect("ctx");
+    let n = 200_000usize;
+    let k_bounded: Vec<i32> = (0..n).map(|i| (i % 100_000) as i32).collect();
+    let k_wide: Vec<i32> = (0..n)
+        .map(|i| ((i % 100_000) as i32 - 50_000) * 200)
+        .collect();
+    let val: Vec<f64> = (0..n).map(|i| ((i % 7) + 1) as f64).collect();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("kb", ArrowDataType::Int32, false),
+        ArrowField::new("kw", ArrowDataType::Int32, false),
+        ArrowField::new("v", ArrowDataType::Float64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(k_bounded.clone())),
+            Arc::new(Int32Array::from(k_wide.clone())),
+            Arc::new(Float64Array::from(val.clone())),
+        ],
+    )
+    .unwrap();
+    engine.register_table("t", batch).unwrap();
+
+    // 1. Bounded direct-radix path with WHERE + SUM + COUNT + AVG
+    let h1 = engine
+        .sql("SELECT kb, SUM(v), COUNT(*), AVG(v) FROM t WHERE v > 1.0 GROUP BY kb")
+        .unwrap();
+    let b1 = h1.record_batch();
+    let mut exp1: std::collections::HashMap<i32, (f64, i64)> = std::collections::HashMap::new();
+    for i in 0..n {
+        if val[i] > 1.0 {
+            let e = exp1.entry(k_bounded[i]).or_default();
+            e.0 += val[i];
+            e.1 += 1;
+        }
+    }
+    assert_eq!(b1.num_rows(), exp1.len());
+    let ks1 = b1.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    let sums1 = b1.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+    let cnts1 = b1.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+    let avgs1 = b1.column(3).as_any().downcast_ref::<Float64Array>().unwrap();
+    for i in 0..b1.num_rows() {
+        let k = ks1.value(i);
+        if i > 0 {
+            assert!(ks1.value(i - 1) < k, "direct radix output must be sorted");
+        }
+        let (es, ec) = exp1[&k];
+        assert!((sums1.value(i) - es).abs() < 1e-9);
+        assert_eq!(cnts1.value(i), ec);
+        assert!((avgs1.value(i) - (es / ec as f64)).abs() < 1e-9);
+    }
+
+    // 2. Unbounded hash-partitioned + radix256 sort path (negative & wide keys)
+    let h2 = engine.sql("SELECT kw, SUM(v) FROM t GROUP BY kw").unwrap();
+    let b2 = h2.record_batch();
+    let mut exp2: std::collections::HashMap<i32, f64> = std::collections::HashMap::new();
+    for i in 0..n {
+        *exp2.entry(k_wide[i]).or_default() += val[i];
+    }
+    assert_eq!(b2.num_rows(), exp2.len());
+    let ks2 = b2.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    let sums2 = b2.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+    for i in 0..b2.num_rows() {
+        let k = ks2.value(i);
+        if i > 0 {
+            assert!(ks2.value(i - 1) < k, "radix256 output must be sorted");
+        }
+        assert!((sums2.value(i) - exp2[&k]).abs() < 1e-9);
+    }
+}

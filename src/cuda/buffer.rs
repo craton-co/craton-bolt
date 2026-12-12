@@ -829,6 +829,25 @@ impl<T: Pod> GpuBuffer<T> {
         self.copy_to_async(dst, stream)
     }
 
+    /// Enqueue an async D2H copy of the first `dst.len()` elements into `dst`.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)] // CUstream is forwarded, not deref'd
+    pub fn copy_prefix_to_async(&self, dst: &mut [T], stream: CUstream) -> BoltResult<()> {
+        if dst.len() > self.capacity {
+            return Err(BoltError::Memory(format!(
+                "GpuBuffer::copy_prefix_to_async length mismatch: dst={}, cap={}",
+                dst.len(),
+                self.capacity
+            )));
+        }
+        if !dst.is_empty() {
+            unsafe {
+                cuda_sys::memcpy_d2h_async::<T>(dst.as_mut_ptr(), self.ptr, dst.len(), stream)?;
+            }
+            self.mark_stream_use(stream);
+        }
+        Ok(())
+    }
+
     /// Allocate `len` elements and zero them via `cuMemsetD8Async` on `stream`.
     ///
     /// Stage-3 counterpart to [`zeros`]. The memset is enqueued on `stream`
