@@ -286,9 +286,17 @@ fn high_card_partitioned_and_direct_radix_match_reference() {
     }
     assert_eq!(b1.num_rows(), exp1.len());
     let ks1 = b1.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-    let sums1 = b1.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+    let sums1 = b1
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
     let cnts1 = b1.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
-    let avgs1 = b1.column(3).as_any().downcast_ref::<Float64Array>().unwrap();
+    let avgs1 = b1
+        .column(3)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
     for i in 0..b1.num_rows() {
         let k = ks1.value(i);
         if i > 0 {
@@ -309,12 +317,178 @@ fn high_card_partitioned_and_direct_radix_match_reference() {
     }
     assert_eq!(b2.num_rows(), exp2.len());
     let ks2 = b2.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-    let sums2 = b2.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+    let sums2 = b2
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
     for i in 0..b2.num_rows() {
         let k = ks2.value(i);
         if i > 0 {
             assert!(ks2.value(i - 1) < k, "radix256 output must be sorted");
         }
         assert!((sums2.value(i) - exp2[&k]).abs() < 1e-9);
+    }
+}
+
+#[test]
+#[ignore = "gpu:e2e — 2-key bounded 512-bucket direct GROUP BY (125k groups)"]
+fn direct_2key_512_matches_reference() {
+    let mut engine = Engine::new().expect("ctx");
+    let n = 300_000usize;
+    let k0: Vec<i32> = (0..n).map(|i| ((i % 500) as i32) - 10).collect();
+    let k1: Vec<i32> = (0..n).map(|i| (((i / 500) % 250) as i32) + 5).collect();
+    let val: Vec<f64> = (0..n).map(|i| ((i % 11) + 1) as f64).collect();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("k0", ArrowDataType::Int32, false),
+        ArrowField::new("k1", ArrowDataType::Int32, false),
+        ArrowField::new("v", ArrowDataType::Float64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(k0.clone())),
+            Arc::new(Int32Array::from(k1.clone())),
+            Arc::new(Float64Array::from(val.clone())),
+        ],
+    )
+    .unwrap();
+    engine.register_table("t2", batch).unwrap();
+
+    let h = engine
+        .sql("SELECT k0, k1, SUM(v), COUNT(*) FROM t2 GROUP BY k0, k1")
+        .unwrap();
+    let b = h.record_batch();
+    let mut exp: std::collections::HashMap<(i32, i32), (f64, i64)> =
+        std::collections::HashMap::new();
+    for i in 0..n {
+        let e = exp.entry((k0[i], k1[i])).or_default();
+        e.0 += val[i];
+        e.1 += 1;
+    }
+    assert_eq!(b.num_rows(), exp.len());
+    let c0 = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    let c1 = b.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+    let sums = b.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
+    let cnts = b.column(3).as_any().downcast_ref::<Int64Array>().unwrap();
+    for i in 0..b.num_rows() {
+        let key = (c0.value(i), c1.value(i));
+        if i > 0 {
+            let prev = (c0.value(i - 1), c1.value(i - 1));
+            assert!(prev < key, "2-key direct output must be sorted");
+        }
+        let (es, ec) = exp[&key];
+        assert!((sums.value(i) - es).abs() < 1e-9);
+        assert_eq!(cnts.value(i), ec);
+    }
+}
+
+#[test]
+#[ignore = "gpu:e2e — high-card SUM(Int64), SUM(Decimal128), AVG(Decimal128) on direct & hash-partitioned paths"]
+fn high_card_128bit_and_decimal_aggs_match_reference() {
+    use arrow_array::Decimal128Array;
+
+    let mut engine = Engine::new().expect("ctx");
+    let n = 300_000usize;
+    let kb: Vec<i32> = (0..n).map(|i| (i % 100_000) as i32).collect();
+    let kw: Vec<i32> = (0..n)
+        .map(|i| ((i % 100_000) as i32 - 50_000) * 200)
+        .collect();
+    let i64v: Vec<i64> = (0..n).map(|i| 1_000_000_000i64 + (i % 97) as i64).collect();
+    let decv: Vec<i128> = (0..n)
+        .map(|i| {
+            let sign = if i % 5 == 0 { -1i128 } else { 1i128 };
+            sign * (100_000_000i128 + (i % 53) as i128)
+        })
+        .collect();
+    let dec_arr = Decimal128Array::from(decv.clone())
+        .with_precision_and_scale(18, 2)
+        .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("kb", ArrowDataType::Int32, false),
+        ArrowField::new("kw", ArrowDataType::Int32, false),
+        ArrowField::new("i64v", ArrowDataType::Int64, false),
+        ArrowField::new("decv", ArrowDataType::Decimal128(18, 2), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(kb.clone())),
+            Arc::new(Int32Array::from(kw.clone())),
+            Arc::new(Int64Array::from(i64v.clone())),
+            Arc::new(dec_arr),
+        ],
+    )
+    .unwrap();
+    engine.register_table("td", batch).unwrap();
+
+    // Direct 512 path
+    let b1 = engine
+        .sql("SELECT kb, SUM(i64v), SUM(decv), AVG(decv) FROM td GROUP BY kb")
+        .unwrap()
+        .into_record_batch();
+    let mut exp1: std::collections::HashMap<i32, (i64, i128, i64)> =
+        std::collections::HashMap::new();
+    for i in 0..n {
+        let e = exp1.entry(kb[i]).or_default();
+        e.0 += i64v[i];
+        e.1 += decv[i];
+        e.2 += 1;
+    }
+    assert_eq!(b1.num_rows(), exp1.len());
+    let ks1 = b1.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    let s64_1 = b1.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    let sdec_1 = b1
+        .column(2)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    let avg_1 = b1
+        .column(3)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    for i in 0..b1.num_rows() {
+        let k = ks1.value(i);
+        let (e64, edec, ec) = exp1[&k];
+        assert_eq!(s64_1.value(i), e64);
+        assert_eq!(sdec_1.value(i), edec);
+        let exp_avg = (edec as f64) / 100.0 / (ec as f64);
+        assert!((avg_1.value(i) - exp_avg).abs() < 1e-3);
+    }
+
+    // Hash-partitioned + radix256 + gather_sorted_acc path
+    let b2 = engine
+        .sql("SELECT kw, SUM(i64v), SUM(decv), AVG(decv) FROM td GROUP BY kw")
+        .unwrap()
+        .into_record_batch();
+    let mut exp2: std::collections::HashMap<i32, (i64, i128, i64)> =
+        std::collections::HashMap::new();
+    for i in 0..n {
+        let e = exp2.entry(kw[i]).or_default();
+        e.0 += i64v[i];
+        e.1 += decv[i];
+        e.2 += 1;
+    }
+    assert_eq!(b2.num_rows(), exp2.len());
+    let ks2 = b2.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    let s64_2 = b2.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    let sdec_2 = b2
+        .column(2)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    let avg_2 = b2
+        .column(3)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    for i in 0..b2.num_rows() {
+        let k = ks2.value(i);
+        let (e64, edec, ec) = exp2[&k];
+        assert_eq!(s64_2.value(i), e64);
+        assert_eq!(sdec_2.value(i), edec);
+        let exp_avg = (edec as f64) / 100.0 / (ec as f64);
+        assert!((avg_2.value(i) - exp_avg).abs() < 1e-3);
     }
 }

@@ -199,10 +199,6 @@ impl<T: Pod> GpuVec<T> {
     /// stream with [`GpuViewMut::mark_launch_use`].
     #[inline]
     pub fn view_mut(&mut self) -> GpuViewMut<'_, T> {
-        assert!(
-            !self.buffer.is_read_only(),
-            "cannot mutably borrow read-only zero-copy GpuVec"
-        );
         GpuViewMut {
             ptr: self.buffer.device_ptr(),
             len: self.buffer.len(),
@@ -277,19 +273,6 @@ impl<T: Pod> GpuVec<T> {
             // V-2: fence `stream` before `cuMemFreeHost` on Drop.
             pinned.mark_stream_use(stream);
         }
-        Ok(pinned)
-    }
-
-    /// Async D2H of the leading `prefix_len` (`<= self.len()`) elements into a pooled [`PinnedHostBuffer<T>`].
-    pub(crate) fn prefix_to_pinned_async(
-        &self,
-        prefix_len: usize,
-        stream: CUstream,
-    ) -> BoltResult<PinnedHostBuffer<T>> {
-        let mut pinned = PinnedHostBuffer::<T>::new(prefix_len)?;
-        self.buffer
-            .copy_prefix_to_async(pinned.as_mut_slice(), stream)?;
-        pinned.mark_stream_use(stream);
         Ok(pinned)
     }
 }
