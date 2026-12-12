@@ -56,10 +56,17 @@ use crate::jit::agg_kernels::ReduceOp;
 use crate::jit::compile_ptx;
 use crate::jit::hash_kernels::{packed_validity_word_count, I64_EMPTY_SENTINEL};
 use crate::jit::ptx_gen::{
-    compile_direct_groupby_kernel, compile_direct_unpack_kernel, compile_fused_groupby_kernel,
-    compile_hash_unpack_kernel, compile_radix_count_kernel, compile_radix_scatter_kernel,
+    compile_direct_compact_256_kernel, compile_direct_groupby_kernel,
+    compile_direct_reduce_256_kernel, compile_direct_unpack_kernel, compile_fused_groupby_kernel,
+    compile_fused_groupby_part_count_kernel, compile_fused_groupby_part_reduce_compact_kernel,
+    compile_fused_groupby_part_scatter_kernel, compile_gather_sorted_acc_kernel,
+    compile_hash_unpack_kernel, compile_minmax_i32_kernel, compile_prefix_sum_4096_kernel,
+    compile_radix256_hist_kernel, compile_radix256_scan16k_kernel,
+    compile_radix256_scatter_kernel, compile_radix_count_kernel, compile_radix_scatter_kernel,
     compile_radix_tile_agg_kernel, output_input_dependencies, output_nullable_input_deps,
-    FusedGroupAgg, FusedGroupKey, FUSED_GROUPBY_BLOCK_SIZE,
+    supports_fused_partitioned_aggs, FusedGroupAgg,
+    FusedGroupKey, FUSED_GROUPBY_BLOCK_SIZE, FUSED_PART_BLOCK_GROUPS, FUSED_PART_BLOCK_THREADS,
+    FUSED_PART_NUM_PARTITIONS, RADIX256_BLOCKS, RADIX256_THREADS,
 };
 use crate::plan::logical_plan::{AggregateExpr, BinaryOp, DataType, Expr, Literal, TimeUnit};
 use crate::plan::physical_plan::{AggregateSpec, ColumnIO, KernelSpec, Op, PhysicalPlan, Reg};
@@ -1820,6 +1827,27 @@ fn try_execute_fused_resident_inner(
                 }
             )
         });
+        if fused_keys.len() == 1
+            && fused_keys[0].dtype == DataType::Int32
+            && r_slots > 65_536
+            && r_slots <= 1_048_576
+            && n_rows >= 250_000
+            && supports_fused_partitioned_aggs(&fused_aggs)
+        {
+            if let Some(batch) = try_execute_fused_direct_radix(
+                &pre_spec_no_val,
+                aggregate,
+                &input_ptrs,
+                0,
+                &fused_keys,
+                &fused_aggs,
+                n_rows_u32,
+                Some((key_bounds[0].0 as i32, (key_bounds[0].1 as i64) - 1)),
+                &stream,
+            )? {
+                return Ok(Some(batch));
+            }
+        }
         let shmem_slots = if r_slots <= 1024 && can_shmem_aggs {
             let pres_b = r_slots.div_ceil(4) * 4;
             let cnt_b = if needs_count { r_slots * 4 } else { 0 };
@@ -2542,6 +2570,25 @@ fn try_execute_fused_resident_inner(
         if k >= max_k {
             return Ok(None);
         }
+        if k == 65_536 && supports_fused_partitioned_aggs(&fused_aggs) {
+            if let Some(res) = try_execute_fused_partitioned(
+                &pre_spec_no_val,
+                aggregate,
+                &input_ptrs,
+                &fused_keys,
+                &fused_aggs,
+                &key_components,
+                n_rows_u32,
+                fused_keys.len() == 2
+                    || matches!(
+                        fused_keys[0].dtype,
+                        DataType::Int64 | DataType::Float64 | DataType::Timestamp(_, _)
+                    ),
+                &stream,
+            )? {
+                return Ok(res);
+            }
+        }
         k = if k == 65_536 && max_k >= 2_097_152 {
             2_097_152
         } else {
@@ -2755,6 +2802,1252 @@ fn try_execute_fused_resident_inner(
         |e| {
             BoltError::Other(format!(
                 "failed to build resident GROUP BY RecordBatch: {e}"
+            ))
+        },
+    )?))
+}
+
+/// Two-pass hash-partitioned shared-memory GPU GROUP BY + GPU output compaction.
+///
+/// Returns `Ok(Some(Some(batch)))` on success, `Ok(Some(None))` when a sentinel
+/// key was encountered (caller should fall back to non-fused path), or `Ok(None)`
+/// when a partition spilled (caller should fall back to global-atomic loop).
+#[allow(clippy::too_many_arguments)]
+fn try_execute_fused_partitioned(
+    pre_spec: &KernelSpec,
+    aggregate: &AggregateSpec,
+    input_ptrs: &[CUdeviceptr],
+    fused_keys: &[FusedGroupKey],
+    fused_aggs: &[FusedGroupAgg],
+    key_components: &[KeyComponent],
+    n_rows_u32: u32,
+    needs_sentinel: bool,
+    stream: &CudaStream,
+) -> BoltResult<Option<Option<RecordBatch>>> {
+    const COUNT_ENTRY: &str = "bolt_fused_gb_part_count";
+    const PREFIX_ENTRY: &str = "bolt_prefix_sum_4096";
+    const SCATTER_ENTRY: &str = "bolt_fused_gb_part_scatter";
+    const REDUCE_ENTRY: &str = "bolt_fused_gb_part_reduce_compact";
+
+    let single_i32_key = fused_keys.len() == 1 && fused_keys[0].dtype == DataType::Int32;
+    if single_i32_key {
+        if let Some(key_ptr) = find_identity_i32_key_ptr(pre_spec, fused_keys, input_ptrs) {
+            if let Some(batch) = try_execute_fused_direct_radix(
+                pre_spec,
+                aggregate,
+                input_ptrs,
+                key_ptr,
+                fused_keys,
+                fused_aggs,
+                n_rows_u32,
+                None,
+                stream,
+            )? {
+                return Ok(Some(Some(batch)));
+            }
+        }
+    }
+    let needs_count = fused_aggs
+        .iter()
+        .any(|a| matches!(a, FusedGroupAgg::CountRow | FusedGroupAgg::Avg { .. }));
+
+    let count_mod = module_cache::get_or_build_module(
+        module_path!(),
+        format!("fused_part_cnt:{:?}:{:?}", pre_spec, fused_keys),
+        None,
+        || compile_fused_groupby_part_count_kernel(pre_spec, fused_keys, false, COUNT_ENTRY),
+    )?;
+    let prefix_mod = module_cache::get_or_build_module(
+        module_path!(),
+        "fused_part_prefix_4096".to_string(),
+        None,
+        || compile_prefix_sum_4096_kernel(PREFIX_ENTRY),
+    )?;
+    let scatter_mod = module_cache::get_or_build_module(
+        module_path!(),
+        format!(
+            "fused_part_scat:{:?}:{:?}:{:?}",
+            pre_spec, fused_keys, fused_aggs
+        ),
+        None,
+        || {
+            compile_fused_groupby_part_scatter_kernel(
+                pre_spec,
+                fused_keys,
+                fused_aggs,
+                false,
+                SCATTER_ENTRY,
+            )
+        },
+    )?;
+    let reduce_mod = module_cache::get_or_build_module(
+        module_path!(),
+        format!("fused_part_red:{}:{:?}", single_i32_key, fused_aggs),
+        None,
+        || {
+            compile_fused_groupby_part_reduce_compact_kernel(
+                fused_aggs,
+                single_i32_key,
+                REDUCE_ENTRY,
+            )
+        },
+    )?;
+
+    let count_fn = count_mod.function(COUNT_ENTRY)?;
+    let prefix_fn = prefix_mod.function(PREFIX_ENTRY)?;
+    let scatter_fn = scatter_mod.function(SCATTER_ENTRY)?;
+    let reduce_fn = reduce_mod.function(REDUCE_ENTRY)?;
+
+    let n_part = FUSED_PART_NUM_PARTITIONS as usize;
+    let n_rows = n_rows_u32 as usize;
+
+    let counts = GpuVec::<u32>::zeros_async(n_part, stream.raw())?;
+    let offsets = GpuVec::<u32>::with_capacity(n_part + 1)?;
+    let cursors = GpuVec::<u32>::with_capacity(n_part)?;
+    let sent = if needs_sentinel {
+        Some(GpuVec::<u32>::zeros_async(1, stream.raw())?)
+    } else {
+        None
+    };
+
+    // Pass 1: count rows per partition.
+    {
+        let mut ptrs: Vec<CUdeviceptr> = Vec::with_capacity(input_ptrs.len() + 1);
+        ptrs.extend_from_slice(input_ptrs);
+        ptrs.push(counts.device_ptr());
+        let mut n_rows_arg = n_rows_u32;
+        let mut sent_ptr = sent.as_ref().map_or(0, |s| s.device_ptr());
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 2);
+        for p in ptrs.iter_mut() {
+            params.push(p as *mut CUdeviceptr as *mut c_void);
+        }
+        params.push(&mut n_rows_arg as *mut u32 as *mut c_void);
+        if needs_sentinel {
+            params.push(&mut sent_ptr as *mut CUdeviceptr as *mut c_void);
+        }
+        let grid_cnt = grid_x_for(n_rows_u32, FUSED_PART_BLOCK_THREADS).min(256);
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                count_fn.raw(),
+                grid_cnt,
+                1,
+                1,
+                FUSED_PART_BLOCK_THREADS,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+    }
+
+    // Pass 1b: GPU prefix sum over 4096 partition counts.
+    {
+        let mut c_ptr = counts.device_ptr();
+        let mut o_ptr = offsets.device_ptr();
+        let mut cur_ptr = cursors.device_ptr();
+        let mut params: [*mut c_void; 3] = [
+            &mut c_ptr as *mut CUdeviceptr as *mut c_void,
+            &mut o_ptr as *mut CUdeviceptr as *mut c_void,
+            &mut cur_ptr as *mut CUdeviceptr as *mut c_void,
+        ];
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                prefix_fn.raw(),
+                1,
+                1,
+                1,
+                1024,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+    }
+
+    // Allocate scatter buffers.
+    enum ScatterValBuf {
+        None,
+        I32(GpuVec<i32>),
+        I64(GpuVec<i64>),
+        F32(GpuVec<f32>),
+        F64(GpuVec<f64>),
+    }
+    impl ScatterValBuf {
+        fn ptr(&self) -> Option<CUdeviceptr> {
+            match self {
+                Self::None => None,
+                Self::I32(v) => Some(v.device_ptr()),
+                Self::I64(v) => Some(v.device_ptr()),
+                Self::F32(v) => Some(v.device_ptr()),
+                Self::F64(v) => Some(v.device_ptr()),
+            }
+        }
+    }
+
+    let scatter_keys = GpuVec::<i64>::with_capacity(n_rows)?;
+    let mut scatter_vals: Vec<ScatterValBuf> = Vec::with_capacity(fused_aggs.len());
+    for fa in fused_aggs {
+        let buf = match *fa {
+            FusedGroupAgg::CountRow => ScatterValBuf::None,
+            FusedGroupAgg::Avg { in_dtype, .. } | FusedGroupAgg::Reduce { in_dtype, .. } => {
+                match in_dtype {
+                    DataType::Int32 | DataType::Date32 | DataType::Bool => {
+                        ScatterValBuf::I32(GpuVec::<i32>::with_capacity(n_rows)?)
+                    }
+                    DataType::Int64 | DataType::Timestamp(_, _) => {
+                        ScatterValBuf::I64(GpuVec::<i64>::with_capacity(n_rows)?)
+                    }
+                    DataType::Float32 => {
+                        ScatterValBuf::F32(GpuVec::<f32>::with_capacity(n_rows)?)
+                    }
+                    DataType::Float64 => {
+                        ScatterValBuf::F64(GpuVec::<f64>::with_capacity(n_rows)?)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
+        scatter_vals.push(buf);
+    }
+
+    // Pass 2a: scatter keys and values into partition slices.
+    {
+        let mut ptrs: Vec<CUdeviceptr> =
+            Vec::with_capacity(input_ptrs.len() + 3 + scatter_vals.len());
+        ptrs.extend_from_slice(input_ptrs);
+        ptrs.push(offsets.device_ptr());
+        ptrs.push(cursors.device_ptr());
+        ptrs.push(scatter_keys.device_ptr());
+        for sv in &scatter_vals {
+            if let Some(p) = sv.ptr() {
+                ptrs.push(p);
+            }
+        }
+        let mut n_rows_arg = n_rows_u32;
+        let mut sent_ptr = sent.as_ref().map_or(0, |s| s.device_ptr());
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 2);
+        for p in ptrs.iter_mut() {
+            params.push(p as *mut CUdeviceptr as *mut c_void);
+        }
+        params.push(&mut n_rows_arg as *mut u32 as *mut c_void);
+        if needs_sentinel {
+            params.push(&mut sent_ptr as *mut CUdeviceptr as *mut c_void);
+        }
+        let grid_scat = grid_x_for(n_rows_u32, FUSED_PART_BLOCK_THREADS).min(512);
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                scatter_fn.raw(),
+                grid_scat,
+                1,
+                1,
+                FUSED_PART_BLOCK_THREADS,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+    }
+
+    // Allocate compacted output buffers.
+    let max_out = n_rows.min(n_part * (FUSED_PART_BLOCK_GROUPS as usize));
+    enum OutKeyBuf {
+        I32(GpuVec<i32>),
+        I64(GpuVec<i64>),
+    }
+    impl OutKeyBuf {
+        fn ptr(&self) -> CUdeviceptr {
+            match self {
+                Self::I32(v) => v.device_ptr(),
+                Self::I64(v) => v.device_ptr(),
+            }
+        }
+    }
+    enum OutAccBuf {
+        None,
+        I32(GpuVec<i32>),
+        I64(GpuVec<i64>),
+        F64(GpuVec<f64>),
+    }
+    impl OutAccBuf {
+        fn ptr(&self) -> Option<CUdeviceptr> {
+            match self {
+                Self::None => None,
+                Self::I32(v) => Some(v.device_ptr()),
+                Self::I64(v) => Some(v.device_ptr()),
+                Self::F64(v) => Some(v.device_ptr()),
+            }
+        }
+    }
+
+    let out_keys = if single_i32_key {
+        OutKeyBuf::I32(GpuVec::<i32>::with_capacity(max_out)?)
+    } else {
+        OutKeyBuf::I64(GpuVec::<i64>::with_capacity(max_out)?)
+    };
+    let out_count = if needs_count {
+        Some(GpuVec::<i64>::with_capacity(max_out)?)
+    } else {
+        None
+    };
+    let mut out_accs: Vec<OutAccBuf> = Vec::with_capacity(fused_aggs.len());
+    for fa in fused_aggs {
+        let buf = match *fa {
+            FusedGroupAgg::CountRow => OutAccBuf::None,
+            FusedGroupAgg::Avg { .. } => {
+                OutAccBuf::F64(GpuVec::<f64>::with_capacity(max_out)?)
+            }
+            FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
+                (ReduceOp::Sum, DataType::Int32) => {
+                    OutAccBuf::I64(GpuVec::<i64>::with_capacity(max_out)?)
+                }
+                (ReduceOp::Sum, DataType::Float32 | DataType::Float64) => {
+                    OutAccBuf::F64(GpuVec::<f64>::with_capacity(max_out)?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32) => {
+                    OutAccBuf::I32(GpuVec::<i32>::with_capacity(max_out)?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Int64 | DataType::Timestamp(_, _)) => {
+                    OutAccBuf::I64(GpuVec::<i64>::with_capacity(max_out)?)
+                }
+                _ => return Ok(None),
+            },
+        };
+        out_accs.push(buf);
+    }
+    let meta = GpuVec::<u32>::zeros_async(2, stream.raw())?;
+
+    // Pass 2b: per-partition shared-memory reduce + GPU compaction.
+    {
+        let mut ptrs: Vec<CUdeviceptr> =
+            Vec::with_capacity(4 + scatter_vals.len() + out_accs.len() + 1);
+        ptrs.push(offsets.device_ptr());
+        ptrs.push(scatter_keys.device_ptr());
+        for sv in &scatter_vals {
+            if let Some(p) = sv.ptr() {
+                ptrs.push(p);
+            }
+        }
+        ptrs.push(out_keys.ptr());
+        if let Some(oc) = &out_count {
+            ptrs.push(oc.device_ptr());
+        }
+        for oa in &out_accs {
+            if let Some(p) = oa.ptr() {
+                ptrs.push(p);
+            }
+        }
+        ptrs.push(meta.device_ptr());
+        let mut params: Vec<*mut c_void> = ptrs
+            .iter_mut()
+            .map(|p| p as *mut CUdeviceptr as *mut c_void)
+            .collect();
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                reduce_fn.raw(),
+                FUSED_PART_NUM_PARTITIONS,
+                1,
+                1,
+                FUSED_PART_BLOCK_THREADS,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+    }
+
+    stream.synchronize()?;
+    if let Some(s) = &sent {
+        if s.to_vec()?.first().copied().unwrap_or(0) != 0 {
+            return Ok(Some(None));
+        }
+    }
+    let meta_host = meta.to_vec()?;
+    if meta_host.get(1).copied().unwrap_or(0) != 0 {
+        return Ok(None);
+    }
+    let g = meta_host[0] as usize;
+    if g > max_out {
+        return Err(BoltError::Other(format!(
+            "fused_part: output group count {g} exceeds buffer capacity {max_out}"
+        )));
+    }
+    drop(scatter_keys);
+    drop(scatter_vals);
+    drop(offsets);
+    drop(cursors);
+    drop(counts);
+
+    let (mut out_keys, mut out_count, mut out_accs) = (out_keys, out_count, out_accs);
+    if single_i32_key && g > 1 {
+        if let OutKeyBuf::I32(keys_a) = out_keys {
+            let g_u32 = g as u32;
+            let chunk_u32 = g_u32.div_ceil(RADIX256_BLOCKS);
+            const R_HIST_ENTRY: &str = "bolt_radix256_hist";
+            const R_SCAN_ENTRY: &str = "bolt_radix256_scan16k";
+            const R_SCAT_ENTRY: &str = "bolt_radix256_scatter";
+            const GATHER_ENTRY: &str = "bolt_gather_sorted_acc";
+
+            let r_hist_mod = module_cache::get_or_build_module(
+                module_path!(),
+                "radix256_hist".to_string(),
+                None,
+                || compile_radix256_hist_kernel(R_HIST_ENTRY),
+            )?;
+            let r_scan_mod = module_cache::get_or_build_module(
+                module_path!(),
+                "radix256_scan16k".to_string(),
+                None,
+                || compile_radix256_scan16k_kernel(R_SCAN_ENTRY),
+            )?;
+            let r_scat_mod = module_cache::get_or_build_module(
+                module_path!(),
+                "radix256_scatter".to_string(),
+                None,
+                || compile_radix256_scatter_kernel(R_SCAT_ENTRY),
+            )?;
+            let gather_mod = module_cache::get_or_build_module(
+                module_path!(),
+                format!("gather_sorted_acc:{:?}", fused_aggs),
+                None,
+                || compile_gather_sorted_acc_kernel(fused_aggs, GATHER_ENTRY),
+            )?;
+
+            let r_hist_fn = r_hist_mod.function(R_HIST_ENTRY)?;
+            let r_scan_fn = r_scan_mod.function(R_SCAN_ENTRY)?;
+            let r_scat_fn = r_scat_mod.function(R_SCAT_ENTRY)?;
+            let gather_fn = gather_mod.function(GATHER_ENTRY)?;
+
+            let mut keys_cur = keys_a;
+            let mut keys_alt = GpuVec::<i32>::with_capacity(g)?;
+            let mut perm_cur = GpuVec::<u32>::with_capacity(g)?;
+            let mut perm_alt = GpuVec::<u32>::with_capacity(g)?;
+            let block_hist = GpuVec::<u32>::with_capacity((RADIX256_BLOCKS as usize) * 256)?;
+            let block_offs = GpuVec::<u32>::with_capacity((RADIX256_BLOCKS as usize) * 256)?;
+
+            for (pass, shift) in [0u32, 8, 16, 24].iter().copied().enumerate() {
+                let mut k_in_ptr = keys_cur.device_ptr();
+                let mut h_ptr = block_hist.device_ptr();
+                let mut g_arg = g_u32;
+                let mut chunk_arg = chunk_u32;
+                let mut shift_arg = shift;
+                let mut h_params: [*mut c_void; 5] = [
+                    &mut k_in_ptr as *mut CUdeviceptr as *mut c_void,
+                    &mut h_ptr as *mut CUdeviceptr as *mut c_void,
+                    &mut g_arg as *mut u32 as *mut c_void,
+                    &mut chunk_arg as *mut u32 as *mut c_void,
+                    &mut shift_arg as *mut u32 as *mut c_void,
+                ];
+                unsafe {
+                    cuda_sys::check(cuda_sys::cuLaunchKernel(
+                        r_hist_fn.raw(),
+                        RADIX256_BLOCKS,
+                        1,
+                        1,
+                        RADIX256_THREADS,
+                        1,
+                        1,
+                        0,
+                        stream.raw(),
+                        h_params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ))?;
+                }
+
+                let mut o_ptr = block_offs.device_ptr();
+                let mut s_params: [*mut c_void; 2] = [
+                    &mut h_ptr as *mut CUdeviceptr as *mut c_void,
+                    &mut o_ptr as *mut CUdeviceptr as *mut c_void,
+                ];
+                unsafe {
+                    cuda_sys::check(cuda_sys::cuLaunchKernel(
+                        r_scan_fn.raw(),
+                        1,
+                        1,
+                        1,
+                        1024,
+                        1,
+                        1,
+                        0,
+                        stream.raw(),
+                        s_params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ))?;
+                }
+
+                let mut v_in_ptr = perm_cur.device_ptr();
+                let mut k_out_ptr = keys_alt.device_ptr();
+                let mut v_out_ptr = perm_alt.device_ptr();
+                let mut init_perm_arg: u32 = u32::from(pass == 0);
+                let mut sc_params: [*mut c_void; 9] = [
+                    &mut k_in_ptr as *mut CUdeviceptr as *mut c_void,
+                    &mut v_in_ptr as *mut CUdeviceptr as *mut c_void,
+                    &mut k_out_ptr as *mut CUdeviceptr as *mut c_void,
+                    &mut v_out_ptr as *mut CUdeviceptr as *mut c_void,
+                    &mut o_ptr as *mut CUdeviceptr as *mut c_void,
+                    &mut g_arg as *mut u32 as *mut c_void,
+                    &mut chunk_arg as *mut u32 as *mut c_void,
+                    &mut shift_arg as *mut u32 as *mut c_void,
+                    &mut init_perm_arg as *mut u32 as *mut c_void,
+                ];
+                unsafe {
+                    cuda_sys::check(cuda_sys::cuLaunchKernel(
+                        r_scat_fn.raw(),
+                        RADIX256_BLOCKS,
+                        1,
+                        1,
+                        RADIX256_THREADS,
+                        1,
+                        1,
+                        0,
+                        stream.raw(),
+                        sc_params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ))?;
+                }
+                std::mem::swap(&mut keys_cur, &mut keys_alt);
+                std::mem::swap(&mut perm_cur, &mut perm_alt);
+            }
+
+            let sorted_count = if out_count.is_some() {
+                Some(GpuVec::<i64>::with_capacity(g)?)
+            } else {
+                None
+            };
+            let mut sorted_accs: Vec<OutAccBuf> = Vec::with_capacity(out_accs.len());
+            for oa in &out_accs {
+                let b = match oa {
+                    OutAccBuf::None => OutAccBuf::None,
+                    OutAccBuf::I32(_) => OutAccBuf::I32(GpuVec::<i32>::with_capacity(g)?),
+                    OutAccBuf::I64(_) => OutAccBuf::I64(GpuVec::<i64>::with_capacity(g)?),
+                    OutAccBuf::F64(_) => OutAccBuf::F64(GpuVec::<f64>::with_capacity(g)?),
+                };
+                sorted_accs.push(b);
+            }
+
+            let mut ptrs: Vec<CUdeviceptr> = Vec::with_capacity(1 + 2 + out_accs.len() * 2);
+            ptrs.push(perm_cur.device_ptr());
+            if let (Some(ic), Some(oc)) = (&out_count, &sorted_count) {
+                ptrs.push(ic.device_ptr());
+                ptrs.push(oc.device_ptr());
+            }
+            for (ia, oa) in out_accs.iter().zip(sorted_accs.iter()) {
+                if let (Some(ip), Some(op)) = (ia.ptr(), oa.ptr()) {
+                    ptrs.push(ip);
+                    ptrs.push(op);
+                }
+            }
+            let mut g_arg = g_u32;
+            let mut g_params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 1);
+            for p in ptrs.iter_mut() {
+                g_params.push(p as *mut CUdeviceptr as *mut c_void);
+            }
+            g_params.push(&mut g_arg as *mut u32 as *mut c_void);
+            let grid_g = grid_x_for(g_u32, 256);
+            unsafe {
+                cuda_sys::check(cuda_sys::cuLaunchKernel(
+                    gather_fn.raw(),
+                    grid_g,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream.raw(),
+                    g_params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ))?;
+            }
+            out_keys = OutKeyBuf::I32(keys_cur);
+            out_count = sorted_count;
+            out_accs = sorted_accs;
+        } else {
+            unreachable!();
+        }
+    }
+
+    // Enqueue all D2H prefix copies on `stream` before a single sync.
+    enum PinnedKeys {
+        I32(crate::cuda::PinnedHostBuffer<i32>),
+        I64(crate::cuda::PinnedHostBuffer<i64>),
+    }
+    enum PinnedAcc {
+        None,
+        I32(crate::cuda::PinnedHostBuffer<i32>),
+        I64(crate::cuda::PinnedHostBuffer<i64>),
+        F64(crate::cuda::PinnedHostBuffer<f64>),
+    }
+    let p_keys = match &out_keys {
+        OutKeyBuf::I32(v) => PinnedKeys::I32(v.to_pinned_prefix_async(g, stream.raw())?),
+        OutKeyBuf::I64(v) => PinnedKeys::I64(v.to_pinned_prefix_async(g, stream.raw())?),
+    };
+    let p_count = match &out_count {
+        Some(v) => Some(v.to_pinned_prefix_async(g, stream.raw())?),
+        None => None,
+    };
+    let mut p_accs: Vec<PinnedAcc> = Vec::with_capacity(out_accs.len());
+    for oa in &out_accs {
+        let p = match oa {
+            OutAccBuf::None => PinnedAcc::None,
+            OutAccBuf::I32(v) => PinnedAcc::I32(v.to_pinned_prefix_async(g, stream.raw())?),
+            OutAccBuf::I64(v) => PinnedAcc::I64(v.to_pinned_prefix_async(g, stream.raw())?),
+            OutAccBuf::F64(v) => PinnedAcc::F64(v.to_pinned_prefix_async(g, stream.raw())?),
+        };
+        p_accs.push(p);
+    }
+    stream.synchronize()?;
+
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(fused_keys.len() + fused_aggs.len());
+    match p_keys {
+        PinnedKeys::I32(p) => {
+            arrays.push(Arc::new(Int32Array::new(p.into_arrow_scalar_buffer(), None)) as ArrayRef);
+        }
+        PinnedKeys::I64(p) => {
+            arrays.extend(build_key_arrays_from_keys(
+                p.as_slice().iter().copied(),
+                key_components,
+                None,
+            )?);
+        }
+    }
+
+    for (i, fa) in fused_aggs.iter().enumerate() {
+        let out_dtype = aggregate.output_schema.fields[fused_keys.len() + i].dtype;
+        let arr = match *fa {
+            FusedGroupAgg::CountRow => {
+                let cnt = p_count.as_ref().expect("p_count").as_slice();
+                pack_array(out_dtype, Scalars::I64(cnt.to_vec()))?
+            }
+            FusedGroupAgg::Avg { .. } => {
+                let PinnedAcc::F64(sum_p) = &p_accs[i] else {
+                    unreachable!();
+                };
+                let sum = sum_p.as_slice();
+                let cnt = p_count.as_ref().expect("p_count").as_slice();
+                let out: Vec<Option<f64>> = (0..g)
+                    .map(|idx| {
+                        let c = cnt[idx];
+                        (c != 0).then(|| sum[idx] / (c as f64))
+                    })
+                    .collect();
+                Arc::new(Float64Array::from(out)) as ArrayRef
+            }
+            FusedGroupAgg::Reduce { .. } => match p_accs.get(i) {
+                Some(_) => {
+                    let acc = std::mem::replace(&mut p_accs[i], PinnedAcc::None);
+                    match acc {
+                        PinnedAcc::I32(p) if out_dtype == DataType::Int32 => {
+                            Arc::new(arrow_array::Int32Array::new(p.into_arrow_scalar_buffer(), None)) as ArrayRef
+                        }
+                        PinnedAcc::I32(p) => pack_array(out_dtype, Scalars::I32(p.as_slice().to_vec()))?,
+                        PinnedAcc::I64(p) if out_dtype == DataType::Int64 => {
+                            Arc::new(arrow_array::Int64Array::new(p.into_arrow_scalar_buffer(), None)) as ArrayRef
+                        }
+                        PinnedAcc::I64(p) => pack_array(out_dtype, Scalars::I64(p.as_slice().to_vec()))?,
+                        PinnedAcc::F64(p) if out_dtype == DataType::Float64 => {
+                            Arc::new(Float64Array::new(p.into_arrow_scalar_buffer(), None)) as ArrayRef
+                        }
+                        PinnedAcc::F64(p) => pack_array(out_dtype, Scalars::F64(p.as_slice().to_vec()))?,
+                        PinnedAcc::None => unreachable!(),
+                    }
+                }
+                None => unreachable!(),
+            },
+        };
+        arrays.push(arr);
+    }
+
+    let arrow_schema = build_output_arrow_schema(&aggregate.output_schema, &arrays)?;
+    crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
+    Ok(Some(Some(RecordBatch::try_new(arrow_schema, arrays).map_err(
+        |e| {
+            BoltError::Other(format!(
+                "failed to build partitioned resident GROUP BY RecordBatch: {e}"
+            ))
+        },
+    )?)))
+}
+
+fn find_identity_i32_key_ptr(
+    pre_spec: &KernelSpec,
+    fused_keys: &[FusedGroupKey],
+    input_ptrs: &[CUdeviceptr],
+) -> Option<CUdeviceptr> {
+    if fused_keys.len() != 1 || fused_keys[0].dtype != DataType::Int32 {
+        return None;
+    }
+    let out_col = fused_keys[0].out_col;
+    let src_reg = pre_spec.ops.iter().find_map(|op| match op {
+        crate::plan::physical_plan::Op::Store {
+            src,
+            col_idx,
+            dtype: DataType::Int32,
+        } if *col_idx == out_col => Some(*src),
+        _ => None,
+    })?;
+    let in_idx = pre_spec.ops.iter().find_map(|op| match op {
+        crate::plan::physical_plan::Op::LoadColumn {
+            dst,
+            col_idx,
+            dtype: DataType::Int32,
+        } if *dst == src_reg => Some(*col_idx),
+        _ => None,
+    })?;
+    input_ptrs.get(in_idx).copied()
+}
+
+/// Bounded-range direct-indexed radix-256 GPU GROUP BY (`span < 1_048_576`).
+/// Produces 100% sorted output with zero hash probing and zero radix sort.
+#[allow(clippy::too_many_arguments)]
+fn try_execute_fused_direct_radix(
+    pre_spec: &KernelSpec,
+    aggregate: &AggregateSpec,
+    input_ptrs: &[CUdeviceptr],
+    key_ptr: CUdeviceptr,
+    fused_keys: &[FusedGroupKey],
+    fused_aggs: &[FusedGroupAgg],
+    n_rows_u32: u32,
+    known_bounds: Option<(i32, i64)>,
+    stream: &CudaStream,
+) -> BoltResult<Option<RecordBatch>> {
+    let (min_key, span) = if let Some((mk, sp)) = known_bounds {
+        (mk, sp)
+    } else {
+        const MINMAX_ENTRY: &str = "bolt_minmax_i32";
+
+        let minmax_mod = module_cache::get_or_build_module(
+            module_path!(),
+            "minmax_i32".to_string(),
+            None,
+            || compile_minmax_i32_kernel(MINMAX_ENTRY),
+        )?;
+        let minmax_fn = minmax_mod.function(MINMAX_ENTRY)?;
+        let minmax_buf = GpuVec::<i32>::from_slice_async(&[i32::MAX, i32::MIN], stream.raw())?;
+        {
+            let mut kp = key_ptr;
+            let mut mp = minmax_buf.device_ptr();
+            let mut nr = n_rows_u32;
+            let mut params: [*mut c_void; 3] = [
+                &mut kp as *mut CUdeviceptr as *mut c_void,
+                &mut mp as *mut CUdeviceptr as *mut c_void,
+                &mut nr as *mut u32 as *mut c_void,
+            ];
+            let grid_mm = grid_x_for(n_rows_u32, 256).min(256);
+            unsafe {
+                cuda_sys::check(cuda_sys::cuLaunchKernel(
+                    minmax_fn.raw(),
+                    grid_mm,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream.raw(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ))?;
+            }
+        }
+        let mm_host = minmax_buf.to_pinned_async(stream.raw())?;
+        stream.synchronize()?;
+        let min_key = mm_host.as_slice()[0];
+        let max_key = mm_host.as_slice()[1];
+        let span = (max_key as i64).saturating_sub(min_key as i64);
+        if max_key < min_key || !(0..1_048_576).contains(&span) {
+            return Ok(None);
+        }
+        (min_key, span)
+    };
+    if !(0..1_048_576).contains(&span) {
+        return Ok(None);
+    }
+
+    let n_buckets = ((span as u32) / 256) + 1;
+    let n_part = FUSED_PART_NUM_PARTITIONS as usize;
+    let n_rows = n_rows_u32 as usize;
+    let needs_count = fused_aggs
+        .iter()
+        .any(|a| matches!(a, FusedGroupAgg::CountRow | FusedGroupAgg::Avg { .. }));
+
+    const COUNT_ENTRY: &str = "bolt_fused_gb_direct_count";
+    const PREFIX_ENTRY: &str = "bolt_prefix_sum_4096";
+    const SCATTER_ENTRY: &str = "bolt_fused_gb_direct_scatter";
+    const DRED_ENTRY: &str = "bolt_direct_reduce_256";
+    const DCOMP_ENTRY: &str = "bolt_direct_compact_256";
+
+    let count_mod = module_cache::get_or_build_module(
+        module_path!(),
+        format!("direct_cnt:{:?}:{:?}", pre_spec, fused_keys),
+        None,
+        || compile_fused_groupby_part_count_kernel(pre_spec, fused_keys, true, COUNT_ENTRY),
+    )?;
+    let prefix_mod = module_cache::get_or_build_module(
+        module_path!(),
+        "fused_part_prefix_4096".to_string(),
+        None,
+        || compile_prefix_sum_4096_kernel(PREFIX_ENTRY),
+    )?;
+    let scatter_mod = module_cache::get_or_build_module(
+        module_path!(),
+        format!("direct_scat:{:?}:{:?}:{:?}", pre_spec, fused_keys, fused_aggs),
+        None,
+        || compile_fused_groupby_part_scatter_kernel(pre_spec, fused_keys, fused_aggs, true, SCATTER_ENTRY),
+    )?;
+    let dred_mod = module_cache::get_or_build_module(
+        module_path!(),
+        format!("direct_red:{:?}", fused_aggs),
+        None,
+        || compile_direct_reduce_256_kernel(fused_aggs, DRED_ENTRY),
+    )?;
+    let dcomp_mod = module_cache::get_or_build_module(
+        module_path!(),
+        format!("direct_comp:{:?}", fused_aggs),
+        None,
+        || compile_direct_compact_256_kernel(fused_aggs, DCOMP_ENTRY),
+    )?;
+
+    let count_fn = count_mod.function(COUNT_ENTRY)?;
+    let prefix_fn = prefix_mod.function(PREFIX_ENTRY)?;
+    let scatter_fn = scatter_mod.function(SCATTER_ENTRY)?;
+    let dred_fn = dred_mod.function(DRED_ENTRY)?;
+    let dcomp_fn = dcomp_mod.function(DCOMP_ENTRY)?;
+
+    let counts = GpuVec::<u32>::zeros_async(n_part, stream.raw())?;
+    let offsets = GpuVec::<u32>::with_capacity(n_part + 1)?;
+    let cursors = GpuVec::<u32>::with_capacity(n_part)?;
+
+    // Pass 1: count
+    {
+        let mut ptrs: Vec<CUdeviceptr> = Vec::with_capacity(input_ptrs.len() + 1);
+        ptrs.extend_from_slice(input_ptrs);
+        ptrs.push(counts.device_ptr());
+        let mut n_rows_arg = n_rows_u32;
+        let mut min_k_arg = min_key;
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 2);
+        for p in ptrs.iter_mut() {
+            params.push(p as *mut CUdeviceptr as *mut c_void);
+        }
+        params.push(&mut n_rows_arg as *mut u32 as *mut c_void);
+        params.push(&mut min_k_arg as *mut i32 as *mut c_void);
+        let grid_cnt = grid_x_for(n_rows_u32, FUSED_PART_BLOCK_THREADS).min(256);
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                count_fn.raw(),
+                grid_cnt,
+                1,
+                1,
+                FUSED_PART_BLOCK_THREADS,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+    }
+
+    // Pass 1b: prefix sum
+    {
+        let mut c_ptr = counts.device_ptr();
+        let mut o_ptr = offsets.device_ptr();
+        let mut cur_ptr = cursors.device_ptr();
+        let mut params: [*mut c_void; 3] = [
+            &mut c_ptr as *mut CUdeviceptr as *mut c_void,
+            &mut o_ptr as *mut CUdeviceptr as *mut c_void,
+            &mut cur_ptr as *mut CUdeviceptr as *mut c_void,
+        ];
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                prefix_fn.raw(),
+                1,
+                1,
+                1,
+                1024,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+    }
+
+    enum DScatterBuf {
+        None,
+        I32(GpuVec<i32>),
+        I64(GpuVec<i64>),
+        F32(GpuVec<f32>),
+        F64(GpuVec<f64>),
+    }
+    impl DScatterBuf {
+        fn ptr(&self) -> Option<CUdeviceptr> {
+            match self {
+                Self::None => None,
+                Self::I32(v) => Some(v.device_ptr()),
+                Self::I64(v) => Some(v.device_ptr()),
+                Self::F32(v) => Some(v.device_ptr()),
+                Self::F64(v) => Some(v.device_ptr()),
+            }
+        }
+    }
+    let scatter_keys = GpuVec::<i32>::with_capacity(n_rows)?;
+    let mut scatter_vals: Vec<DScatterBuf> = Vec::with_capacity(fused_aggs.len());
+    for fa in fused_aggs {
+        let buf = match *fa {
+            FusedGroupAgg::CountRow => DScatterBuf::None,
+            FusedGroupAgg::Avg { in_dtype, .. } | FusedGroupAgg::Reduce { in_dtype, .. } => {
+                match in_dtype {
+                    DataType::Int32 | DataType::Date32 | DataType::Bool => {
+                        DScatterBuf::I32(GpuVec::<i32>::with_capacity(n_rows)?)
+                    }
+                    DataType::Int64 | DataType::Timestamp(_, _) => {
+                        DScatterBuf::I64(GpuVec::<i64>::with_capacity(n_rows)?)
+                    }
+                    DataType::Float32 => DScatterBuf::F32(GpuVec::<f32>::with_capacity(n_rows)?),
+                    DataType::Float64 => DScatterBuf::F64(GpuVec::<f64>::with_capacity(n_rows)?),
+                    _ => return Ok(None),
+                }
+            }
+        };
+        scatter_vals.push(buf);
+    }
+
+    // Pass 2a: scatter
+    {
+        let mut ptrs: Vec<CUdeviceptr> =
+            Vec::with_capacity(input_ptrs.len() + 3 + scatter_vals.len());
+        ptrs.extend_from_slice(input_ptrs);
+        ptrs.push(offsets.device_ptr());
+        ptrs.push(cursors.device_ptr());
+        ptrs.push(scatter_keys.device_ptr());
+        for sv in &scatter_vals {
+            if let Some(p) = sv.ptr() {
+                ptrs.push(p);
+            }
+        }
+        let mut n_rows_arg = n_rows_u32;
+        let mut min_k_arg = min_key;
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 2);
+        for p in ptrs.iter_mut() {
+            params.push(p as *mut CUdeviceptr as *mut c_void);
+        }
+        params.push(&mut n_rows_arg as *mut u32 as *mut c_void);
+        params.push(&mut min_k_arg as *mut i32 as *mut c_void);
+        let grid_scat = grid_x_for(n_rows_u32, FUSED_PART_BLOCK_THREADS).min(512);
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                scatter_fn.raw(),
+                grid_scat,
+                1,
+                1,
+                FUSED_PART_BLOCK_THREADS,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+    }
+
+    let dense_slots = (n_buckets as usize) * 256;
+    enum DAccBuf {
+        None,
+        I32(GpuVec<i32>),
+        I64(GpuVec<i64>),
+        F64(GpuVec<f64>),
+    }
+    impl DAccBuf {
+        fn ptr(&self) -> Option<CUdeviceptr> {
+            match self {
+                Self::None => None,
+                Self::I32(v) => Some(v.device_ptr()),
+                Self::I64(v) => Some(v.device_ptr()),
+                Self::F64(v) => Some(v.device_ptr()),
+            }
+        }
+    }
+    let dense_seen = GpuVec::<u32>::with_capacity((n_buckets as usize) * 8)?;
+    let dense_count = if needs_count {
+        Some(GpuVec::<i64>::with_capacity(dense_slots)?)
+    } else {
+        None
+    };
+    let mut dense_accs: Vec<DAccBuf> = Vec::with_capacity(fused_aggs.len());
+    for fa in fused_aggs {
+        let b = match *fa {
+            FusedGroupAgg::CountRow => DAccBuf::None,
+            FusedGroupAgg::Avg { .. } => DAccBuf::F64(GpuVec::<f64>::with_capacity(dense_slots)?),
+            FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
+                (ReduceOp::Sum, DataType::Int32) => {
+                    DAccBuf::I64(GpuVec::<i64>::with_capacity(dense_slots)?)
+                }
+                (ReduceOp::Sum, DataType::Float32 | DataType::Float64) => {
+                    DAccBuf::F64(GpuVec::<f64>::with_capacity(dense_slots)?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32) => {
+                    DAccBuf::I32(GpuVec::<i32>::with_capacity(dense_slots)?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Int64 | DataType::Timestamp(_, _)) => {
+                    DAccBuf::I64(GpuVec::<i64>::with_capacity(dense_slots)?)
+                }
+                _ => return Ok(None),
+            },
+        };
+        dense_accs.push(b);
+    }
+    let block_counts = if n_buckets < FUSED_PART_NUM_PARTITIONS {
+        GpuVec::<u32>::zeros_async(n_part, stream.raw())?
+    } else {
+        GpuVec::<u32>::with_capacity(n_part)?
+    };
+    let out_offsets = GpuVec::<u32>::with_capacity(n_part + 1)?;
+
+    // Pass 2b: direct reduce
+    {
+        let mut ptrs: Vec<CUdeviceptr> = Vec::with_capacity(4 + scatter_vals.len() + dense_accs.len() + 2);
+        ptrs.push(offsets.device_ptr());
+        ptrs.push(scatter_keys.device_ptr());
+        for sv in &scatter_vals {
+            if let Some(p) = sv.ptr() {
+                ptrs.push(p);
+            }
+        }
+        ptrs.push(dense_seen.device_ptr());
+        if let Some(dc) = &dense_count {
+            ptrs.push(dc.device_ptr());
+        }
+        for da in &dense_accs {
+            if let Some(p) = da.ptr() {
+                ptrs.push(p);
+            }
+        }
+        ptrs.push(block_counts.device_ptr());
+        let mut min_k_arg = min_key;
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 1);
+        for p in ptrs.iter_mut() {
+            params.push(p as *mut CUdeviceptr as *mut c_void);
+        }
+        params.push(&mut min_k_arg as *mut i32 as *mut c_void);
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                dred_fn.raw(),
+                n_buckets,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+    }
+
+    // Pass 3a: prefix sum over block_counts
+    {
+        let mut c_ptr = block_counts.device_ptr();
+        let mut o_ptr = out_offsets.device_ptr();
+        let mut cur_ptr = cursors.device_ptr();
+        let mut params: [*mut c_void; 3] = [
+            &mut c_ptr as *mut CUdeviceptr as *mut c_void,
+            &mut o_ptr as *mut CUdeviceptr as *mut c_void,
+            &mut cur_ptr as *mut CUdeviceptr as *mut c_void,
+        ];
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                prefix_fn.raw(),
+                1,
+                1,
+                1,
+                1024,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+    }
+
+    let max_out = n_rows.min(dense_slots);
+    let out_keys = GpuVec::<i32>::with_capacity(max_out)?;
+    let out_count = if needs_count {
+        Some(GpuVec::<i64>::with_capacity(max_out)?)
+    } else {
+        None
+    };
+    let mut out_accs: Vec<DAccBuf> = Vec::with_capacity(fused_aggs.len());
+    for fa in fused_aggs {
+        let b = match *fa {
+            FusedGroupAgg::CountRow => DAccBuf::None,
+            FusedGroupAgg::Avg { .. } => DAccBuf::F64(GpuVec::<f64>::with_capacity(max_out)?),
+            FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
+                (ReduceOp::Sum, DataType::Int32) => {
+                    DAccBuf::I64(GpuVec::<i64>::with_capacity(max_out)?)
+                }
+                (ReduceOp::Sum, DataType::Float32 | DataType::Float64) => {
+                    DAccBuf::F64(GpuVec::<f64>::with_capacity(max_out)?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32) => {
+                    DAccBuf::I32(GpuVec::<i32>::with_capacity(max_out)?)
+                }
+                (ReduceOp::Min | ReduceOp::Max, DataType::Int64 | DataType::Timestamp(_, _)) => {
+                    DAccBuf::I64(GpuVec::<i64>::with_capacity(max_out)?)
+                }
+                _ => return Ok(None),
+            },
+        };
+        out_accs.push(b);
+    }
+
+    // Pass 3b: direct compact
+    {
+        let mut ptrs: Vec<CUdeviceptr> = Vec::with_capacity(3 + dense_accs.len() * 2 + 3);
+        ptrs.push(out_offsets.device_ptr());
+        ptrs.push(dense_seen.device_ptr());
+        if let Some(dc) = &dense_count {
+            ptrs.push(dc.device_ptr());
+        }
+        for da in &dense_accs {
+            if let Some(p) = da.ptr() {
+                ptrs.push(p);
+            }
+        }
+        ptrs.push(out_keys.device_ptr());
+        if let Some(oc) = &out_count {
+            ptrs.push(oc.device_ptr());
+        }
+        for oa in &out_accs {
+            if let Some(p) = oa.ptr() {
+                ptrs.push(p);
+            }
+        }
+        let mut min_k_arg = min_key;
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(ptrs.len() + 1);
+        for p in ptrs.iter_mut() {
+            params.push(p as *mut CUdeviceptr as *mut c_void);
+        }
+        params.push(&mut min_k_arg as *mut i32 as *mut c_void);
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                dcomp_fn.raw(),
+                n_buckets,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream.raw(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+    }
+
+    let p_offs = out_offsets.to_pinned_prefix_async(n_part + 1, stream.raw())?;
+    stream.synchronize()?;
+    let g = p_offs.as_slice()[n_part] as usize;
+    if g > max_out {
+        return Err(BoltError::Other(format!(
+            "direct_radix: group count {g} exceeds max_out {max_out}"
+        )));
+    }
+
+    enum DPinnedAcc {
+        None,
+        I32(crate::cuda::PinnedHostBuffer<i32>),
+        I64(crate::cuda::PinnedHostBuffer<i64>),
+        F64(crate::cuda::PinnedHostBuffer<f64>),
+    }
+    let p_keys = out_keys.to_pinned_prefix_async(g, stream.raw())?;
+    let p_count = match &out_count {
+        Some(v) => Some(v.to_pinned_prefix_async(g, stream.raw())?),
+        None => None,
+    };
+    let mut p_accs: Vec<DPinnedAcc> = Vec::with_capacity(out_accs.len());
+    for oa in &out_accs {
+        let p = match oa {
+            DAccBuf::None => DPinnedAcc::None,
+            DAccBuf::I32(v) => DPinnedAcc::I32(v.to_pinned_prefix_async(g, stream.raw())?),
+            DAccBuf::I64(v) => DPinnedAcc::I64(v.to_pinned_prefix_async(g, stream.raw())?),
+            DAccBuf::F64(v) => DPinnedAcc::F64(v.to_pinned_prefix_async(g, stream.raw())?),
+        };
+        p_accs.push(p);
+    }
+    stream.synchronize()?;
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(1 + fused_aggs.len());
+    {
+        arrays.push(Arc::new(Int32Array::new(p_keys.into_arrow_scalar_buffer(), None)) as ArrayRef);
+    }
+    for (i, fa) in fused_aggs.iter().enumerate() {
+        let out_dtype = aggregate.output_schema.fields[1 + i].dtype;
+        let arr = match *fa {
+            FusedGroupAgg::CountRow => {
+                let cnt = p_count.as_ref().expect("p_count").as_slice();
+                pack_array(out_dtype, Scalars::I64(cnt.to_vec()))?
+            }
+            FusedGroupAgg::Avg { .. } => {
+                let DPinnedAcc::F64(sum_p) = &p_accs[i] else {
+                    unreachable!();
+                };
+                let sum = sum_p.as_slice();
+                let cnt = p_count.as_ref().expect("p_count").as_slice();
+                let out: Vec<Option<f64>> = (0..g)
+                    .map(|idx| {
+                        let c = cnt[idx];
+                        (c != 0).then(|| sum[idx] / (c as f64))
+                    })
+                    .collect();
+                Arc::new(Float64Array::from(out)) as ArrayRef
+            }
+            FusedGroupAgg::Reduce { .. } => {
+                let acc = std::mem::replace(&mut p_accs[i], DPinnedAcc::None);
+                match acc {
+                    DPinnedAcc::I32(p) if out_dtype == DataType::Int32 => {
+                        Arc::new(arrow_array::Int32Array::new(p.into_arrow_scalar_buffer(), None)) as ArrayRef
+                    }
+                    DPinnedAcc::I32(p) => pack_array(out_dtype, Scalars::I32(p.as_slice().to_vec()))?,
+                    DPinnedAcc::I64(p) if out_dtype == DataType::Int64 => {
+                        Arc::new(arrow_array::Int64Array::new(p.into_arrow_scalar_buffer(), None)) as ArrayRef
+                    }
+                    DPinnedAcc::I64(p) => pack_array(out_dtype, Scalars::I64(p.as_slice().to_vec()))?,
+                    DPinnedAcc::F64(p) if out_dtype == DataType::Float64 => {
+                        Arc::new(Float64Array::new(p.into_arrow_scalar_buffer(), None)) as ArrayRef
+                    }
+                    DPinnedAcc::F64(p) => pack_array(out_dtype, Scalars::F64(p.as_slice().to_vec()))?,
+                    DPinnedAcc::None => unreachable!(),
+                }
+            }
+        };
+        arrays.push(arr);
+    }
+    let arrow_schema = build_output_arrow_schema(&aggregate.output_schema, &arrays)?;
+    crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
+    Ok(Some(RecordBatch::try_new(arrow_schema, arrays).map_err(
+        |e| {
+            BoltError::Other(format!(
+                "failed to build direct radix GROUP BY RecordBatch: {e}"
             ))
         },
     )?))

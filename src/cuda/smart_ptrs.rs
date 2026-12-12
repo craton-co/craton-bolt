@@ -254,18 +254,29 @@ impl<T: Pod> GpuVec<T> {
     /// faster than the synchronous `to_vec()` path when paired with
     /// concurrent kernel work on the same stream.
     pub fn to_pinned_async(&self, stream: CUstream) -> BoltResult<PinnedHostBuffer<T>> {
-        let mut pinned = PinnedHostBuffer::<T>::new(self.len())?;
-        self.buffer
-            .copy_to_slice_async(pinned.as_mut_slice(), stream)?;
-        // V-2: the pinned buffer is the *host* destination of this async D2H,
-        // so its page-locked pages are read/written by `stream` until the copy
-        // completes. Record the stream in the pinned buffer's `StreamSet` so
-        // its `Drop` fences `stream` before `cuMemFreeHost` — otherwise an
-        // in-flight DMA could land in freed pages (host-side use-after-free).
-        // (The `GpuBuffer` source is tagged separately by
-        // `copy_to_slice_async`.) `mark_stream_use` dedups, so multi-stream
-        // reuse of the same pinned buffer accumulates rather than clobbers.
-        pinned.mark_stream_use(stream);
+        self.to_pinned_prefix_async(self.len(), stream)
+    }
+
+    /// Async D2H of the first `count` elements into a [`PinnedHostBuffer<T>`].
+    /// Caller MUST call `stream.synchronize()` before reading the buffer.
+    pub fn to_pinned_prefix_async(
+        &self,
+        count: usize,
+        stream: CUstream,
+    ) -> BoltResult<PinnedHostBuffer<T>> {
+        if count > self.buffer.capacity() {
+            return Err(crate::error::BoltError::Other(format!(
+                "to_pinned_prefix_async: count {count} exceeds cap {}",
+                self.buffer.capacity()
+            )));
+        }
+        let mut pinned = PinnedHostBuffer::<T>::new(count)?;
+        if count > 0 {
+            self.buffer
+                .copy_prefix_to_async(pinned.as_mut_slice(), stream)?;
+            // V-2: fence `stream` before `cuMemFreeHost` on Drop.
+            pinned.mark_stream_use(stream);
+        }
         Ok(pinned)
     }
 
