@@ -998,7 +998,9 @@ fn e2e_direct_shmem_replace_bounds_sparse_high_card_and_worker_drop() {
         k1_neg.push(a);
         k2_neg.push(b);
         v_neg.push(v);
-        let e = expected_neg.entry((a, b)).or_insert((0, i64::MAX, i64::MIN, 0));
+        let e = expected_neg
+            .entry((a, b))
+            .or_insert((0, i64::MAX, i64::MIN, 0));
         e.0 += v;
         e.1 = e.1.min(v);
         e.2 = e.2.max(v);
@@ -1032,11 +1034,22 @@ fn e2e_direct_shmem_replace_bounds_sparse_high_card_and_worker_drop() {
     for row in 0..r2.num_rows() {
         let pair = (c_k1.value(row), c_k2.value(row));
         if let Some(p) = prev_pair {
-            assert!(p < pair, "direct unpack must emit strictly ascending (k1, k2): {p:?} vs {pair:?}");
+            assert!(
+                p < pair,
+                "direct unpack must emit strictly ascending (k1, k2): {p:?} vs {pair:?}"
+            );
         }
         prev_pair = Some(pair);
         let want = expected_neg[&pair];
-        assert_eq!((c_sum.value(row), c_min.value(row), c_max.value(row), c_cnt.value(row)), want);
+        assert_eq!(
+            (
+                c_sum.value(row),
+                c_min.value(row),
+                c_max.value(row),
+                c_cnt.value(row)
+            ),
+            want
+        );
     }
 
     // Cross-thread drop of zero-copy pinned Arrow RecordBatch on a fresh OS thread with no CUDA context.
@@ -1058,10 +1071,14 @@ fn e2e_direct_shmem_replace_bounds_sparse_high_card_and_worker_drop() {
         ])),
         vec![
             Arc::new(Int32Array::from(
-                (0..n_sparse).map(|i| ((i % 75_000) * 100) as i32).collect::<Vec<_>>(),
+                (0..n_sparse)
+                    .map(|i| ((i % 75_000) * 100) as i32)
+                    .collect::<Vec<_>>(),
             )) as ArrayRef,
             Arc::new(Int32Array::from(
-                (0..n_sparse).map(|i| -50_000 + (i % 75_000) as i32).collect::<Vec<_>>(),
+                (0..n_sparse)
+                    .map(|i| -50_000 + (i % 75_000) as i32)
+                    .collect::<Vec<_>>(),
             )) as ArrayRef,
             Arc::new(Float64Array::from(vec![1.5f64; n_sparse])) as ArrayRef,
         ],
@@ -1158,8 +1175,9 @@ fn e2e_direct_shmem_replace_bounds_sparse_high_card_and_worker_drop() {
     )
     .unwrap();
     let dp_before = metrics().counter(Counter::DevicePipelines).get();
-    let hb_out = craton_bolt::exec::groupby_with_pre::execute_groupby_with_pre(&agg_plan, &hb_batch)
-        .expect("host-batch fused groupby_with_pre");
+    let hb_out =
+        craton_bolt::exec::groupby_with_pre::execute_groupby_with_pre(&agg_plan, &hb_batch)
+            .expect("host-batch fused groupby_with_pre");
     assert_eq!(
         metrics().counter(Counter::DevicePipelines).get(),
         dp_before,
@@ -1495,6 +1513,40 @@ fn e2e_resident_utf8_dict_groupby_interval_bounds_and_presorted_order_by() {
         assert_eq!(cmx.value(row), want.3);
         assert!((cav.value(row) - want.0 / want.4 as f64).abs() < 1e-6);
         assert_eq!(ccn.value(row), want.4);
+    }
+
+    let r_rad_i64 = engine
+        .sql(
+            "SELECT (id1 + 0) AS id1_64, id2, SUM(vf), COUNT(*) \
+             FROM rad_tbl WHERE id1 < 40 GROUP BY id1 + 0, id2",
+        )
+        .unwrap()
+        .into_record_batch();
+    assert_eq!(r_rad_i64.num_rows(), expected_rad.len());
+    let ca64 = r_rad_i64
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let cb64 = r_rad_i64
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let csf64 = r_rad_i64
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let ccn64 = r_rad_i64
+        .column(3)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    for row in 0..r_rad_i64.num_rows() {
+        let want = expected_rad[&(ca64.value(row) as i32, cb64.value(row))];
+        assert!((csf64.value(row) - want.0).abs() < 1e-6);
+        assert_eq!(ccn64.value(row), want.4);
     }
 
     let r_rad_empty = engine
