@@ -2068,10 +2068,8 @@ fn try_execute_fused_resident_inner(
                 sptrs.extend_from_slice(&input_ptrs);
                 sptrs.push(block_offs.device_ptr());
                 sptrs.push(tmp_slot.device_ptr());
-                for ta in &tmp_aggs {
-                    if let Some(c) = ta {
-                        sptrs.push(c.ptr());
-                    }
+                for c in tmp_aggs.iter().flatten() {
+                    sptrs.push(c.ptr());
                 }
                 let mut sparams: Vec<*mut c_void> = Vec::with_capacity(sptrs.len() + 5);
                 for p in sptrs.iter_mut() {
@@ -2100,10 +2098,8 @@ fn try_execute_fused_resident_inner(
                     ))?;
                 }
                 tmp_slot.mark_stream_use(stream.raw());
-                for ta in &tmp_aggs {
-                    if let Some(c) = ta {
-                        c.mark_stream_use(stream.raw());
-                    }
+                for c in tmp_aggs.iter().flatten() {
+                    c.mark_stream_use(stream.raw());
                 }
             }
 
@@ -2114,10 +2110,8 @@ fn try_execute_fused_resident_inner(
                 tptrs.push(block_offs.device_ptr());
                 tptrs.push(total_surv_gpu.device_ptr());
                 tptrs.push(tmp_slot.device_ptr());
-                for ta in &tmp_aggs {
-                    if let Some(c) = ta {
-                        tptrs.push(c.ptr());
-                    }
+                for c in tmp_aggs.iter().flatten() {
+                    tptrs.push(c.ptr());
                 }
                 tptrs.push(present_bits.device_ptr());
                 if let Some(cb) = &count_buf {
