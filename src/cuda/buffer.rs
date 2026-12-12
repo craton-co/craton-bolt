@@ -795,7 +795,7 @@ impl<T: Pod> GpuBuffer<T> {
         let _span = tracing::info_span!(
             "transfer",
             direction = "d2h",
-            bytes = dst.len() * size_of::<T>(),
+            bytes = std::mem::size_of_val(dst),
         )
         .entered();
         if dst.len() > self.len {

@@ -3182,9 +3182,8 @@ impl Engine {
         use crate::plan::logical_plan::Expr;
         use crate::plan::physical_plan::StringProjectOutput;
 
-        fn unwrap_sp_chain(
-            node: &PhysicalPlan,
-        ) -> Option<(&str, Option<&Expr>, Option<&[Expr]>, Vec<String>)> {
+        type SpChain<'a> = (&'a str, Option<&'a Expr>, Option<&'a [Expr]>, Vec<String>);
+        fn unwrap_sp_chain(node: &PhysicalPlan) -> Option<SpChain<'_>> {
             let (mid, proj_exprs): (&PhysicalPlan, Option<&[Expr]>) = match node {
                 PhysicalPlan::Project {
                     input: inner,

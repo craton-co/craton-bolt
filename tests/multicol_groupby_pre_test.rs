@@ -1397,7 +1397,7 @@ fn e2e_resident_utf8_dict_groupby_interval_bounds_and_presorted_order_by() {
     //    across 2-key and 1-key queries, multi-agg (`SUM`, `AVG`, `MIN`, `MAX`, `COUNT`),
     //    `WHERE` filtering, and empty (`total_survivors == 0`) post-WHERE result.
     let rad_n = 300_000usize;
-    let mut expected_rad: HashMap<(i32, i32), (f64, i64, i32, i32, i64)> = HashMap::new();
+    let mut expected_rad = HashMap::new();
     let mut rk1 = Vec::with_capacity(rad_n);
     let mut rk2 = Vec::with_capacity(rad_n);
     let mut rvf = Vec::with_capacity(rad_n);
