@@ -5079,14 +5079,50 @@ impl Engine {
         let gpu_table: &crate::exec::gpu_table::GpuTable = &gpu_table_ref;
         let n_rows = gpu_table.n_rows;
 
-        // Fast path for pure passthrough projections when a host `QueryHandle`
-        // is requested:
-        // 1) If the table is backed by host `tables`/`streaming_sources`,
-        //    serve via zero-copy Arrow `ArrayRef` clones (no GPU alloc, no
-        //    kernel launch, no D2H).
-        // 2) Otherwise (device-only overlay), skip `alloc_zeros` + copy kernel
-        //    and DMA directly from the input device buffers via pinned host
-        //    staging.
+        // Fast path for pure passthrough projections:
+        // - When `device == true`, copy resident `GpuColumnData` via `memcpy_d2d`
+        //   (no `alloc_zeros`, no PTX compile or kernel launch).
+        // - When `device == false`:
+        //   1) If the table is backed by host `tables`/`streaming_sources`,
+        //      serve via zero-copy Arrow `ArrayRef` clones.
+        //   2) Otherwise (device-only overlay), skip `alloc_zeros` + copy kernel
+        //      and DMA directly from the input device buffers via pinned host
+        //      staging.
+        if let Some(out_src) = passthrough_output_sources(kernel) {
+            if device {
+                let mut columns = Vec::with_capacity(kernel.outputs.len());
+                let mut ok = true;
+                for (out_idx, _) in kernel.outputs.iter().enumerate() {
+                    let Some(in_io) = kernel.inputs.get(out_src[out_idx]) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(src) = gpu_table.column(&in_io.name) else {
+                        ok = false;
+                        break;
+                    };
+                    if src.dtype != in_io.dtype {
+                        ok = false;
+                        break;
+                    }
+                    let Some(data) = crate::exec::device_pipeline::copy_column(&src.data, n_rows)?
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    columns.push(data);
+                }
+                if ok {
+                    let table = crate::exec::device_pipeline::device_table_from_outputs(
+                        columns,
+                        &kernel.outputs,
+                        output_schema,
+                        n_rows,
+                    )?;
+                    return Ok(ProjectionOutput::Device(table));
+                }
+            }
+        }
         if !device {
             if let Some(out_src) = passthrough_output_sources(kernel) {
                 let can_serve_from_host = !self.device_overlays.borrow().contains_key(table)
@@ -5263,13 +5299,66 @@ impl Engine {
             input_ptrs.push(column.device_ptr());
         }
 
-        // 2. Allocate output buffers, zero-initialised. For Utf8 passthrough
+        // 2-pass order-preserving warp-ballot filtered projection:
+        // counts surviving rows per 256-thread block, computes block offsets,
+        // then evaluates post_ops + stores ONLY for matching rows directly into
+        // an exact-sized `total_count` output buffer (zero 400 MB intermediate,
+        // zero byte-mask, zero gather kernel).
+        if !device
+            && kernel.predicate.is_some()
+            && n_rows > 0
+            && kernel.output_has_validity.iter().all(|&b| !b)
+            && !kernel
+                .outputs
+                .iter()
+                .any(|o| matches!(o.dtype, DataType::Utf8 | DataType::Decimal128(_, _)))
+        {
+            return self.execute_filtered_compact_projection(
+                table,
+                gpu_table,
+                kernel,
+                output_schema,
+                &input_ptrs,
+                n_rows,
+            );
+        }
+
+        // 3. JIT-compile the kernel to PTX and load it (cached by KernelSpec).
+        let module =
+            self.get_or_build_module(kernel, KERNEL_ENTRY, |k| compile_ptx(k, KERNEL_ENTRY))?;
+        let function = module.function(KERNEL_ENTRY)?;
+
+        // Pipelined chunked compute + D2H overlap for large predicate-free
+        // projections (`n_rows >= 4_000_000`).
+        const PIPELINE_MIN_ROWS: usize = 4_000_000;
+        if !device && kernel.predicate.is_none() && n_rows >= PIPELINE_MIN_ROWS {
+            if let Some(arrays) =
+                DeviceCol::execute_pipelined_pinned(&function, &input_ptrs, kernel, n_rows)?
+            {
+                let materialize_start = Instant::now();
+                let arrow_schema = plan_schema_to_arrow_schema(output_schema)?;
+                let arrays =
+                    crate::exec::engine_support::restore_temporal_types(arrays, &arrow_schema)?;
+                let batch_out = RecordBatch::try_new(arrow_schema, arrays).map_err(|e| {
+                    BoltError::Other(format!("failed to build output RecordBatch: {e}"))
+                })?;
+                crate::metrics::metrics().observe_duration(
+                    crate::metrics::Phase::Materialize,
+                    materialize_start.elapsed(),
+                );
+                return Ok(ProjectionOutput::Host(QueryHandle::from_record_batch(
+                    batch_out,
+                )));
+            }
+        }
+
+        // 2. Allocate output buffers, uninitialized (every row is overwritten). For Utf8 passthrough
         //    columns (output dtype Utf8 AND name matches an input column),
         //    clone the source dictionary so download can decode indices back
         //    to strings. (Computed Utf8 outputs aren't supported yet.)
         let mut output_cols: Vec<DeviceCol> = Vec::with_capacity(kernel.outputs.len());
         for io in &kernel.outputs {
-            let mut col = DeviceCol::alloc_zeros(io.dtype, n_rows)?;
+            let mut col = DeviceCol::alloc_uninit(io.dtype, n_rows)?;
             if io.dtype == DataType::Utf8 {
                 if let Some(src) = kernel
                     .inputs
@@ -5330,17 +5419,7 @@ impl Engine {
             output_cols.push(col);
         }
 
-        // 3. JIT-compile the kernel to PTX and load it.
-        //
-        // Review-H2: route through `get_or_build_module` so repeat queries
-        // with the same `KernelSpec` skip the PTX-gen + cubin-load round
-        // trip and reuse the same loaded `CudaModule` (cheap Arc clone).
-        // The underlying `jit::jit_compiler` PTX-text-hash cache continues
-        // to short-circuit `cuModuleLoadDataEx` for unique-spec / shared-
-        // PTX cases (e.g. across distinct engines in the same process).
-        let module =
-            self.get_or_build_module(kernel, KERNEL_ENTRY, |k| compile_ptx(k, KERNEL_ENTRY))?;
-        let function = module.function(KERNEL_ENTRY)?;
+        // (Module compiled/fetched above before output buffer allocation.)
 
         // 4. Build the kernel-parameter list.
         //
@@ -5671,6 +5750,217 @@ impl Engine {
         let arrays = crate::exec::engine_support::apply_hidden_validity(arrays, &kernel.outputs)?;
 
         // 9. Build the result RecordBatch (Materialize phase).
+        let materialize_start = Instant::now();
+        let arrow_schema = plan_schema_to_arrow_schema(output_schema)?;
+        let arrays = crate::exec::engine_support::restore_temporal_types(arrays, &arrow_schema)?;
+        let batch_out = RecordBatch::try_new(arrow_schema, arrays)
+            .map_err(|e| BoltError::Other(format!("failed to build output RecordBatch: {e}")))?;
+        crate::metrics::metrics().observe_duration(
+            crate::metrics::Phase::Materialize,
+            materialize_start.elapsed(),
+        );
+        Ok(ProjectionOutput::Host(QueryHandle::from_record_batch(
+            batch_out,
+        )))
+    }
+
+    /// 2-pass order-preserving warp-ballot filtered projection.
+    fn execute_filtered_compact_projection(
+        &self,
+        table: &str,
+        gpu_table: &crate::exec::gpu_table::GpuTable,
+        kernel: &KernelSpec,
+        output_schema: &Schema,
+        input_ptrs: &[CUdeviceptr],
+        n_rows: usize,
+    ) -> BoltResult<ProjectionOutput> {
+        const FILTERED_COUNT_ENTRY: &str = "bolt_filtered_count";
+        const FILTERED_COMPACT_ENTRY: &str = "bolt_filtered_compact";
+
+        let need_input_validity: Vec<bool> = if kernel.input_has_validity.is_empty() {
+            vec![false; kernel.inputs.len()]
+        } else if kernel.input_has_validity.len() != kernel.inputs.len() {
+            return Err(BoltError::Other(format!(
+                "engine: kernel.input_has_validity len {} != inputs len {}",
+                kernel.input_has_validity.len(),
+                kernel.inputs.len()
+            )));
+        } else {
+            kernel.input_has_validity.clone()
+        };
+        let mut input_validity_ptrs: Vec<CUdeviceptr> = Vec::new();
+        let mut synth_validity_bufs: Vec<GpuVec<u8>> = Vec::new();
+        for (i, has) in need_input_validity.iter().enumerate() {
+            if !*has {
+                continue;
+            }
+            let io = &kernel.inputs[i];
+            if io.name.starts_with("__idx_") {
+                return Err(BoltError::Plan(format!(
+                    "engine: kernel flags `__idx_` column '{}' as needing validity",
+                    io.name
+                )));
+            }
+            let column = gpu_table.column(&io.name).ok_or_else(|| {
+                BoltError::Plan(format!(
+                    "column '{}' not in table '{}' (validity wiring)",
+                    io.name, table
+                ))
+            })?;
+            let vptr = match (&column.data, column.data.validity_ptr()) {
+                (
+                    crate::exec::gpu_table::GpuColumnData::Decimal128 {
+                        valid_mask: Some(mask),
+                        ..
+                    },
+                    _,
+                ) => {
+                    use crate::exec::validity_audit::{
+                        normalize_device_validity_to_unpacked, DeviceValidityFormat,
+                    };
+                    let unpacked = normalize_device_validity_to_unpacked(
+                        &mask.to_vec()?,
+                        DeviceValidityFormat::Packed,
+                        n_rows,
+                    );
+                    let buf = GpuVec::<u8>::from_slice(&unpacked)?;
+                    let ptr = buf.device_ptr();
+                    synth_validity_bufs.push(buf);
+                    ptr
+                }
+                (_, Some(vptr)) => vptr,
+                (_, None) => {
+                    let all_valid = GpuVec::<u8>::from_slice(&vec![1u8; n_rows])?;
+                    let ptr = all_valid.device_ptr();
+                    synth_validity_bufs.push(all_valid);
+                    ptr
+                }
+            };
+            input_validity_ptrs.push(vptr);
+        }
+
+        let n_rows_u32 = n_rows_to_u32(n_rows)?;
+        let grid_x = grid_x_for(n_rows_u32, BLOCK_SIZE);
+        let n_blocks = grid_x as usize;
+
+        let count_mod = self.get_or_build_module(kernel, FILTERED_COUNT_ENTRY, |k| {
+            crate::jit::ptx_gen::compile_filtered_count(k, FILTERED_COUNT_ENTRY)
+        })?;
+        let count_fn = count_mod.function(FILTERED_COUNT_ENTRY)?;
+
+        let stream = CudaStream::null_or_default();
+        let block_counts = GpuVec::<u32>::uninit(n_blocks)?;
+        block_counts.mark_stream_use(stream.raw());
+        for buf in &synth_validity_bufs {
+            buf.mark_stream_use(stream.raw());
+        }
+
+        let mut count_ptrs: Vec<CUdeviceptr> =
+            Vec::with_capacity(input_ptrs.len() + 1 + input_validity_ptrs.len());
+        count_ptrs.extend_from_slice(input_ptrs);
+        count_ptrs.push(block_counts.device_ptr());
+        count_ptrs.extend_from_slice(&input_validity_ptrs);
+        let mut n_rows_arg = n_rows_u32;
+        let mut count_params: Vec<*mut c_void> = Vec::with_capacity(count_ptrs.len() + 1);
+        for p in count_ptrs.iter_mut() {
+            count_params.push(p as *mut CUdeviceptr as *mut c_void);
+        }
+        count_params.push(&mut n_rows_arg as *mut u32 as *mut c_void);
+
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                count_fn.raw(),
+                grid_x,
+                1,
+                1,
+                BLOCK_SIZE,
+                1,
+                1,
+                0,
+                stream.raw(),
+                count_params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+        crate::metrics::metrics().inc(crate::metrics::Counter::GpuLaunchesTotal);
+        debug_sync_check()?;
+
+        let mut host_counts = block_counts.to_pinned_async(stream.raw())?;
+        stream.synchronize()?;
+        let mut total_count: usize = 0;
+        for c in host_counts.as_mut_slice().iter_mut() {
+            let v = *c as usize;
+            *c = total_count as u32;
+            total_count += v;
+        }
+
+        if total_count == 0 {
+            let arrow_schema = plan_schema_to_arrow_schema(output_schema)?;
+            let batch_out = RecordBatch::new_empty(arrow_schema);
+            return Ok(ProjectionOutput::Host(QueryHandle::from_record_batch(
+                batch_out,
+            )));
+        }
+
+        let block_offsets = GpuVec::<u32>::uninit(n_blocks)?;
+        block_offsets.mark_stream_use(stream.raw());
+        host_counts.mark_stream_use(stream.raw());
+        unsafe {
+            cuda_sys::memcpy_h2d_async(
+                block_offsets.device_ptr(),
+                host_counts.as_ptr(),
+                n_blocks,
+                stream.raw(),
+            )?;
+        }
+
+        let mut output_cols: Vec<DeviceCol> = Vec::with_capacity(kernel.outputs.len());
+        for io in &kernel.outputs {
+            let col = DeviceCol::alloc_uninit(io.dtype, total_count)?;
+            col.mark_launch_stream(stream.raw());
+            output_cols.push(col);
+        }
+
+        let compact_mod = self.get_or_build_module(kernel, FILTERED_COMPACT_ENTRY, |k| {
+            crate::jit::ptx_gen::compile_filtered_compact(k, FILTERED_COMPACT_ENTRY)
+        })?;
+        let compact_fn = compact_mod.function(FILTERED_COMPACT_ENTRY)?;
+
+        let mut compact_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(
+            input_ptrs.len() + output_cols.len() + 1 + input_validity_ptrs.len(),
+        );
+        compact_ptrs.extend_from_slice(input_ptrs);
+        for c in &output_cols {
+            compact_ptrs.push(c.device_ptr());
+        }
+        compact_ptrs.push(block_offsets.device_ptr());
+        compact_ptrs.extend_from_slice(&input_validity_ptrs);
+
+        let mut compact_params: Vec<*mut c_void> = Vec::with_capacity(compact_ptrs.len() + 1);
+        for p in compact_ptrs.iter_mut() {
+            compact_params.push(p as *mut CUdeviceptr as *mut c_void);
+        }
+        compact_params.push(&mut n_rows_arg as *mut u32 as *mut c_void);
+
+        unsafe {
+            cuda_sys::check(cuda_sys::cuLaunchKernel(
+                compact_fn.raw(),
+                grid_x,
+                1,
+                1,
+                BLOCK_SIZE,
+                1,
+                1,
+                0,
+                stream.raw(),
+                compact_params.as_mut_ptr(),
+                ptr::null_mut(),
+            ))?;
+        }
+        crate::metrics::metrics().inc(crate::metrics::Counter::GpuLaunchesTotal);
+        debug_sync_check()?;
+
+        let arrays = DeviceCol::download_all_pinned(output_cols, total_count, &stream)?;
         let materialize_start = Instant::now();
         let arrow_schema = plan_schema_to_arrow_schema(output_schema)?;
         let arrays = crate::exec::engine_support::restore_temporal_types(arrays, &arrow_schema)?;
@@ -6864,6 +7154,92 @@ mod tests {
         assert_eq!(arr.values(), &[1.5, 2.5, 3.5]);
     }
 
+    #[test]
+    #[ignore = "gpu:projection"]
+    fn filtered_compact_projection_preserves_order_and_handles_empty() {
+        let mut engine = Engine::new().expect("ctx");
+        engine
+            .register_table("t", three_col_batch(0, 600))
+            .expect("install");
+
+        // `three_col_batch` sets b = i * 10, a = i; filter a >= 500 -> 100 rows.
+        let h = engine
+            .sql("SELECT b + 1 FROM t WHERE a >= 500")
+            .expect("filtered compact");
+        let b = h.record_batch();
+        assert_eq!(b.num_rows(), 100);
+        let col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(col.value(0), 501);
+        assert_eq!(col.value(99), 600);
+
+        // Empty match returns 0-row batch cleanly.
+        let empty = engine
+            .sql("SELECT b + 1 FROM t WHERE a >= 1000")
+            .expect("empty filtered");
+        assert_eq!(empty.record_batch().num_rows(), 0);
+    }
+
+    #[test]
+    #[ignore = "gpu:projection"]
+    fn device_passthrough_projection_round_trip() {
+        let mut engine = Engine::new().expect("ctx");
+        engine
+            .register_table("t", three_col_batch(10, 4))
+            .expect("install");
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let kernel = spec_with(
+            vec![col_io("a", DataType::Int32)],
+            vec![col_io("a", DataType::Int32)],
+            vec![
+                crate::plan::physical_plan::Op::LoadColumn {
+                    dst: crate::plan::physical_plan::Reg(0),
+                    col_idx: 0,
+                    dtype: DataType::Int32,
+                },
+                crate::plan::physical_plan::Op::Store {
+                    src: crate::plan::physical_plan::Reg(0),
+                    col_idx: 0,
+                    dtype: DataType::Int32,
+                },
+            ],
+        );
+        let gt = engine
+            .execute_projection_device("t", &kernel, &schema)
+            .expect("device passthrough")
+            .expect("some GpuTable");
+        assert_eq!(gt.n_rows, 4);
+        assert_eq!(gt.columns.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "gpu:projection"]
+    fn pipelined_projection_large_round_trip() {
+        let mut engine = Engine::new().expect("ctx");
+        let n = 4_500_000usize;
+        let a: arrow_array::Int32Array = (0..n as i32).collect();
+        let s = std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "a",
+            arrow_schema::DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(s, vec![std::sync::Arc::new(a)]).unwrap();
+        engine.register_table("big", batch).expect("install");
+        let h = engine.sql("SELECT a + 1 FROM big").expect("pipelined");
+        let out = h.record_batch();
+        assert_eq!(out.num_rows(), n);
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(col.value(0), 1);
+        assert_eq!(col.value(n - 1), n as i64);
+    }
+
     /// Verify that a bare projection still returns the right rows after the
     /// kernel launch and D2H downloads moved onto a per-query stream with
     /// async copies. Mirrors what the synchronous path was previously
@@ -7288,7 +7664,7 @@ mod tests {
 
         // First call: cache miss, loads count goes from 0 to 1.
         let baseline = engine.module_cache_loads.load(Ordering::SeqCst);
-        let h1 = engine.sql("SELECT x FROM t").expect("first query");
+        let h1 = engine.sql("SELECT x + 1 FROM t").expect("first query");
         let after_first = engine.module_cache_loads.load(Ordering::SeqCst);
         assert_eq!(
             after_first - baseline,
@@ -7297,7 +7673,7 @@ mod tests {
         );
 
         // Second identical call: cache hit, loads count unchanged.
-        let h2 = engine.sql("SELECT x FROM t").expect("second query");
+        let h2 = engine.sql("SELECT x + 1 FROM t").expect("second query");
         let after_second = engine.module_cache_loads.load(Ordering::SeqCst);
         assert_eq!(
             after_second, after_first,
@@ -7652,9 +8028,9 @@ mod tests {
         engine.register_table("t", batch).expect("register");
 
         let baseline = engine.module_cache_loads.load(Ordering::SeqCst);
-        let _ = engine.sql("SELECT x FROM t").expect("first query");
+        let _ = engine.sql("SELECT x + 1 FROM t").expect("first query");
         let after_first = engine.module_cache_loads.load(Ordering::SeqCst);
-        let _ = engine.sql("SELECT y FROM t").expect("second query");
+        let _ = engine.sql("SELECT y + 1 FROM t").expect("second query");
         let after_second = engine.module_cache_loads.load(Ordering::SeqCst);
         assert_eq!(
             after_first - baseline,

@@ -289,9 +289,9 @@ impl Keys<'_> {
 
 /// A device copy of a column (a scan's input stays in the resident table),
 /// or `None` for layouts device tables do not carry.
-fn copy_column(data: &GpuColumnData, n: usize) -> BoltResult<Option<GpuColumnData>> {
+pub(crate) fn copy_column(data: &GpuColumnData, n: usize) -> BoltResult<Option<GpuColumnData>> {
     fn copy<T: bytemuck::Pod>(v: &GpuVec<T>, n: usize) -> BoltResult<GpuVec<T>> {
-        let out = GpuVec::<T>::zeros(n)?;
+        let out = GpuVec::<T>::uninit(n)?;
         // SAFETY: both are live device allocations of at least `n` elements
         // (`v` holds the table's `n` rows) and do not overlap.
         unsafe { cuda_sys::memcpy_d2d::<T>(out.device_ptr(), v.device_ptr(), n)? };
