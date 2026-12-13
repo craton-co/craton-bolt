@@ -5199,6 +5199,9 @@ impl Engine {
         // index column through the host. `&self` is borrowed for the entire
         // `execute_projection`, so the dictionary's GpuVec outlives the launch.
         let mut input_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(kernel.inputs.len());
+        let mut input_encodings: Vec<crate::plan::physical_plan::ColumnEncoding> =
+            Vec::with_capacity(kernel.inputs.len());
+        let mut dict_ptrs: Vec<CUdeviceptr> = Vec::new();
         // F12 column-vs-column Utf8 ordering: per-row rank columns
         // (`__rank_<col>`) are MATERIALISED here from the registered dictionary
         // index column and the unified rank table the rewriter stashed. The
@@ -5254,6 +5257,7 @@ impl Engine {
                 }
                 let dev = GpuVec::<i64>::from_slice(&host_ranks)?;
                 input_ptrs.push(dev.device_ptr());
+                input_encodings.push(crate::plan::physical_plan::ColumnEncoding::Raw);
                 rank_bufs.push(dev);
                 continue;
             }
@@ -5285,6 +5289,7 @@ impl Engine {
                     }
                 };
                 input_ptrs.push(ptr);
+                input_encodings.push(crate::plan::physical_plan::ColumnEncoding::Raw);
                 continue;
             }
             let column = gpu_table.column(&io.name).ok_or_else(|| {
@@ -5297,14 +5302,22 @@ impl Engine {
                 )));
             }
             input_ptrs.push(column.device_ptr());
+            input_encodings.push(column.data.encoding());
+            if let Some(dp) = column.data.dict_ptr() {
+                dict_ptrs.push(dp);
+            }
         }
+        let all_raw_inputs = input_encodings
+            .iter()
+            .all(|e| *e == crate::plan::physical_plan::ColumnEncoding::Raw);
 
         // 2-pass order-preserving warp-ballot filtered projection:
         // counts surviving rows per 256-thread block, computes block offsets,
         // then evaluates post_ops + stores ONLY for matching rows directly into
         // an exact-sized `total_count` output buffer (zero 400 MB intermediate,
         // zero byte-mask, zero gather kernel).
-        if !device
+        if all_raw_inputs
+            && !device
             && kernel.predicate.is_some()
             && n_rows > 0
             && kernel.output_has_validity.iter().all(|&b| !b)
@@ -5324,14 +5337,23 @@ impl Engine {
         }
 
         // 3. JIT-compile the kernel to PTX and load it (cached by KernelSpec).
-        let module =
-            self.get_or_build_module(kernel, KERNEL_ENTRY, |k| compile_ptx(k, KERNEL_ENTRY))?;
+        let module = if all_raw_inputs {
+            self.get_or_build_module(kernel, KERNEL_ENTRY, |k| compile_ptx(k, KERNEL_ENTRY))?
+        } else {
+            crate::exec::module_cache::get_or_build_debug_keyed(
+                module_path!(),
+                KERNEL_ENTRY,
+                &("proj_enc_v1", kernel, &input_encodings),
+                None,
+                || crate::jit::compile_ptx_encoded(kernel, KERNEL_ENTRY, &input_encodings),
+            )?
+        };
         let function = module.function(KERNEL_ENTRY)?;
 
         // Pipelined chunked compute + D2H overlap for large predicate-free
         // projections (`n_rows >= 4_000_000`).
         const PIPELINE_MIN_ROWS: usize = 4_000_000;
-        if !device && kernel.predicate.is_none() && n_rows >= PIPELINE_MIN_ROWS {
+        if all_raw_inputs && !device && kernel.predicate.is_none() && n_rows >= PIPELINE_MIN_ROWS {
             if let Some(arrays) =
                 DeviceCol::execute_pipelined_pinned(&function, &input_ptrs, kernel, n_rows)?
             {
@@ -5530,8 +5552,9 @@ impl Engine {
             input_validity_ptrs.push(vptr);
         }
 
-        let mut device_ptrs: Vec<CUdeviceptr> =
-            Vec::with_capacity(input_ptrs.len() + output_cols.len() + input_validity_ptrs.len());
+        let mut device_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(
+            input_ptrs.len() + output_cols.len() + input_validity_ptrs.len() + dict_ptrs.len(),
+        );
         for p in &input_ptrs {
             device_ptrs.push(*p);
         }
@@ -5544,6 +5567,9 @@ impl Engine {
         // projection path today, so we only emit input-validity ptrs.
         for vp in &input_validity_ptrs {
             device_ptrs.push(*vp);
+        }
+        for dp in &dict_ptrs {
+            device_ptrs.push(*dp);
         }
         let mut n_rows_u32: u32 = n_rows_to_u32(n_rows)?;
 
@@ -5625,16 +5651,34 @@ impl Engine {
             let mut out_rows = n_rows;
             let columns: Vec<crate::exec::gpu_table::GpuColumnData> = if kernel.predicate.is_some()
             {
-                let pred_module = self.get_or_build_module(kernel, PREDICATE_ENTRY, |k| {
-                    crate::jit::scan_kernel::compile_predicate_kernel(k, PREDICATE_ENTRY)
-                })?;
+                let pred_module = if all_raw_inputs {
+                    self.get_or_build_module(kernel, PREDICATE_ENTRY, |k| {
+                        crate::jit::scan_kernel::compile_predicate_kernel(k, PREDICATE_ENTRY)
+                    })?
+                } else {
+                    crate::exec::module_cache::get_or_build_debug_keyed(
+                        module_path!(),
+                        PREDICATE_ENTRY,
+                        &("pred_enc_v1", kernel, &input_encodings),
+                        None,
+                        || {
+                            crate::jit::scan_kernel::compile_predicate_kernel_encoded(
+                                kernel,
+                                PREDICATE_ENTRY,
+                                &input_encodings,
+                            )
+                        },
+                    )?
+                };
                 let pred_function = pred_module.function(PREDICATE_ENTRY)?;
                 let mask = crate::exec::compact::alloc_mask_buffer(n_rows)?;
+                let mut pred_extra_ptrs = input_validity_ptrs.clone();
+                pred_extra_ptrs.extend_from_slice(&dict_ptrs);
                 crate::exec::compact::launch_predicate_kernel(
                     pred_function,
                     &input_ptrs,
                     mask.device_ptr(),
-                    &input_validity_ptrs,
+                    &pred_extra_ptrs,
                     n_rows_to_u32(n_rows)?,
                     &stream,
                 )?;
@@ -5682,9 +5726,25 @@ impl Engine {
             // cache, keyed by `(spec_hash, PREDICATE_ENTRY)` so it doesn't
             // collide with the projection kernel cached under
             // `(spec_hash, KERNEL_ENTRY)`.
-            let pred_module = self.get_or_build_module(kernel, PREDICATE_ENTRY, |k| {
-                crate::jit::scan_kernel::compile_predicate_kernel(k, PREDICATE_ENTRY)
-            })?;
+            let pred_module = if all_raw_inputs {
+                self.get_or_build_module(kernel, PREDICATE_ENTRY, |k| {
+                    crate::jit::scan_kernel::compile_predicate_kernel(k, PREDICATE_ENTRY)
+                })?
+            } else {
+                crate::exec::module_cache::get_or_build_debug_keyed(
+                    module_path!(),
+                    PREDICATE_ENTRY,
+                    &("pred_enc_v1", kernel, &input_encodings),
+                    None,
+                    || {
+                        crate::jit::scan_kernel::compile_predicate_kernel_encoded(
+                            kernel,
+                            PREDICATE_ENTRY,
+                            &input_encodings,
+                        )
+                    },
+                )?
+            };
             let pred_function = pred_module.function(PREDICATE_ENTRY)?;
 
             let mask = crate::exec::compact::alloc_mask_buffer(n_rows)?;
@@ -5694,11 +5754,13 @@ impl Engine {
             // input-slot order. `input_validity_ptrs` above was assembled
             // for the projection kernel; reuse it here so the order and
             // membership stay in lockstep with the kernel's signature.
+            let mut pred_extra_ptrs = input_validity_ptrs.clone();
+            pred_extra_ptrs.extend_from_slice(&dict_ptrs);
             crate::exec::compact::launch_predicate_kernel(
                 pred_function,
                 &input_ptrs,
                 mask.device_ptr(),
-                &input_validity_ptrs,
+                &pred_extra_ptrs,
                 n_rows_to_u32(n_rows)?,
                 &stream,
             )?;

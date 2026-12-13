@@ -64,7 +64,7 @@ use crate::error::{BoltError, BoltResult};
 // hardening (reserved words, `__` prefix, `_param_` substring).
 use crate::jit::ptx_gen::validate_kernel_name;
 use crate::plan::logical_plan::{BinaryOp, DataType, Literal};
-use crate::plan::physical_plan::{KernelSpec, Op, Reg};
+use crate::plan::physical_plan::{ColumnEncoding, KernelSpec, Op, Reg};
 
 /// PTX target metadata baked into every emitted module.
 const PTX_VERSION: &str = ".version 7.5";
@@ -264,6 +264,14 @@ impl PtxBuilder {
 /// filtered queries) or if the predicate references unsupported types
 /// (`Utf8` in any form).
 pub fn compile_predicate_kernel(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
+    compile_predicate_kernel_encoded(spec, kernel_name, &[])
+}
+
+pub(crate) fn compile_predicate_kernel_encoded(
+    spec: &KernelSpec,
+    kernel_name: &str,
+    input_encodings: &[ColumnEncoding],
+) -> BoltResult<String> {
     validate_kernel_name(kernel_name)?;
 
     let predicate_reg = spec.predicate.ok_or_else(|| {
@@ -300,6 +308,8 @@ pub fn compile_predicate_kernel(spec: &KernelSpec, kernel_name: &str) -> BoltRes
         spec.input_has_validity.clone()
     };
     let n_input_validity: usize = input_valid.iter().filter(|b| **b).count();
+    let n_input_dicts: usize = input_encodings.iter().filter(|e| e.is_dict()).count();
+    let n_extra_params = n_input_validity + n_input_dicts;
 
     let mut b = PtxBuilder::new(kernel_name);
 
@@ -318,7 +328,7 @@ pub fn compile_predicate_kernel(spec: &KernelSpec, kernel_name: &str) -> BoltRes
     emit_fmt!(b, "mad.lo.s32 {}, {}, {}, {};", tid, ctaid, ntid, tid_x)?;
     // `n_rows_param_name` borrows all of `&b`, which would overlap the
     // `&mut b.body` inside the macro — compute it into a local first.
-    let n_rows_param = b.n_rows_param_name(spec.inputs.len(), n_input_validity);
+    let n_rows_param = b.n_rows_param_name(spec.inputs.len(), n_extra_params);
     emit_fmt!(b, "ld.param.u32 {}, [{}];", n_rows, n_rows_param)?;
     emit_fmt!(b, "setp.ge.u32 {}, {}, {};", pred_oob, tid, n_rows)?;
     emit_fmt!(b, "@{} bra DONE;", pred_oob)?;
@@ -361,6 +371,19 @@ pub fn compile_predicate_kernel(spec: &KernelSpec, kernel_name: &str) -> BoltRes
             next_param += 1;
         }
     }
+    let mut input_dict_ptrs: Vec<Option<String>> = Vec::with_capacity(input_encodings.len());
+    for &enc in input_encodings {
+        if enc.is_dict() {
+            let rd = b.alloc.alloc("rd");
+            let param = b.param_name(next_param);
+            emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, param)?;
+            emit_fmt!(b, "cvta.to.global.u64 {}, {};", rd, rd)?;
+            input_dict_ptrs.push(Some(rd));
+            next_param += 1;
+        } else {
+            input_dict_ptrs.push(None);
+        }
+    }
 
     // -------- Lower compute ops (skip Store — projection's responsibility).
     //
@@ -382,6 +405,8 @@ pub fn compile_predicate_kernel(spec: &KernelSpec, kernel_name: &str) -> BoltRes
                 &spec.inputs,
                 &input_ptrs,
                 &input_validity_ptrs,
+                input_encodings,
+                &input_dict_ptrs,
                 &tid,
             )?,
         }
@@ -431,7 +456,7 @@ pub fn compile_predicate_kernel(spec: &KernelSpec, kernel_name: &str) -> BoltRes
     writeln!(out, "{}", PTX_ADDRESS_SIZE).map_err(write_err)?;
     writeln!(out).map_err(write_err)?;
 
-    write_signature(&mut out, &b, spec.inputs.len(), n_input_validity)?;
+    write_signature(&mut out, &b, spec.inputs.len(), n_extra_params)?;
 
     writeln!(out, "{{").map_err(write_err)?;
     write_reg_decls(&mut out, &b.alloc)?;
@@ -562,6 +587,8 @@ fn emit_op(
     inputs: &[crate::plan::physical_plan::ColumnIO],
     input_ptrs: &[String],
     input_validity_ptrs: &[Option<String>],
+    input_encodings: &[ColumnEncoding],
+    input_dict_ptrs: &[Option<String>],
     tid: &str,
 ) -> BoltResult<()> {
     match op {
@@ -569,7 +596,16 @@ fn emit_op(
             dst,
             col_idx,
             dtype,
-        } => emit_load(b, *dst, *col_idx, *dtype, input_ptrs, tid),
+        } => emit_load(
+            b,
+            *dst,
+            *col_idx,
+            *dtype,
+            input_ptrs,
+            input_encodings,
+            input_dict_ptrs,
+            tid,
+        ),
         Op::Const { dst, lit } => emit_const(b, *dst, lit),
         Op::Cast { dst, src, from, to } => emit_cast(b, *dst, *src, *from, *to),
         Op::Binary {
@@ -866,6 +902,8 @@ fn emit_load(
     col_idx: usize,
     dtype: DataType,
     input_ptrs: &[String],
+    input_encodings: &[ColumnEncoding],
+    input_dict_ptrs: &[Option<String>],
     tid: &str,
 ) -> BoltResult<()> {
     if col_idx >= input_ptrs.len() {
@@ -875,14 +913,60 @@ fn emit_load(
             input_ptrs.len()
         )));
     }
-    let width = byte_width(dtype)?;
-    let off = b.alloc.alloc("rd");
-    let addr = b.alloc.alloc("rd");
-    emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, width)?;
-    emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
-    let dst_name = b.alloc.assign(dst, dtype)?;
-    let suffix = ld_st_suffix(dtype)?;
-    emit_fmt!(b, "ld.global.{} {}, [{}];", suffix, dst_name, addr)?;
+    let enc = input_encodings
+        .get(col_idx)
+        .copied()
+        .unwrap_or(ColumnEncoding::Raw);
+    match enc {
+        ColumnEncoding::Raw => {
+            let width = byte_width(dtype)?;
+            let off = b.alloc.alloc("rd");
+            let addr = b.alloc.alloc("rd");
+            emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, width)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+            let dst_name = b.alloc.assign(dst, dtype)?;
+            let suffix = ld_st_suffix(dtype)?;
+            emit_fmt!(b, "ld.global.{} {}, [{}];", suffix, dst_name, addr)?;
+        }
+        ColumnEncoding::U8 | ColumnEncoding::U16 => {
+            let width = if enc == ColumnEncoding::U8 { 1 } else { 2 };
+            let suffix = if enc == ColumnEncoding::U8 { "u8" } else { "u16" };
+            let off = b.alloc.alloc("rd");
+            let addr = b.alloc.alloc("rd");
+            emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, width)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+            let dst_name = b.alloc.assign(dst, dtype)?;
+            emit_fmt!(b, "ld.global.{} {}, [{}];", suffix, dst_name, addr)?;
+        }
+        ColumnEncoding::DictU8 | ColumnEncoding::DictU16 => {
+            let dict_ptr = input_dict_ptrs
+                .get(col_idx)
+                .and_then(|o| o.as_deref())
+                .ok_or_else(|| {
+                    BoltError::Other(format!(
+                        "scan_kernel: Dict encoding on input {col_idx} missing dict_ptr"
+                    ))
+                })?;
+            let idx_width = if enc == ColumnEncoding::DictU8 { 1 } else { 2 };
+            let idx_suffix = if enc == ColumnEncoding::DictU8 {
+                "u8"
+            } else {
+                "u16"
+            };
+            let off = b.alloc.alloc("rd");
+            let addr = b.alloc.alloc("rd");
+            let idx_reg = b.alloc.alloc("r");
+            let doff = b.alloc.alloc("rd");
+            let daddr = b.alloc.alloc("rd");
+            emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, idx_width)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+            emit_fmt!(b, "ld.global.{} {}, [{}];", idx_suffix, idx_reg, addr)?;
+            emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", doff, idx_reg)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", daddr, dict_ptr, doff)?;
+            let dst_name = b.alloc.assign(dst, dtype)?;
+            emit_fmt!(b, "ld.global.f64 {}, [{}];", dst_name, daddr)?;
+        }
+    }
     Ok(())
 }
 

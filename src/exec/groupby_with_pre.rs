@@ -56,9 +56,9 @@ use crate::jit::agg_kernels::ReduceOp;
 use crate::jit::compile_ptx;
 use crate::jit::hash_kernels::{packed_validity_word_count, I64_EMPTY_SENTINEL};
 use crate::jit::ptx_gen::{
-    compile_direct_compact_512_kernel, compile_direct_groupby_kernel,
-    compile_direct_reduce_512_kernel, compile_direct_unpack_kernel, compile_fused_groupby_kernel,
-    compile_fused_groupby_part_count_kernel, compile_fused_groupby_part_reduce_compact_kernel,
+    compile_direct_compact_512_kernel, compile_direct_groupby_kernel_encoded,
+    compile_direct_reduce_512_kernel, compile_direct_unpack_kernel,
+    compile_fused_groupby_kernel_encoded, compile_fused_groupby_part_count_kernel, compile_fused_groupby_part_reduce_compact_kernel,
     compile_fused_groupby_part_scatter_kernel, compile_gather_sorted_acc_kernel,
     compile_hash_unpack_kernel, compile_minmax_i32_kernel, compile_prefix_sum_kernel,
     compile_radix256_hist_kernel, compile_radix256_scan16k_kernel, compile_radix256_scatter_kernel,
@@ -1151,8 +1151,13 @@ fn try_execute_fused_resident_inner(
         .inputs
         .iter()
         .map(|io| {
-            if resident.columns.iter().any(|c| c.name == io.name) {
-                None
+            if let Some(col) = resident.columns.iter().find(|c| c.name == io.name) {
+                match &col.data {
+                    crate::exec::gpu_table::GpuColumnData::I32Narrow {
+                        min_val, max_val, ..
+                    } => Some((i64::from(*min_val), i64::from(*max_val))),
+                    _ => None,
+                }
             } else {
                 synthetic(&io.name).and_then(|(_, _, kb)| kb)
             }
@@ -1169,6 +1174,11 @@ fn try_execute_fused_resident_inner(
     };
     let input_ptrs = &resolved.input_ptrs;
     let validity_ptrs = &resolved.validity_ptrs;
+    let input_encodings = &resolved.input_encodings;
+    let dict_ptrs = &resolved.dict_ptrs;
+    let all_raw_inputs = input_encodings
+        .iter()
+        .all(|e| *e == crate::plan::physical_plan::ColumnEncoding::Raw);
     let pre_spec_no_val = &resolved.spec;
     let pre_spec = pre_spec_no_val;
     let out_all_deps = output_input_dependencies(pre_spec);
@@ -1811,7 +1821,8 @@ fn try_execute_fused_resident_inner(
     };
 
     if let Some((r_slots, span1_stride, key_bounds)) = direct_plan {
-        if validity_ptrs.is_empty()
+        if all_raw_inputs
+            && validity_ptrs.is_empty()
             && r_slots > 65_536
             && r_slots <= 1_048_576
             && n_rows >= 200_000
@@ -1926,7 +1937,8 @@ fn try_execute_fused_resident_inner(
             })
             .sum();
         let scratch_bytes = n_rows.saturating_mul(2 + val_row_bytes);
-        let use_radix_tiles = validity_ptrs.is_empty()
+        let use_radix_tiles = all_raw_inputs
+            && validity_ptrs.is_empty()
             && can_shmem_aggs
             && r_slots > 131_072
             && n_rows >= 262_144
@@ -2229,20 +2241,22 @@ fn try_execute_fused_resident_inner(
                 module_path!(),
                 DIRECT_GB_ENTRY,
                 &(
-                    "direct_gb_v3",
+                    "direct_gb_v4",
                     shmem_slots,
                     &pre_spec_no_val,
                     &fused_keys,
                     &fused_aggs,
+                    input_encodings,
                 ),
                 None,
                 || {
-                    compile_direct_groupby_kernel(
+                    compile_direct_groupby_kernel_encoded(
                         pre_spec_no_val,
                         &fused_keys,
                         &fused_aggs,
                         shmem_slots,
                         DIRECT_GB_ENTRY,
+                        input_encodings,
                     )
                 },
             )?;
@@ -2258,10 +2272,12 @@ fn try_execute_fused_resident_inner(
                 return Ok(None);
             };
 
-            let mut ptrs: Vec<CUdeviceptr> =
-                Vec::with_capacity(input_ptrs.len() + validity_ptrs.len() + 2 + acc_bufs.len());
+            let mut ptrs: Vec<CUdeviceptr> = Vec::with_capacity(
+                input_ptrs.len() + validity_ptrs.len() + dict_ptrs.len() + 2 + acc_bufs.len(),
+            );
             ptrs.extend_from_slice(input_ptrs);
             ptrs.extend_from_slice(validity_ptrs);
+            ptrs.extend_from_slice(dict_ptrs);
             ptrs.push(present_bits.device_ptr());
             if let Some(cb) = &count_buf {
                 ptrs.push(cb.device_ptr());
@@ -2494,9 +2510,23 @@ fn try_execute_fused_resident_inner(
     let module = module_cache::get_or_build_debug_keyed(
         module_path!(),
         FUSED_GB_ENTRY,
-        &("fused_gb_v4", pre_spec_no_val, &fused_keys, &fused_aggs),
+        &(
+            "fused_gb_v5",
+            pre_spec_no_val,
+            &fused_keys,
+            &fused_aggs,
+            input_encodings,
+        ),
         None,
-        || compile_fused_groupby_kernel(pre_spec_no_val, &fused_keys, &fused_aggs, FUSED_GB_ENTRY),
+        || {
+            compile_fused_groupby_kernel_encoded(
+                pre_spec_no_val,
+                &fused_keys,
+                &fused_aggs,
+                FUSED_GB_ENTRY,
+                input_encodings,
+            )
+        },
     )?;
     let function = module.function(FUSED_GB_ENTRY)?;
 
@@ -2539,10 +2569,16 @@ fn try_execute_fused_resident_inner(
         let status = GpuVec::<u32>::zeros_async(3, stream.raw())?;
 
         let mut ptrs: Vec<CUdeviceptr> = Vec::with_capacity(
-            input_ptrs.len() + validity_ptrs.len() + 4 + abufs.len() + vcbufs.len(),
+            input_ptrs.len()
+                + validity_ptrs.len()
+                + dict_ptrs.len()
+                + 4
+                + abufs.len()
+                + vcbufs.len(),
         );
         ptrs.extend_from_slice(input_ptrs);
         ptrs.extend_from_slice(validity_ptrs);
+        ptrs.extend_from_slice(dict_ptrs);
         ptrs.push(kt.device_ptr());
         ptrs.push(gslots.device_ptr());
         if let Some(cb) = &cbuf {
@@ -2598,7 +2634,8 @@ fn try_execute_fused_resident_inner(
         if k >= max_k {
             return Ok(None);
         }
-        if k == 65_536
+        if all_raw_inputs
+            && k == 65_536
             && validity_ptrs.is_empty()
             && supports_fused_partitioned_aggs(&fused_aggs)
             && PartScatterBuf::within_vram_budget(&fused_aggs, 8, n_rows)
