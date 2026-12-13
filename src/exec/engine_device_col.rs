@@ -277,6 +277,74 @@ impl DeviceCol {
         }
         Ok(out)
     }
+
+    /// Fast-path pinned async D2H directly from resident `GpuColumnData` inputs
+    /// for pure passthrough projections (no `alloc_zeros`, no copy kernel).
+    ///
+    /// Returns `Ok(None)` if any column has a device validity bitmap or uses a
+    /// non-primitive layout (`Bool`, `Utf8`, `Decimal128`), letting the caller
+    /// fall back to the standard projection path.
+    pub(crate) fn download_passthrough_pinned(
+        cols: &[(&crate::exec::gpu_table::GpuColumnData, DataType)],
+        n_rows: usize,
+        stream: &CudaStream,
+    ) -> BoltResult<Option<Vec<ArrayRef>>> {
+        use crate::exec::gpu_table::GpuColumnData;
+
+        enum Pending {
+            I32(StagedDownload<i32>),
+            I64(StagedDownload<i64>),
+            F32(StagedDownload<f32>),
+            F64(StagedDownload<f64>),
+        }
+
+        let raw = stream.raw();
+        let mut pending = Vec::with_capacity(cols.len());
+        for (col, dtype) in cols {
+            let p = match (col, dtype) {
+                (GpuColumnData::I32 { values, validity: None }, DataType::Int32 | DataType::Date32) => {
+                    Pending::I32(StagedDownload::<i32>::from_gpu(values, raw)?)
+                }
+                (
+                    GpuColumnData::I64 { values, validity: None },
+                    DataType::Int64 | DataType::Timestamp(_, _),
+                ) => Pending::I64(StagedDownload::<i64>::from_gpu(values, raw)?),
+                (GpuColumnData::F32 { values, validity: None }, DataType::Float32) => {
+                    Pending::F32(StagedDownload::<f32>::from_gpu(values, raw)?)
+                }
+                (GpuColumnData::F64 { values, validity: None }, DataType::Float64) => {
+                    Pending::F64(StagedDownload::<f64>::from_gpu(values, raw)?)
+                }
+                _ => return Ok(None),
+            };
+            pending.push(p);
+        }
+        stream.synchronize()?;
+
+        let mut out = Vec::with_capacity(pending.len());
+        for p in pending {
+            let arr: ArrayRef = match p {
+                Pending::I32(s) => {
+                    check_len(s.pinned.len(), n_rows)?;
+                    Arc::new(Int32Array::new(s.pinned.into_arrow_scalar_buffer(), None))
+                }
+                Pending::I64(s) => {
+                    check_len(s.pinned.len(), n_rows)?;
+                    Arc::new(Int64Array::new(s.pinned.into_arrow_scalar_buffer(), None))
+                }
+                Pending::F32(s) => {
+                    check_len(s.pinned.len(), n_rows)?;
+                    Arc::new(Float32Array::new(s.pinned.into_arrow_scalar_buffer(), None))
+                }
+                Pending::F64(s) => {
+                    check_len(s.pinned.len(), n_rows)?;
+                    Arc::new(Float64Array::new(s.pinned.into_arrow_scalar_buffer(), None))
+                }
+            };
+            out.push(arr);
+        }
+        Ok(Some(out))
+    }
 }
 
 /// Tiny invariant check used by the pinned-download path: every
