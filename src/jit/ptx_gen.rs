@@ -8,7 +8,7 @@ use std::fmt::Write;
 use crate::error::{BoltError, BoltResult};
 use crate::jit::agg_kernels::ReduceOp;
 use crate::plan::logical_plan::{BinaryOp, DataType, Literal};
-use crate::plan::physical_plan::{KernelSpec, Op, Reg};
+use crate::plan::physical_plan::{ColumnEncoding, KernelSpec, Op, Reg};
 
 /// PTX target metadata baked into every emitted module.
 ///
@@ -249,6 +249,14 @@ macro_rules! emit_fmt {
 /// 64-bit grid addressing (see review C-4).
 #[tracing::instrument(name = "codegen", level = "info", skip(spec), fields(kernel = kernel_name))]
 pub fn compile(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
+    compile_encoded(spec, kernel_name, &[])
+}
+
+pub(crate) fn compile_encoded(
+    spec: &KernelSpec,
+    kernel_name: &str,
+    input_encodings: &[ColumnEncoding],
+) -> BoltResult<String> {
     validate_kernel_name(kernel_name)?;
 
     // -------- Validity wiring (Option B). The `input_has_validity` /
@@ -283,7 +291,8 @@ pub fn compile(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
     };
     let n_input_validity: usize = input_valid.iter().filter(|b| **b).count();
     let n_output_validity: usize = output_valid.iter().filter(|b| **b).count();
-    let n_extra_validity_params: usize = n_input_validity + n_output_validity;
+    let n_input_dicts: usize = input_encodings.iter().filter(|e| e.is_dict()).count();
+    let n_extra_validity_params: usize = n_input_validity + n_output_validity + n_input_dicts;
 
     let mut b = PtxBuilder::new(kernel_name);
 
@@ -377,6 +386,7 @@ pub fn compile(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
             next_param += 1;
         }
     }
+    let input_dict_ptrs = emit_input_dict_ptrs(&mut b, input_encodings, &mut next_param)?;
 
     // -------- Per-output validity (issue B: precise NULL propagation).
     //
@@ -473,6 +483,8 @@ pub fn compile(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
             &input_ptrs,
             &output_ptrs,
             &input_validity_ptrs,
+            input_encodings,
+            &input_dict_ptrs,
             &tid,
         )?;
     }
@@ -495,6 +507,8 @@ pub fn compile(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
             &input_ptrs,
             &output_ptrs,
             &input_validity_ptrs,
+            input_encodings,
+            &input_dict_ptrs,
             &tid,
         )?;
     }
@@ -731,6 +745,26 @@ pub(crate) fn output_nullable_input_deps(spec: &KernelSpec) -> Vec<Vec<usize>> {
         .collect()
 }
 
+fn emit_input_dict_ptrs(
+    b: &mut PtxBuilder,
+    encodings: &[ColumnEncoding],
+    next_param: &mut usize,
+) -> BoltResult<Vec<Option<String>>> {
+    let mut ptrs = Vec::with_capacity(encodings.len());
+    for &enc in encodings {
+        if enc.is_dict() {
+            let rd = b.alloc.alloc("rd");
+            emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, b.param_name(*next_param))?;
+            emit_fmt!(b, "cvta.to.global.u64 {}, {};", rd, rd)?;
+            *next_param += 1;
+            ptrs.push(Some(rd));
+        } else {
+            ptrs.push(None);
+        }
+    }
+    Ok(ptrs)
+}
+
 fn emit_input_validity_ptrs(
     b: &mut PtxBuilder,
     spec: &KernelSpec,
@@ -785,10 +819,20 @@ fn emit_combined_valid_pred(
     Ok(Some(p_ok))
 }
 
+#[cfg(test)]
 pub(crate) fn compile_fused_scalar_agg_kernel(
     spec: &KernelSpec,
     aggs: &[FusedScalarAgg],
     kernel_name: &str,
+) -> BoltResult<String> {
+    compile_fused_scalar_agg_kernel_encoded(spec, aggs, kernel_name, &[])
+}
+
+pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
+    spec: &KernelSpec,
+    aggs: &[FusedScalarAgg],
+    kernel_name: &str,
+    input_encodings: &[ColumnEncoding],
 ) -> BoltResult<String> {
     validate_kernel_name(kernel_name)?;
 
@@ -841,6 +885,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
     // Load optional input validity pointers + surv_count_out + agg partials + per-agg val_cnt partials.
     let mut next_param = spec.inputs.len();
     let input_validity_ptrs = emit_input_validity_ptrs(&mut b, spec, &mut next_param)?;
+    let input_dict_ptrs = emit_input_dict_ptrs(&mut b, input_encodings, &mut next_param)?;
     let out_valid_deps = output_nullable_input_deps(spec);
 
     let surv_out_ptr = b.alloc.alloc("rd");
@@ -1135,6 +1180,8 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            input_encodings,
+            &input_dict_ptrs,
             &idx,
         )?;
     }
@@ -1153,6 +1200,8 @@ pub(crate) fn compile_fused_scalar_agg_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            input_encodings,
+            &input_dict_ptrs,
             &idx,
         )?;
     }
@@ -3012,11 +3061,22 @@ fn emit_fused_slot_accumulators(
 /// GROUP BY PTX kernel with on-device active-slot tracking.
 ///
 /// Status buffer layout (`status_ptr`, `u32[3]`): `[0] = overflow`, `[1] = sentinel_hit`, `[2] = n_groups`.
+#[cfg(test)]
 pub(crate) fn compile_fused_groupby_kernel(
     spec: &KernelSpec,
     keys: &[FusedGroupKey],
     aggs: &[FusedGroupAgg],
     kernel_name: &str,
+) -> BoltResult<String> {
+    compile_fused_groupby_kernel_encoded(spec, keys, aggs, kernel_name, &[])
+}
+
+pub(crate) fn compile_fused_groupby_kernel_encoded(
+    spec: &KernelSpec,
+    keys: &[FusedGroupKey],
+    aggs: &[FusedGroupAgg],
+    kernel_name: &str,
+    input_encodings: &[ColumnEncoding],
 ) -> BoltResult<String> {
     validate_kernel_name(kernel_name)?;
     if keys.is_empty() || keys.len() > 2 {
@@ -3072,6 +3132,7 @@ pub(crate) fn compile_fused_groupby_kernel(
 
     let mut next_param = spec.inputs.len();
     let input_validity_ptrs = emit_input_validity_ptrs(&mut b, spec, &mut next_param)?;
+    let input_dict_ptrs = emit_input_dict_ptrs(&mut b, input_encodings, &mut next_param)?;
     let out_valid_deps = output_nullable_input_deps(spec);
     let agg_valid_deps: Vec<Vec<usize>> = aggs
         .iter()
@@ -3232,6 +3293,8 @@ pub(crate) fn compile_fused_groupby_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            input_encodings,
+            &input_dict_ptrs,
             &tid,
         )?;
     }
@@ -3250,6 +3313,8 @@ pub(crate) fn compile_fused_groupby_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            input_encodings,
+            &input_dict_ptrs,
             &tid,
         )?;
     }
@@ -3478,12 +3543,24 @@ pub(crate) fn compile_fused_groupby_kernel(
 /// for 1 or 2 bounded discrete keys (`slot = k0 - min0` or `(k0 - min0) * span1 + (k1 - min1)`).
 /// When `shmem_slots` is `Some(s_slots)`, pre-aggregates per CTA in `.shared` memory before
 /// flushing populated slots once per block.
+#[cfg(test)]
 pub(crate) fn compile_direct_groupby_kernel(
     spec: &KernelSpec,
     keys: &[FusedGroupKey],
     aggs: &[FusedGroupAgg],
     shmem_slots: Option<u32>,
     kernel_name: &str,
+) -> BoltResult<String> {
+    compile_direct_groupby_kernel_encoded(spec, keys, aggs, shmem_slots, kernel_name, &[])
+}
+
+pub(crate) fn compile_direct_groupby_kernel_encoded(
+    spec: &KernelSpec,
+    keys: &[FusedGroupKey],
+    aggs: &[FusedGroupAgg],
+    shmem_slots: Option<u32>,
+    kernel_name: &str,
+    input_encodings: &[ColumnEncoding],
 ) -> BoltResult<String> {
     validate_kernel_name(kernel_name)?;
     if keys.is_empty() || keys.len() > 2 {
@@ -3538,6 +3615,7 @@ pub(crate) fn compile_direct_groupby_kernel(
 
     let mut next_param = spec.inputs.len();
     let input_validity_ptrs = emit_input_validity_ptrs(&mut b, spec, &mut next_param)?;
+    let input_dict_ptrs = emit_input_dict_ptrs(&mut b, input_encodings, &mut next_param)?;
     let present_bits_ptr = b.alloc.alloc("rd");
     emit_fmt!(
         b,
@@ -3784,6 +3862,8 @@ pub(crate) fn compile_direct_groupby_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            input_encodings,
+            &input_dict_ptrs,
             &tid,
         )?;
     }
@@ -3802,6 +3882,8 @@ pub(crate) fn compile_direct_groupby_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            input_encodings,
+            &input_dict_ptrs,
             &tid,
         )?;
     }
@@ -5026,6 +5108,8 @@ pub(crate) fn compile_radix_count_kernel(
     emit_fmt!(b, "@{} bra HIST_FLUSH;", p_oob)?;
 
     let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
+    let empty_enc: &[ColumnEncoding] = &[];
+    let empty_dicts: Vec<Option<String>> = Vec::new();
     let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
     for op in &pred_ops {
         emit_op(
@@ -5035,6 +5119,8 @@ pub(crate) fn compile_radix_count_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            empty_enc,
+            &empty_dicts,
             &tid,
         )?;
     }
@@ -5051,6 +5137,8 @@ pub(crate) fn compile_radix_count_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            empty_enc,
+            &empty_dicts,
             &tid,
         )?;
     }
@@ -5317,6 +5405,8 @@ pub(crate) fn compile_radix_scatter_kernel(
     emit_fmt!(b, "@{} bra DONE;", p_oob)?;
 
     let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
+    let empty_enc: &[ColumnEncoding] = &[];
+    let empty_dicts: Vec<Option<String>> = Vec::new();
     let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
     for op in &pred_ops {
         emit_op(
@@ -5326,6 +5416,8 @@ pub(crate) fn compile_radix_scatter_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            empty_enc,
+            &empty_dicts,
             &tid,
         )?;
     }
@@ -5342,6 +5434,8 @@ pub(crate) fn compile_radix_scatter_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            empty_enc,
+            &empty_dicts,
             &tid,
         )?;
     }
@@ -6464,6 +6558,8 @@ pub(crate) fn compile_fused_groupby_part_count_kernel(
     emit_fmt!(b, "mul.lo.u32 {}, {}, {};", stride, nctaid, ntid)?;
     let p_oob = b.alloc.alloc("p");
     let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
+    let empty_enc: &[ColumnEncoding] = &[];
+    let empty_dicts: Vec<Option<String>> = Vec::new();
 
     b.emit_label("ROW_LOOP")?;
     emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_oob, tid, n_rows)?;
@@ -6478,6 +6574,8 @@ pub(crate) fn compile_fused_groupby_part_count_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            empty_enc,
+            &empty_dicts,
             &tid,
         )?;
     }
@@ -6494,6 +6592,8 @@ pub(crate) fn compile_fused_groupby_part_count_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            empty_enc,
+            &empty_dicts,
             &tid,
         )?;
     }
@@ -6871,6 +6971,8 @@ pub(crate) fn compile_fused_groupby_part_scatter_kernel(
 
     let p_oob = b.alloc.alloc("p");
     let input_validity_ptrs: Vec<Option<String>> = vec![None; spec.inputs.len()];
+    let empty_enc: &[ColumnEncoding] = &[];
+    let empty_dicts: Vec<Option<String>> = Vec::new();
 
     b.emit_label("ROW_LOOP")?;
     emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_oob, tid, n_rows)?;
@@ -6885,6 +6987,8 @@ pub(crate) fn compile_fused_groupby_part_scatter_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            empty_enc,
+            &empty_dicts,
             &tid,
         )?;
     }
@@ -6901,6 +7005,8 @@ pub(crate) fn compile_fused_groupby_part_scatter_kernel(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            empty_enc,
+            &empty_dicts,
             &tid,
         )?;
     }
@@ -9065,6 +9171,8 @@ fn compile_filtered_pass(
     emit_fmt!(b, "setp.eq.u32 {}, 0, 1;", p_keep)?;
     emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_oob, tid, n_rows)?;
     emit_fmt!(b, "@{} bra PRED_DONE;", p_oob)?;
+    let empty_enc: &[ColumnEncoding] = &[];
+    let empty_dicts: Vec<Option<String>> = Vec::new();
     for op in &pred_ops {
         emit_op(
             &mut b,
@@ -9073,6 +9181,8 @@ fn compile_filtered_pass(
             &input_ptrs,
             &[],
             &input_validity_ptrs,
+            empty_enc,
+            &empty_dicts,
             &tid,
         )?;
     }
@@ -9149,6 +9259,8 @@ fn compile_filtered_pass(
                 &input_ptrs,
                 &[],
                 &input_validity_ptrs,
+                empty_enc,
+                &empty_dicts,
                 &tid,
             )?;
         }
@@ -9160,6 +9272,8 @@ fn compile_filtered_pass(
                 &input_ptrs,
                 &output_ptrs,
                 &input_validity_ptrs,
+                empty_enc,
+                &empty_dicts,
                 &pos,
             )?;
         }
@@ -9469,6 +9583,8 @@ fn emit_op(
     input_ptrs: &[String],
     output_ptrs: &[String],
     input_validity_ptrs: &[Option<String>],
+    input_encodings: &[ColumnEncoding],
+    input_dict_ptrs: &[Option<String>],
     tid: &str,
 ) -> BoltResult<()> {
     match op {
@@ -9476,7 +9592,16 @@ fn emit_op(
             dst,
             col_idx,
             dtype,
-        } => emit_load(b, *dst, *col_idx, *dtype, input_ptrs, tid),
+        } => emit_load(
+            b,
+            *dst,
+            *col_idx,
+            *dtype,
+            input_ptrs,
+            input_encodings,
+            input_dict_ptrs,
+            tid,
+        ),
         Op::Const { dst, lit } => emit_const(b, *dst, lit),
         Op::Cast { dst, src, from, to } => emit_cast(b, *dst, *src, *from, *to),
         Op::Binary {
@@ -10774,6 +10899,8 @@ fn emit_load(
     col_idx: usize,
     dtype: DataType,
     input_ptrs: &[String],
+    input_encodings: &[ColumnEncoding],
+    input_dict_ptrs: &[Option<String>],
     tid: &str,
 ) -> BoltResult<()> {
     if col_idx >= input_ptrs.len() {
@@ -10783,17 +10910,60 @@ fn emit_load(
             input_ptrs.len()
         )));
     }
-    // PERF (codegen alloc): write instructions straight into `b.body` via
-    // `emit_fmt!`, dropping the per-line `format!` temporaries. `input_ptrs`
-    // and `tid` are caller-owned borrows, not `b.alloc` lookups.
-    let width = byte_width(dtype)?;
-    let off = b.alloc.alloc("rd");
-    let addr = b.alloc.alloc("rd");
-    emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, width)?;
-    emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
-    let dst_name = b.alloc.assign(dst, dtype)?;
-    let suffix = ld_st_suffix(dtype)?;
-    emit_fmt!(b, "ld.global.nc.{} {}, [{}];", suffix, dst_name, addr)?;
+    let enc = input_encodings
+        .get(col_idx)
+        .copied()
+        .unwrap_or(ColumnEncoding::Raw);
+    match enc {
+        ColumnEncoding::Raw => {
+            let width = byte_width(dtype)?;
+            let off = b.alloc.alloc("rd");
+            let addr = b.alloc.alloc("rd");
+            emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, width)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+            let dst_name = b.alloc.assign(dst, dtype)?;
+            let suffix = ld_st_suffix(dtype)?;
+            emit_fmt!(b, "ld.global.nc.{} {}, [{}];", suffix, dst_name, addr)?;
+        }
+        ColumnEncoding::U8 | ColumnEncoding::U16 => {
+            let width = if enc == ColumnEncoding::U8 { 1 } else { 2 };
+            let suffix = if enc == ColumnEncoding::U8 { "u8" } else { "u16" };
+            let off = b.alloc.alloc("rd");
+            let addr = b.alloc.alloc("rd");
+            emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, width)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+            let dst_name = b.alloc.assign(dst, dtype)?;
+            emit_fmt!(b, "ld.global.nc.{} {}, [{}];", suffix, dst_name, addr)?;
+        }
+        ColumnEncoding::DictU8 | ColumnEncoding::DictU16 => {
+            let dict_ptr = input_dict_ptrs
+                .get(col_idx)
+                .and_then(|o| o.as_deref())
+                .ok_or_else(|| {
+                    BoltError::Other(format!(
+                        "ptx_gen: Dict encoding on input {col_idx} missing dict_ptr"
+                    ))
+                })?;
+            let idx_width = if enc == ColumnEncoding::DictU8 { 1 } else { 2 };
+            let idx_suffix = if enc == ColumnEncoding::DictU8 {
+                "u8"
+            } else {
+                "u16"
+            };
+            let off = b.alloc.alloc("rd");
+            let addr = b.alloc.alloc("rd");
+            let idx_reg = b.alloc.alloc("r");
+            let doff = b.alloc.alloc("rd");
+            let daddr = b.alloc.alloc("rd");
+            emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, idx_width)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+            emit_fmt!(b, "ld.global.nc.{} {}, [{}];", idx_suffix, idx_reg, addr)?;
+            emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", doff, idx_reg)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", daddr, dict_ptr, doff)?;
+            let dst_name = b.alloc.assign(dst, dtype)?;
+            emit_fmt!(b, "ld.global.nc.f64 {}, [{}];", dst_name, daddr)?;
+        }
+    }
     Ok(())
 }
 

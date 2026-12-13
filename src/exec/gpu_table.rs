@@ -8,10 +8,10 @@ use arrow_array::{
     Int64Array, RecordBatch, StringArray,
 };
 
-use crate::cuda::buffer::{primitive_to_gpu_with_memory, GpuBuffer};
+use crate::cuda::buffer::primitive_to_gpu;
 use crate::cuda::cuda_sys::CUdeviceptr;
 use crate::cuda::dictionary::DictionaryColumn;
-use crate::cuda::{GpuVec, MemoryMode, MemoryTopology};
+use crate::cuda::GpuVec;
 use crate::error::{BoltError, BoltResult};
 use crate::plan::DataType;
 
@@ -51,6 +51,14 @@ pub enum GpuColumnData {
         /// when the source had no nulls.
         validity: Option<GpuVec<u8>>,
     },
+    /// Narrowed unsigned 8-bit (`width == 1`) or 16-bit (`width == 2`) `Int32` column.
+    I32Narrow {
+        values: GpuVec<u8>,
+        width: u8,
+        min_val: i32,
+        max_val: i32,
+        validity: Option<GpuVec<u8>>,
+    },
     /// 64-bit signed integer column.
     I64 {
         /// Per-row i64 values on the device.
@@ -76,6 +84,13 @@ pub enum GpuColumnData {
         /// Optional per-row validity, ONE u8 per row (0 = NULL, 1 = non-null),
         /// matching `BoolNullable` and what `emit_is_null_check` reads. `None`
         /// when the source had no nulls.
+        validity: Option<GpuVec<u8>>,
+    },
+    /// Dictionary-encoded `Float64` column (`index_width == 1` for `u8`, `2` for `u16`).
+    F64Dict {
+        indices: GpuVec<u8>,
+        index_width: u8,
+        dict: GpuVec<f64>,
         validity: Option<GpuVec<u8>>,
     },
     /// Boolean column, one byte per row.
@@ -180,9 +195,11 @@ impl GpuColumnData {
     pub fn device_ptr(&self) -> CUdeviceptr {
         match self {
             GpuColumnData::I32 { values, .. } => values.device_ptr(),
+            GpuColumnData::I32Narrow { values, .. } => values.device_ptr(),
             GpuColumnData::I64 { values, .. } => values.device_ptr(),
             GpuColumnData::F32 { values, .. } => values.device_ptr(),
             GpuColumnData::F64 { values, .. } => values.device_ptr(),
+            GpuColumnData::F64Dict { indices, .. } => indices.device_ptr(),
             GpuColumnData::Bool(v) => v.device_ptr(),
             GpuColumnData::BoolNullable { values, .. } => values.device_ptr(),
             GpuColumnData::Utf8 { indices, .. } => indices.device_ptr(),
@@ -213,9 +230,31 @@ impl GpuColumnData {
             // row, 0 = NULL / 1 = non-null) — exactly the form
             // `emit_is_null_check` reads. `None` when the source had no nulls.
             GpuColumnData::I32 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            GpuColumnData::I32Narrow { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::I64 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::F32 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::F64 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            GpuColumnData::F64Dict { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            _ => None,
+        }
+    }
+
+    /// Physical device encoding for PTX load generation.
+    pub(crate) fn encoding(&self) -> crate::plan::physical_plan::ColumnEncoding {
+        use crate::plan::physical_plan::ColumnEncoding;
+        match self {
+            GpuColumnData::I32Narrow { width: 1, .. } => ColumnEncoding::U8,
+            GpuColumnData::I32Narrow { width: 2, .. } => ColumnEncoding::U16,
+            GpuColumnData::F64Dict { index_width: 1, .. } => ColumnEncoding::DictU8,
+            GpuColumnData::F64Dict { index_width: 2, .. } => ColumnEncoding::DictU16,
+            _ => ColumnEncoding::Raw,
+        }
+    }
+
+    /// Device dictionary pointer when [`Self::encoding`] is `DictU8` or `DictU16`.
+    pub(crate) fn dict_ptr(&self) -> Option<CUdeviceptr> {
+        match self {
+            GpuColumnData::F64Dict { dict, .. } => Some(dict.device_ptr()),
             _ => None,
         }
     }
@@ -248,76 +287,96 @@ fn pack_validity_from_arrow(null_buffer: &arrow_buffer::NullBuffer, n_rows: usiz
 ///
 /// Returns `Ok(None)` when the array has no nulls (no validity buffer needed),
 /// and `Ok(Some(GpuVec<u8>))` of length `arr.len()` otherwise.
-fn packed_validity_from_arrow_with_memory(
-    null_buffer: &arrow_buffer::NullBuffer,
-    n_rows: usize,
-    topology: MemoryTopology,
-    mode: MemoryMode,
-) -> BoltResult<GpuVec<u8>> {
-    let n_bytes = n_rows.div_ceil(8);
-    if null_buffer.offset() == 0 {
-        let buf = null_buffer.buffer();
-        if buf.len() >= n_bytes {
-            return Ok(GpuVec::from_buffer(GpuBuffer::from_arrow_slice(
-                buf,
-                &buf.as_slice()[..n_bytes],
-                topology,
-                mode,
-            )?));
-        }
-    }
-    let out = pack_validity_from_arrow(null_buffer, n_rows);
-    let buf = arrow_buffer::Buffer::from_vec(out);
-    Ok(GpuVec::from_buffer(GpuBuffer::from_arrow_slice(
-        &buf,
-        buf.as_slice(),
-        topology,
-        mode,
-    )?))
-}
-
-fn unpacked_validity_from_arrow_with_memory(
-    arr: &dyn Array,
-    topology: MemoryTopology,
-    mode: MemoryMode,
-) -> BoltResult<Option<GpuVec<u8>>> {
+fn unpacked_validity_from_arrow(arr: &dyn Array) -> BoltResult<Option<GpuVec<u8>>> {
     if arr.null_count() == 0 {
         return Ok(None);
     }
     let n = arr.len();
     let mut validity: Vec<u8> = Vec::with_capacity(n);
-    if let Some(nb) = arr.nulls() {
-        if nb.offset() % 8 == 0 {
-            let bytes = &nb.buffer().as_slice()[nb.offset() / 8..];
-            let full_bytes = n / 8;
-            for &b in &bytes[..full_bytes] {
-                for bit in 0..8 {
-                    validity.push((b >> bit) & 1);
-                }
-            }
-            for i in (full_bytes * 8)..n {
-                validity.push(u8::from(nb.is_valid(i)));
-            }
-        } else {
-            for i in 0..n {
-                validity.push(u8::from(nb.is_valid(i)));
-            }
-        }
-    } else {
-        for i in 0..n {
-            validity.push(if arr.is_null(i) { 0 } else { 1 });
-        }
-    }
-    if topology == MemoryTopology::HardwareCoherentSystem && mode != MemoryMode::ForceDiscreteCopy {
-        let buf = arrow_buffer::Buffer::from_vec(validity);
-        return Ok(Some(GpuVec::from_buffer(GpuBuffer::from_arrow_slice(
-            &buf,
-            buf.as_slice(),
-            topology,
-            mode,
-        )?)));
+    for i in 0..n {
+        validity.push(if arr.is_null(i) { 0 } else { 1 });
     }
     Ok(Some(GpuVec::<u8>::from_slice(&validity)?))
+}
+
+const COMPRESS_MIN_ROWS: usize = 4096;
+
+/// Narrow non-null `i32` slice to `u8` (`width == 1`) or `u16` (`width == 2`) when
+/// all values fit in `0..=255` or `0..=65535`.
+// shortcut: skips compression when null_count > 0, generalize if nullable columns need it
+fn try_narrow_i32(vals: &[i32], no_nulls: bool) -> Option<(Vec<u8>, u8, i32, i32)> {
+    if !no_nulls || vals.len() < COMPRESS_MIN_ROWS {
+        return None;
+    }
+    let mut min_v = i32::MAX;
+    let mut max_v = i32::MIN;
+    for &v in vals {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    if min_v < 0 || max_v > 65_535 {
+        return None;
+    }
+    if max_v <= 255 {
+        let mut out = Vec::with_capacity(vals.len());
+        for &v in vals {
+            out.push(v as u8);
+        }
+        Some((out, 1, min_v, max_v))
+    } else {
+        let mut out: Vec<u16> = Vec::with_capacity(vals.len());
+        for &v in vals {
+            out.push(v as u16);
+        }
+        Some((bytemuck::cast_slice(&out).to_vec(), 2, min_v, max_v))
+    }
+}
+
+/// Dictionary-encode a non-null `f64` slice when distinct bit patterns `<= 65_536`.
+// shortcut: skips compression when null_count > 0, generalize if nullable columns need it
+fn try_dict_encode_f64(vals: &[f64], no_nulls: bool) -> Option<(Vec<u8>, u8, Vec<f64>)> {
+    if !no_nulls || vals.len() < COMPRESS_MIN_ROWS {
+        return None;
+    }
+    const MAX_DICT: usize = 65_536;
+    const HT_MASK: usize = 131_072 - 1;
+    // `(key_bits, index_plus_1)` — `0` in `index_plus_1` marks an empty slot.
+    let mut ht: Vec<(u64, u32)> = vec![(0, 0); HT_MASK + 1];
+    let mut dict: Vec<f64> = Vec::with_capacity(256);
+    let mut indices: Vec<u16> = Vec::with_capacity(vals.len());
+
+    for &v in vals {
+        let bits = v.to_bits();
+        let mut slot = ((bits.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 47) as usize & HT_MASK;
+        loop {
+            let (k, idx1) = ht[slot];
+            if idx1 == 0 {
+                if dict.len() >= MAX_DICT {
+                    return None;
+                }
+                let new_idx = dict.len() as u16;
+                dict.push(v);
+                ht[slot] = (bits, (new_idx as u32) + 1);
+                indices.push(new_idx);
+                break;
+            }
+            if k == bits {
+                indices.push((idx1 - 1) as u16);
+                break;
+            }
+            slot = (slot + 1) & HT_MASK;
+        }
+    }
+
+    if dict.len() <= 256 {
+        let mut out = Vec::with_capacity(indices.len());
+        for &idx in &indices {
+            out.push(idx as u8);
+        }
+        Some((out, 1, dict))
+    } else {
+        Some((bytemuck::cast_slice(&indices).to_vec(), 2, dict))
+    }
 }
 
 /// Maximum `Decimal128(precision, scale)` precision stored in narrow 8-byte (`i64`)
@@ -378,34 +437,29 @@ pub(crate) fn pack_decimal_for_gpu(da: &Decimal128Array, precision: u8) -> BoltR
 impl GpuColumn {
     /// Upload an Arrow array to the GPU, downcasting per `dtype`.
     pub fn upload(name: String, arr: &dyn Array, dtype: DataType) -> BoltResult<Self> {
-        Self::upload_with_memory(
-            name,
-            arr,
-            dtype,
-            MemoryTopology::DiscretePcie,
-            MemoryMode::ForceDiscreteCopy,
-        )
-    }
-
-    /// Expose or upload an Arrow array to the GPU according to `topology` and `mode`.
-    pub(crate) fn upload_with_memory(
-        name: String,
-        arr: &dyn Array,
-        dtype: DataType,
-        topology: MemoryTopology,
-        mode: MemoryMode,
-    ) -> BoltResult<Self> {
         let data = match dtype {
             DataType::Int32 => {
                 let pa = arr
                     .as_any()
                     .downcast_ref::<Int32Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Int32"))?;
-                let buf = primitive_to_gpu_with_memory(pa, topology, mode)?;
-                let validity = unpacked_validity_from_arrow_with_memory(pa, topology, mode)?;
-                GpuColumnData::I32 {
-                    values: GpuVec::from_buffer(buf),
-                    validity,
+                let validity = unpacked_validity_from_arrow(pa)?;
+                if let Some((bytes, width, min_val, max_val)) =
+                    try_narrow_i32(pa.values(), pa.null_count() == 0)
+                {
+                    GpuColumnData::I32Narrow {
+                        values: GpuVec::from_slice(&bytes)?,
+                        width,
+                        min_val,
+                        max_val,
+                        validity,
+                    }
+                } else {
+                    let buf = primitive_to_gpu(pa)?;
+                    GpuColumnData::I32 {
+                        values: GpuVec::from_buffer(buf),
+                        validity,
+                    }
                 }
             }
             DataType::Int64 => {
@@ -413,8 +467,8 @@ impl GpuColumn {
                     .as_any()
                     .downcast_ref::<Int64Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Int64"))?;
-                let buf = primitive_to_gpu_with_memory(pa, topology, mode)?;
-                let validity = unpacked_validity_from_arrow_with_memory(pa, topology, mode)?;
+                let buf = primitive_to_gpu(pa)?;
+                let validity = unpacked_validity_from_arrow(pa)?;
                 GpuColumnData::I64 {
                     values: GpuVec::from_buffer(buf),
                     validity,
@@ -425,8 +479,8 @@ impl GpuColumn {
                     .as_any()
                     .downcast_ref::<Float32Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Float32"))?;
-                let buf = primitive_to_gpu_with_memory(pa, topology, mode)?;
-                let validity = unpacked_validity_from_arrow_with_memory(pa, topology, mode)?;
+                let buf = primitive_to_gpu(pa)?;
+                let validity = unpacked_validity_from_arrow(pa)?;
                 GpuColumnData::F32 {
                     values: GpuVec::from_buffer(buf),
                     validity,
@@ -437,11 +491,22 @@ impl GpuColumn {
                     .as_any()
                     .downcast_ref::<Float64Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Float64"))?;
-                let buf = primitive_to_gpu_with_memory(pa, topology, mode)?;
-                let validity = unpacked_validity_from_arrow_with_memory(pa, topology, mode)?;
-                GpuColumnData::F64 {
-                    values: GpuVec::from_buffer(buf),
-                    validity,
+                let validity = unpacked_validity_from_arrow(pa)?;
+                if let Some((indices, index_width, dict)) =
+                    try_dict_encode_f64(pa.values(), pa.null_count() == 0)
+                {
+                    GpuColumnData::F64Dict {
+                        indices: GpuVec::from_slice(&indices)?,
+                        index_width,
+                        dict: GpuVec::from_slice(&dict)?,
+                        validity,
+                    }
+                } else {
+                    let buf = primitive_to_gpu(pa)?;
+                    GpuColumnData::F64 {
+                        values: GpuVec::from_buffer(buf),
+                        validity,
+                    }
                 }
             }
             DataType::Bool => {
@@ -709,9 +774,8 @@ impl GpuColumn {
                 // DictUtf8 keys (same u8 element type, same lsb-first
                 // bitmap, same `None`-when-no-nulls contract).
                 let valid_mask = if let Some(nb) = da.nulls().filter(|nb| nb.null_count() > 0) {
-                    Some(packed_validity_from_arrow_with_memory(
-                        nb, n, topology, mode,
-                    )?)
+                    let bits = pack_validity_from_arrow(nb, n);
+                    Some(GpuVec::<u8>::from_slice(&bits)?)
                 } else {
                     None
                 };
@@ -723,18 +787,36 @@ impl GpuColumn {
                 }
             }
             DataType::Date32 => {
+                // F6: Date32 is `i32` days-since-epoch on the device — the
+                // exact same fixed-width buffer layout as `Int32`. We store it
+                // in the `I32` storage variant (the `GpuColumnData` enum has no
+                // dedicated temporal variant, and adding one would ripple into
+                // every cross-module `match` on the enum); the real
+                // `DataType::Date32` rides on `GpuColumn::dtype`, so consumers
+                // that care about the temporal-ness branch on the dtype, not on
+                // the storage discriminant. The download/gather paths read the
+                // dtype and rebuild a `Date32Array`.
                 let pa = arr
                     .as_any()
                     .downcast_ref::<arrow_array::Date32Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Date32"))?;
-                let buf = primitive_to_gpu_with_memory(pa, topology, mode)?;
-                let validity = unpacked_validity_from_arrow_with_memory(pa, topology, mode)?;
+                let buf = primitive_to_gpu(pa)?;
+                let validity = unpacked_validity_from_arrow(pa)?;
                 GpuColumnData::I32 {
                     values: GpuVec::from_buffer(buf),
                     validity,
                 }
             }
             DataType::Timestamp(unit, _tz) => {
+                // F6: Timestamp is `i64` ticks-since-epoch on the device — the
+                // same fixed-width layout as `Int64`. Stored in the `I64`
+                // storage variant for the same reason Date32 reuses `I32` (no
+                // dedicated enum variant; the real dtype rides on
+                // `GpuColumn::dtype`). The concrete Arrow `Timestamp*Array`
+                // depends on the `TimeUnit`, so we downcast per unit; the
+                // timezone never changes the stored bits (it is interpretation
+                // only) so we ignore it here — the dtype carries it for the
+                // download-side reconstruction.
                 use crate::plan::logical_plan::TimeUnit;
                 let buf = match unit {
                     TimeUnit::Second => {
@@ -742,9 +824,8 @@ impl GpuColumn {
                             .as_any()
                             .downcast_ref::<arrow_array::TimestampSecondArray>()
                             .ok_or_else(|| type_mismatch_err(arr, "TimestampSecond"))?;
-                        let b = primitive_to_gpu_with_memory(pa, topology, mode)?;
-                        let validity =
-                            unpacked_validity_from_arrow_with_memory(pa, topology, mode)?;
+                        let b = primitive_to_gpu(pa)?;
+                        let validity = unpacked_validity_from_arrow(pa)?;
                         (GpuVec::from_buffer(b), validity)
                     }
                     TimeUnit::Millisecond => {
@@ -752,9 +833,8 @@ impl GpuColumn {
                             .as_any()
                             .downcast_ref::<arrow_array::TimestampMillisecondArray>()
                             .ok_or_else(|| type_mismatch_err(arr, "TimestampMillisecond"))?;
-                        let b = primitive_to_gpu_with_memory(pa, topology, mode)?;
-                        let validity =
-                            unpacked_validity_from_arrow_with_memory(pa, topology, mode)?;
+                        let b = primitive_to_gpu(pa)?;
+                        let validity = unpacked_validity_from_arrow(pa)?;
                         (GpuVec::from_buffer(b), validity)
                     }
                     TimeUnit::Microsecond => {
@@ -762,9 +842,8 @@ impl GpuColumn {
                             .as_any()
                             .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
                             .ok_or_else(|| type_mismatch_err(arr, "TimestampMicrosecond"))?;
-                        let b = primitive_to_gpu_with_memory(pa, topology, mode)?;
-                        let validity =
-                            unpacked_validity_from_arrow_with_memory(pa, topology, mode)?;
+                        let b = primitive_to_gpu(pa)?;
+                        let validity = unpacked_validity_from_arrow(pa)?;
                         (GpuVec::from_buffer(b), validity)
                     }
                     TimeUnit::Nanosecond => {
@@ -772,9 +851,8 @@ impl GpuColumn {
                             .as_any()
                             .downcast_ref::<arrow_array::TimestampNanosecondArray>()
                             .ok_or_else(|| type_mismatch_err(arr, "TimestampNanosecond"))?;
-                        let b = primitive_to_gpu_with_memory(pa, topology, mode)?;
-                        let validity =
-                            unpacked_validity_from_arrow_with_memory(pa, topology, mode)?;
+                        let b = primitive_to_gpu(pa)?;
+                        let validity = unpacked_validity_from_arrow(pa)?;
                         (GpuVec::from_buffer(b), validity)
                     }
                 };
@@ -921,67 +999,32 @@ impl GpuTable {
         field: &arrow_schema::Field,
         idx: usize,
     ) -> BoltResult<GpuColumn> {
-        Self::upload_column_from_batch_with_memory(
-            batch,
-            field,
-            idx,
-            MemoryTopology::DiscretePcie,
-            MemoryMode::ForceDiscreteCopy,
-        )
-    }
-
-    /// Expose or upload one column of `batch` according to `topology` and `mode`.
-    pub(crate) fn upload_column_from_batch_with_memory(
-        batch: &RecordBatch,
-        field: &arrow_schema::Field,
-        idx: usize,
-        topology: MemoryTopology,
-        mode: MemoryMode,
-    ) -> BoltResult<GpuColumn> {
         let arr = batch.column(idx);
         let col = match field.data_type() {
-            arrow_schema::DataType::Int32 => GpuColumn::upload_with_memory(
-                field.name().clone(),
-                arr.as_ref(),
-                DataType::Int32,
-                topology,
-                mode,
-            )?,
-            arrow_schema::DataType::Int64 => GpuColumn::upload_with_memory(
-                field.name().clone(),
-                arr.as_ref(),
-                DataType::Int64,
-                topology,
-                mode,
-            )?,
-            arrow_schema::DataType::Float32 => GpuColumn::upload_with_memory(
-                field.name().clone(),
-                arr.as_ref(),
-                DataType::Float32,
-                topology,
-                mode,
-            )?,
-            arrow_schema::DataType::Float64 => GpuColumn::upload_with_memory(
-                field.name().clone(),
-                arr.as_ref(),
-                DataType::Float64,
-                topology,
-                mode,
-            )?,
-            arrow_schema::DataType::Boolean => GpuColumn::upload_with_memory(
-                field.name().clone(),
-                arr.as_ref(),
-                DataType::Bool,
-                topology,
-                mode,
-            )?,
-            arrow_schema::DataType::Utf8 => GpuColumn::upload_with_memory(
-                field.name().clone(),
-                arr.as_ref(),
-                DataType::Utf8,
-                topology,
-                mode,
-            )?,
+            arrow_schema::DataType::Int32 => {
+                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Int32)?
+            }
+            arrow_schema::DataType::Int64 => {
+                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Int64)?
+            }
+            arrow_schema::DataType::Float32 => {
+                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Float32)?
+            }
+            arrow_schema::DataType::Float64 => {
+                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Float64)?
+            }
+            arrow_schema::DataType::Boolean => {
+                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Bool)?
+            }
+            arrow_schema::DataType::Utf8 => {
+                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Utf8)?
+            }
+            // Stage 6: native ingest path for `DictionaryArray<Int32, Utf8>`.
+            // Stage 5 had this routed through `GpuColumn::upload` (which
+            // would build a `DictUtf8` variant without validity); Stage 6
+            // upgrades the path to `upload_dict_utf8`, which packs the
+            // Arrow null buffer into an on-device validity bitmap so
+            // downstream null-aware kernels see real per-row validity.
             arrow_schema::DataType::Dictionary(key_t, val_t)
                 if key_t.as_ref() == &arrow_schema::DataType::Int32
                     && val_t.as_ref() == &arrow_schema::DataType::Utf8 =>
@@ -998,20 +1041,24 @@ impl GpuTable {
                     })?;
                 GpuColumn::upload_dict_utf8(field.name().clone(), dict_arr)?
             }
-            arrow_schema::DataType::Decimal128(p, s) => GpuColumn::upload_with_memory(
+            // sub-task B: route `Decimal128(p, s)` through the
+            // canonical `GpuColumn::upload` path, which packs the i128
+            // values into the interleaved `[lo, hi]` u64 buffer that
+            // PTX `Op::LoadColumn128` reads.
+            arrow_schema::DataType::Decimal128(p, s) => GpuColumn::upload(
                 field.name().clone(),
                 arr.as_ref(),
                 DataType::Decimal128(*p, *s),
-                topology,
-                mode,
             )?,
-            arrow_schema::DataType::Date32 => GpuColumn::upload_with_memory(
-                field.name().clone(),
-                arr.as_ref(),
-                DataType::Date32,
-                topology,
-                mode,
-            )?,
+            // F6: temporal columns. Date32 maps 1:1; Timestamp maps the Arrow
+            // `TimeUnit` to the plan `TimeUnit` and interns the optional
+            // timezone (so the plan `DataType` stays `Copy`). The byte width
+            // (i32 / i64) is what the upload path keys off — the dtype carries
+            // the temporal semantics through to the download-side
+            // reconstruction.
+            arrow_schema::DataType::Date32 => {
+                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Date32)?
+            }
             arrow_schema::DataType::Timestamp(arrow_unit, arrow_tz) => {
                 use crate::plan::logical_plan::{intern_timezone, TimeUnit};
                 let unit = match arrow_unit {
@@ -1022,12 +1069,10 @@ impl GpuTable {
                 };
                 let tz: Option<&'static str> =
                     arrow_tz.as_ref().map(|s| intern_timezone(s.as_ref()));
-                GpuColumn::upload_with_memory(
+                GpuColumn::upload(
                     field.name().clone(),
                     arr.as_ref(),
                     DataType::Timestamp(unit, tz),
-                    topology,
-                    mode,
                 )?
             }
             other => {
@@ -1043,25 +1088,11 @@ impl GpuTable {
 
     /// Upload every column of `batch` to the device.
     pub fn from_record_batch(batch: &RecordBatch) -> BoltResult<Self> {
-        Self::from_record_batch_with_memory(
-            batch,
-            MemoryTopology::DiscretePcie,
-            MemoryMode::ForceDiscreteCopy,
-        )
-    }
-
-    /// Expose or upload every column of `batch` according to `topology` and `mode`.
-    pub(crate) fn from_record_batch_with_memory(
-        batch: &RecordBatch,
-        topology: MemoryTopology,
-        mode: MemoryMode,
-    ) -> BoltResult<Self> {
         let n_rows = batch.num_rows();
         let schema = batch.schema();
         let mut columns: Vec<GpuColumn> = Vec::with_capacity(batch.num_columns());
         for (idx, field) in schema.fields().iter().enumerate() {
-            let col =
-                Self::upload_column_from_batch_with_memory(batch, field, idx, topology, mode)?;
+            let col = Self::upload_column_from_batch(batch, field, idx)?;
             columns.push(col);
         }
         Ok(Self {
@@ -1378,58 +1409,5 @@ mod tests {
             _ => panic!("expected Decimal128 variant"),
         }
         assert!(col.data.validity_ptr().is_none());
-    }
-
-    #[test]
-    fn coherent_system_zero_copy_exposes_host_arrow_pointers() {
-        use arrow_schema::{Field, Schema};
-        use std::sync::Arc;
-
-        let ids = Int32Array::from(vec![Some(10), None, Some(30)]);
-        let vals = Float64Array::from(vec![1.5, 2.5, 3.5]);
-        let expected_ids_ptr = ids.values().as_ref().as_ptr() as usize as CUdeviceptr;
-        let expected_vals_ptr = vals.values().as_ref().as_ptr() as usize as CUdeviceptr;
-
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", arrow_schema::DataType::Int32, true),
-            Field::new("val", arrow_schema::DataType::Float64, false),
-        ]));
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(vals)]).unwrap();
-        let table = GpuTable::from_record_batch_with_memory(
-            &batch,
-            MemoryTopology::HardwareCoherentSystem,
-            MemoryMode::Auto,
-        )
-        .expect("coherent zero-copy table should not require CUDA driver");
-
-        assert_eq!(table.device_ptr("id"), Some(expected_ids_ptr));
-        assert_eq!(table.device_ptr("val"), Some(expected_vals_ptr));
-        assert!(table.column("id").unwrap().data.validity_ptr().is_some());
-
-        // Also cover sliced nullable primitive arrays (offset % 8 != 0) and
-        // packed NullBuffer zero-copy (offset == 0).
-        let sliced_ids = batch.column(0).slice(1, 2);
-        let sliced_col = GpuColumn::upload_with_memory(
-            "sliced".into(),
-            sliced_ids.as_ref(),
-            DataType::Int32,
-            MemoryTopology::HardwareCoherentSystem,
-            MemoryMode::Auto,
-        )
-        .expect("sliced coherent upload");
-        assert!(sliced_col.data.validity_ptr().is_some());
-
-        let nb = arrow_buffer::NullBuffer::from(vec![true, false, true, true]);
-        let packed_vec = packed_validity_from_arrow_with_memory(
-            &nb,
-            4,
-            MemoryTopology::HardwareCoherentSystem,
-            MemoryMode::Auto,
-        )
-        .expect("zero-copy packed validity");
-        assert_eq!(
-            packed_vec.device_ptr(),
-            nb.buffer().as_slice().as_ptr() as usize as CUdeviceptr
-        );
     }
 }

@@ -268,6 +268,19 @@ fn take_column(
             values: take(values, idx, n, stream)?,
             validity: take(validity, idx, n, stream)?,
         },
+        GpuColumnData::I32Narrow {
+            values,
+            width: 1,
+            min_val,
+            max_val,
+            validity: v,
+        } => GpuColumnData::I32Narrow {
+            values: take(values, idx, n, stream)?,
+            width: 1,
+            min_val: *min_val,
+            max_val: *max_val,
+            validity: validity(v)?,
+        },
         _ => return Ok(None),
     }))
 }
@@ -331,6 +344,30 @@ pub(crate) fn copy_column(data: &GpuColumnData, n: usize) -> BoltResult<Option<G
         GpuColumnData::BoolNullable { values, validity } => GpuColumnData::BoolNullable {
             values: copy(values, n)?,
             validity: copy(validity, n)?,
+        },
+        GpuColumnData::I32Narrow {
+            values,
+            width,
+            min_val,
+            max_val,
+            validity: v,
+        } => GpuColumnData::I32Narrow {
+            values: copy(values, n * usize::from(*width))?,
+            width: *width,
+            min_val: *min_val,
+            max_val: *max_val,
+            validity: validity(v)?,
+        },
+        GpuColumnData::F64Dict {
+            indices,
+            index_width,
+            dict,
+            validity: v,
+        } => GpuColumnData::F64Dict {
+            indices: copy(indices, n * usize::from(*index_width))?,
+            index_width: *index_width,
+            dict: copy(dict, dict.len())?,
+            validity: validity(v)?,
         },
         _ => return Ok(None),
     }))
@@ -411,6 +448,21 @@ pub(crate) fn download_table(gt: &GpuTable, schema: &Schema) -> BoltResult<Recor
                 v.truncate(n);
                 Arc::new(Int32Array::from(nulls(v, valid(validity)?.map(trim))))
             }
+            GpuColumnData::I32Narrow {
+                values,
+                width,
+                validity,
+                ..
+            } => {
+                let raw = values.to_vec()?;
+                let v: Vec<i32> = if *width == 1 {
+                    raw[..n].iter().map(|&x| i32::from(x)).collect()
+                } else {
+                    let u16s: &[u16] = bytemuck::cast_slice(&raw);
+                    u16s[..n].iter().map(|&x| i32::from(x)).collect()
+                };
+                Arc::new(Int32Array::from(nulls(v, valid(validity)?.map(trim))))
+            }
             GpuColumnData::I64 { values, validity } => {
                 let mut v = values.to_vec()?;
                 v.truncate(n);
@@ -424,6 +476,22 @@ pub(crate) fn download_table(gt: &GpuTable, schema: &Schema) -> BoltResult<Recor
             GpuColumnData::F64 { values, validity } => {
                 let mut v = values.to_vec()?;
                 v.truncate(n);
+                Arc::new(Float64Array::from(nulls(v, valid(validity)?.map(trim))))
+            }
+            GpuColumnData::F64Dict {
+                indices,
+                index_width,
+                dict,
+                validity,
+            } => {
+                let raw = indices.to_vec()?;
+                let dict_v = dict.to_vec()?;
+                let v: Vec<f64> = if *index_width == 1 {
+                    raw[..n].iter().map(|&idx| dict_v[idx as usize]).collect()
+                } else {
+                    let u16s: &[u16] = bytemuck::cast_slice(&raw);
+                    u16s[..n].iter().map(|&idx| dict_v[idx as usize]).collect()
+                };
                 Arc::new(Float64Array::from(nulls(v, valid(validity)?.map(trim))))
             }
             GpuColumnData::Bool(values) => {
@@ -474,16 +542,28 @@ pub(crate) fn column_has_validity(data: &GpuColumnData) -> bool {
         GpuColumnData::I32 {
             validity: Some(_),
             ..
-        } | GpuColumnData::I64 {
+        }
+        | GpuColumnData::I32Narrow {
             validity: Some(_),
             ..
-        } | GpuColumnData::F32 {
+        }
+        | GpuColumnData::I64 {
             validity: Some(_),
             ..
-        } | GpuColumnData::F64 {
+        }
+        | GpuColumnData::F32 {
             validity: Some(_),
             ..
-        } | GpuColumnData::BoolNullable { .. }
+        }
+        | GpuColumnData::F64 {
+            validity: Some(_),
+            ..
+        }
+        | GpuColumnData::F64Dict {
+            validity: Some(_),
+            ..
+        }
+        | GpuColumnData::BoolNullable { .. }
     )
 }
 

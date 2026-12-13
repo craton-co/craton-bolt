@@ -611,6 +611,31 @@ pub enum Op {
     },
 }
 
+/// Physical device storage encoding of an input column.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ColumnEncoding {
+    /// Native uncompressed width (`byte_width(dtype)`).
+    #[default]
+    Raw,
+    /// Unsigned 8-bit integer (`0..=255`) widened to `Int32`/`Date32` on load.
+    U8,
+    /// Unsigned 16-bit integer (`0..=65535`) widened to `Int32`/`Date32` on load.
+    U16,
+    /// `Float64` dictionary-encoded with `u8` indices (`<= 256` entries) + device `f64` dict.
+    DictU8,
+    /// `Float64` dictionary-encoded with `u16` indices (`<= 65536` entries) + device `f64` dict.
+    DictU16,
+}
+
+impl ColumnEncoding {
+    /// True when loads must dereference a per-column device dictionary pointer.
+    #[must_use]
+    pub const fn is_dict(self) -> bool {
+        matches!(self, Self::DictU8 | Self::DictU16)
+    }
+}
+
 /// Description of an input column the kernel consumes.
 #[doc(hidden)]
 #[derive(Debug, Clone)]

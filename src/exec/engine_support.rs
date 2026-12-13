@@ -28,9 +28,15 @@ pub(crate) fn column_storage_rows(data: &crate::exec::gpu_table::GpuColumnData) 
     use crate::exec::gpu_table::GpuColumnData::*;
     match data {
         I32 { values, .. } => values.len(),
+        I32Narrow { values, width, .. } => values.len() / usize::from((*width).max(1)),
         I64 { values, .. } => values.len(),
         F32 { values, .. } => values.len(),
         F64 { values, .. } => values.len(),
+        F64Dict {
+            indices,
+            index_width,
+            ..
+        } => indices.len() / usize::from((*index_width).max(1)),
         Bool(v) => v.len(),
         BoolNullable { values, .. } => values.len(),
         Utf8 { indices, .. } => indices.len(),
@@ -241,7 +247,9 @@ pub(crate) fn try_extend_column(
         // `Decimal128Array::value(i)`. Punt to a full re-upload for now;
         // every existing Decimal column test exercises the full-upload
         // path through `GpuColumn::upload`.
-        GpuColumnData::Decimal128 { .. } => {
+        GpuColumnData::Decimal128 { .. }
+        | GpuColumnData::I32Narrow { .. }
+        | GpuColumnData::F64Dict { .. } => {
             return Ok(None);
         }
     };

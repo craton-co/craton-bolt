@@ -63,8 +63,8 @@ use crate::jit::agg_kernels::{
 };
 use crate::jit::compile_ptx;
 use crate::jit::ptx_gen::{
-    compile_fused_scalar_agg_kernel, output_input_dependencies, output_nullable_input_deps,
-    FusedScalarAgg, FUSED_SCALAR_BLOCK_SIZE,
+    compile_fused_scalar_agg_kernel_encoded, output_input_dependencies,
+    output_nullable_input_deps, FusedScalarAgg, FUSED_SCALAR_BLOCK_SIZE,
 };
 use crate::plan::logical_plan::{
     AggregateExpr, BinaryOp, DataType, Expr, Field, Literal, Schema, TimeUnit,
@@ -204,6 +204,8 @@ pub(crate) struct ResolvedFusedInputs {
     pub spec: KernelSpec,
     pub input_ptrs: Vec<CUdeviceptr>,
     pub validity_ptrs: Vec<CUdeviceptr>,
+    pub input_encodings: Vec<crate::plan::physical_plan::ColumnEncoding>,
+    pub dict_ptrs: Vec<CUdeviceptr>,
     pub input_is_nullable: Vec<bool>,
     pub _owned_validity_bufs: Vec<GpuVec<u8>>,
 }
@@ -345,6 +347,8 @@ pub(crate) fn resolve_fused_resident_inputs(
     let n_in = spec.inputs.len();
     let mut input_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(n_in);
     let mut raw_vptrs: Vec<Option<CUdeviceptr>> = Vec::with_capacity(n_in);
+    let mut input_encodings = Vec::with_capacity(n_in);
+    let mut dict_ptrs: Vec<CUdeviceptr> = Vec::new();
     let mut proven_null_free: Vec<bool> = Vec::with_capacity(n_in);
     let mut owned_validity_bufs: Vec<GpuVec<u8>> = Vec::new();
 
@@ -354,6 +358,7 @@ pub(crate) fn resolve_fused_resident_inputs(
                 Some((dtype, ptr)) if dtype == io.dtype => {
                     input_ptrs.push(ptr);
                     raw_vptrs.push(None);
+                    input_encodings.push(crate::plan::physical_plan::ColumnEncoding::Raw);
                     proven_null_free.push(false);
                     continue;
                 }
@@ -364,10 +369,12 @@ pub(crate) fn resolve_fused_resident_inputs(
             return Ok(None);
         }
         let vptr = match &col.data {
-            GpuColumnData::I32 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            GpuColumnData::I32 { validity, .. }
+            | GpuColumnData::I32Narrow { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::I64 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::F32 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
-            GpuColumnData::F64 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            GpuColumnData::F64 { validity, .. }
+            | GpuColumnData::F64Dict { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::Bool(_) => None,
             GpuColumnData::BoolNullable { validity, .. } => Some(validity.device_ptr()),
             GpuColumnData::Decimal128 { valid_mask, .. } => match valid_mask {
@@ -386,6 +393,10 @@ pub(crate) fn resolve_fused_resident_inputs(
             _ => return Ok(None),
         };
         input_ptrs.push(col.data.device_ptr());
+        input_encodings.push(col.data.encoding());
+        if let Some(dp) = col.data.dict_ptr() {
+            dict_ptrs.push(dp);
+        }
         proven_null_free.push(vptr.is_none());
         raw_vptrs.push(vptr);
     }
@@ -449,6 +460,8 @@ pub(crate) fn resolve_fused_resident_inputs(
         spec: rewritten,
         input_ptrs,
         validity_ptrs,
+        input_encodings,
+        dict_ptrs,
         input_is_nullable,
         _owned_validity_bufs: owned_validity_bufs,
     }))
@@ -719,9 +732,21 @@ pub fn try_execute_resident(
     let module = module_cache::get_or_build_debug_keyed(
         module_path!(),
         FUSED_SCALAR_ENTRY,
-        &("fused_scalar_v3", pre_spec_rewritten, &plans),
+        &(
+            "fused_scalar_v4",
+            pre_spec_rewritten,
+            &plans,
+            &resolved.input_encodings,
+        ),
         None,
-        || compile_fused_scalar_agg_kernel(pre_spec_rewritten, &plans, FUSED_SCALAR_ENTRY),
+        || {
+            compile_fused_scalar_agg_kernel_encoded(
+                pre_spec_rewritten,
+                &plans,
+                FUSED_SCALAR_ENTRY,
+                &resolved.input_encodings,
+            )
+        },
     )?;
     let function = module.function(FUSED_SCALAR_ENTRY)?;
 
@@ -829,10 +854,15 @@ pub fn try_execute_resident(
     let base_ptr = scratch.device_ptr();
 
     let mut device_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(
-        resolved.input_ptrs.len() + resolved.validity_ptrs.len() + 1 + plans.len() * 2,
+        resolved.input_ptrs.len()
+            + resolved.validity_ptrs.len()
+            + resolved.dict_ptrs.len()
+            + 1
+            + plans.len() * 2,
     );
     device_ptrs.extend_from_slice(&resolved.input_ptrs);
     device_ptrs.extend_from_slice(&resolved.validity_ptrs);
+    device_ptrs.extend_from_slice(&resolved.dict_ptrs);
     device_ptrs.push(base_ptr);
     for slot in &partial_slots {
         let off = match *slot {

@@ -61,6 +61,7 @@ pub mod window_kernel;
 pub use jit_compiler::{compile_and_load, CudaFunction, CudaModule};
 #[doc(hidden)]
 pub use ptx_gen::compile as compile_ptx;
+pub(crate) use ptx_gen::compile_encoded as compile_ptx_encoded;
 
 /// Public observability hook: snapshot of the process-wide PTX module
 /// cache counters. Returns `(hits, misses, evictions)` — see
