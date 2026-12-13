@@ -8935,6 +8935,244 @@ pub(crate) fn compile_direct_reduce_512_kernel(
     Ok(out)
 }
 
+/// Pass 1 of the 2-pass order-preserving warp-ballot filtered projection:
+/// evaluates `spec.predicate` per row and writes each 256-thread block's
+/// surviving row count to `block_counts[blockIdx.x]`.
+///
+/// Param layout: `[input_ptrs..., block_counts_ptr, input_validity_ptrs..., n_rows: u32]`.
+pub fn compile_filtered_count(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
+    compile_filtered_pass(spec, kernel_name, false)
+}
+
+/// Pass 2 of the 2-pass order-preserving warp-ballot filtered projection:
+/// evaluates `spec.predicate`, computes each surviving row's exact compacted
+/// output index via `vote.ballot.sync.b32` + shared warp counts + `block_offsets`,
+/// skips `post_ops` and stores for non-matching threads, and writes surviving
+/// outputs directly to `out_ptr[pos]`.
+///
+/// Param layout: `[input_ptrs..., output_ptrs..., block_offsets_ptr, input_validity_ptrs..., n_rows: u32]`.
+pub fn compile_filtered_compact(spec: &KernelSpec, kernel_name: &str) -> BoltResult<String> {
+    compile_filtered_pass(spec, kernel_name, true)
+}
+
+fn compile_filtered_pass(
+    spec: &KernelSpec,
+    kernel_name: &str,
+    is_compact: bool,
+) -> BoltResult<String> {
+    validate_kernel_name(kernel_name)?;
+    let pred_reg = spec.predicate.ok_or_else(|| {
+        BoltError::Plan("filtered projection kernel requires spec.predicate".into())
+    })?;
+    let input_valid: Vec<bool> = if spec.input_has_validity.is_empty() {
+        vec![false; spec.inputs.len()]
+    } else if spec.input_has_validity.len() != spec.inputs.len() {
+        return Err(BoltError::Other(format!(
+            "ptx_gen: input_has_validity len {} != inputs len {}",
+            spec.input_has_validity.len(),
+            spec.inputs.len()
+        )));
+    } else {
+        spec.input_has_validity.clone()
+    };
+    let n_input_validity = input_valid.iter().filter(|b| **b).count();
+
+    let mut b = PtxBuilder::new(kernel_name);
+    let ctaid = b.alloc.alloc("r");
+    let ntid = b.alloc.alloc("r");
+    let tid_x = b.alloc.alloc("r");
+    let tid = b.alloc.alloc("r");
+    let n_rows = b.alloc.alloc("r");
+    let p_oob = b.alloc.alloc("p");
+    let p_keep = b.alloc.alloc("p");
+    let my_w = b.alloc.alloc("r");
+    let my_b = b.alloc.alloc("r");
+
+    emit_fmt!(b, "mov.u32 {}, %ctaid.x;", ctaid)?;
+    emit_fmt!(b, "mov.u32 {}, %ntid.x;", ntid)?;
+    emit_fmt!(b, "mov.u32 {}, %tid.x;", tid_x)?;
+    emit_fmt!(b, "mad.lo.u32 {}, {}, {}, {};", tid, ctaid, ntid, tid_x)?;
+    emit_fmt!(b, "shr.u32 {}, {}, 5;", my_w, tid_x)?;
+    emit_fmt!(b, "and.b32 {}, {}, 31;", my_b, tid_x)?;
+
+    let n_inputs = spec.inputs.len();
+    let n_outputs = if is_compact { spec.outputs.len() } else { 0 };
+    let block_arr_param_idx = n_inputs + n_outputs;
+    let validity_param_base = block_arr_param_idx + 1;
+    let u64_params = validity_param_base + n_input_validity;
+
+    let n_rows_pname = b.param_name(u64_params);
+    emit_fmt!(b, "ld.param.u32 {}, [{}];", n_rows, n_rows_pname)?;
+
+    let mut input_ptrs = Vec::with_capacity(n_inputs);
+    for (i, col) in spec.inputs.iter().enumerate() {
+        if matches!(col.dtype, DataType::Utf8) {
+            return Err(BoltError::Other(
+                "Utf8 not supported in filtered projection PTX".into(),
+            ));
+        }
+        let rd = b.alloc.alloc("rd");
+        let pname = b.param_name(i);
+        emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, pname)?;
+        emit_fmt!(b, "cvta.to.global.u64 {}, {};", rd, rd)?;
+        input_ptrs.push(rd);
+    }
+
+    let mut output_ptrs = Vec::with_capacity(n_outputs);
+    if is_compact {
+        for (i, col) in spec.outputs.iter().enumerate() {
+            if matches!(col.dtype, DataType::Utf8) {
+                return Err(BoltError::Other(
+                    "Utf8 not supported in filtered projection PTX".into(),
+                ));
+            }
+            let rd = b.alloc.alloc("rd");
+            let pname = b.param_name(n_inputs + i);
+            emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, pname)?;
+            emit_fmt!(b, "cvta.to.global.u64 {}, {};", rd, rd)?;
+            output_ptrs.push(rd);
+        }
+    }
+
+    let block_arr_ptr = b.alloc.alloc("rd");
+    let block_arr_pname = b.param_name(block_arr_param_idx);
+    emit_fmt!(b, "ld.param.u64 {}, [{}];", block_arr_ptr, block_arr_pname)?;
+    emit_fmt!(b, "cvta.to.global.u64 {}, {};", block_arr_ptr, block_arr_ptr)?;
+
+    let mut input_validity_ptrs = vec![None; n_inputs];
+    let mut next_vparam = validity_param_base;
+    for (i, has) in input_valid.iter().enumerate() {
+        if *has {
+            let rd = b.alloc.alloc("rd");
+            let pname = b.param_name(next_vparam);
+            emit_fmt!(b, "ld.param.u64 {}, [{}];", rd, pname)?;
+            emit_fmt!(b, "cvta.to.global.u64 {}, {};", rd, rd)?;
+            input_validity_ptrs[i] = Some(rd);
+            next_vparam += 1;
+        }
+    }
+
+    let mut compute_ops: Vec<&Op> = Vec::with_capacity(spec.ops.len());
+    let mut store_ops: Vec<&Op> = Vec::with_capacity(spec.outputs.len());
+    for op in &spec.ops {
+        match op {
+            Op::Store { .. } | Op::Store128 { .. } => store_ops.push(op),
+            _ => compute_ops.push(op),
+        }
+    }
+    let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, Some(pred_reg));
+
+    emit_fmt!(b, "setp.eq.u32 {}, 0, 1;", p_keep)?;
+    emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_oob, tid, n_rows)?;
+    emit_fmt!(b, "@{} bra PRED_DONE;", p_oob)?;
+    for op in &pred_ops {
+        emit_op(
+            &mut b,
+            op,
+            &spec.inputs,
+            &input_ptrs,
+            &[],
+            &input_validity_ptrs,
+            &tid,
+        )?;
+    }
+    emit_fmt!(b, "setp.ne.s32 {}, {}, 0;", p_keep, b.alloc.get(pred_reg)?)?;
+    b.emit_label("PRED_DONE")?;
+
+    let smem_base = b.alloc.alloc("rd");
+    emit_fmt!(b, "mov.u64 {}, smem;", smem_base)?;
+
+    let ballot = b.alloc.alloc("r");
+    let w_cnt = b.alloc.alloc("r");
+    let p_lane0 = b.alloc.alloc("p");
+    let wc_off4 = b.alloc.alloc("rd");
+    let wc_addr = b.alloc.alloc("rd");
+    emit_fmt!(b, "vote.ballot.sync.b32 {}, {}, -1;", ballot, p_keep)?;
+    emit_fmt!(b, "popc.b32 {}, {};", w_cnt, ballot)?;
+    emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_lane0, my_b)?;
+    emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", wc_off4, my_w)?;
+    emit_fmt!(b, "add.s64 {}, {}, {};", wc_addr, smem_base, wc_off4)?;
+    emit_fmt!(b, "@{} st.shared.u32 [{}], {};", p_lane0, wc_addr, w_cnt)?;
+    emit_fmt!(b, "bar.sync 0;")?;
+
+    if !is_compact {
+        let p_t0 = b.alloc.alloc("p");
+        let b_tot = b.alloc.alloc("r");
+        emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_t0, tid_x)?;
+        emit_fmt!(b, "@!{} bra DONE;", p_t0)?;
+        emit_fmt!(b, "mov.u32 {}, 0;", b_tot)?;
+        for w in 0..8u32 {
+            let tmp = b.alloc.alloc("r");
+            emit_fmt!(b, "ld.shared.u32 {}, [{}+{}];", tmp, smem_base, w * 4)?;
+            emit_fmt!(b, "add.u32 {}, {}, {};", b_tot, b_tot, tmp)?;
+        }
+        let pid_off4 = b.alloc.alloc("rd");
+        let bc_addr = b.alloc.alloc("rd");
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", pid_off4, ctaid)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", bc_addr, block_arr_ptr, pid_off4)?;
+        emit_fmt!(b, "st.global.u32 [{}], {};", bc_addr, b_tot)?;
+    } else {
+        emit_fmt!(b, "@!{} bra DONE;", p_keep)?;
+        let one = b.alloc.alloc("r");
+        let lane_mask = b.alloc.alloc("r");
+        let m_below = b.alloc.alloc("r");
+        let rank_w = b.alloc.alloc("r");
+        emit_fmt!(b, "mov.u32 {}, 1;", one)?;
+        emit_fmt!(b, "shl.b32 {}, {}, {};", lane_mask, one, my_b)?;
+        emit_fmt!(b, "sub.u32 {}, {}, 1;", lane_mask, lane_mask)?;
+        emit_fmt!(b, "and.b32 {}, {}, {};", m_below, ballot, lane_mask)?;
+        emit_fmt!(b, "popc.b32 {}, {};", rank_w, m_below)?;
+
+        let pid_off4 = b.alloc.alloc("rd");
+        let bo_addr = b.alloc.alloc("rd");
+        let b_base = b.alloc.alloc("r");
+        let pos = b.alloc.alloc("r");
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", pid_off4, ctaid)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", bo_addr, block_arr_ptr, pid_off4)?;
+        emit_fmt!(b, "ld.global.u32 {}, [{}];", b_base, bo_addr)?;
+        emit_fmt!(b, "add.u32 {}, {}, {};", pos, b_base, rank_w)?;
+        for w in 0..8u32 {
+            let p_ltw = b.alloc.alloc("p");
+            let wc = b.alloc.alloc("r");
+            emit_fmt!(b, "setp.lt.u32 {}, {}, {};", p_ltw, my_w, w + 1)?;
+            emit_fmt!(b, "@{} bra WSUM_DONE;", p_ltw)?;
+            emit_fmt!(b, "ld.shared.u32 {}, [{}+{}];", wc, smem_base, w * 4)?;
+            emit_fmt!(b, "add.u32 {}, {}, {};", pos, pos, wc)?;
+        }
+        b.emit_label("WSUM_DONE")?;
+
+        for op in &post_ops {
+            emit_op(
+                &mut b,
+                op,
+                &spec.inputs,
+                &input_ptrs,
+                &[],
+                &input_validity_ptrs,
+                &tid,
+            )?;
+        }
+        for op in &store_ops {
+            emit_op(
+                &mut b,
+                op,
+                &spec.inputs,
+                &input_ptrs,
+                &output_ptrs,
+                &input_validity_ptrs,
+                &pos,
+            )?;
+        }
+    }
+
+    b.emit_label("DONE")?;
+    b.emit("ret;")?;
+
+    let mut out = String::new();
+    emit_ptx_header_and_entry(&mut out, kernel_name, u64_params, 1, 0, &b, Some(32))?;
+    Ok(out)
+}
+
 /// Compact `dense_seen` / `dense_count` / `dense_accs` (512 slots/partition) into
 /// sorted `out_keys` / `out_count` / `out_accs`.
 pub(crate) fn compile_direct_compact_512_kernel(

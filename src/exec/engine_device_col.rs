@@ -67,12 +67,43 @@ pub(crate) enum DeviceCol {
 }
 
 impl DeviceCol {
+    /// Allocate an uninitialized device column of `n` rows for kernels that
+    /// overwrite every element `[0..n)` before any read.
+    ///
+    /// `Utf8` indices still zero-initialize as a safety floor.
+    pub(crate) fn alloc_uninit(dtype: DataType, n: usize) -> BoltResult<Self> {
+        match dtype {
+            DataType::Int32 | DataType::Date32 => Ok(DeviceCol::I32(GpuVec::<i32>::uninit(n)?)),
+            DataType::Int64 | DataType::Timestamp(_, _) => {
+                Ok(DeviceCol::I64(GpuVec::<i64>::uninit(n)?))
+            }
+            DataType::Float32 => Ok(DeviceCol::F32(GpuVec::<f32>::uninit(n)?)),
+            DataType::Float64 => Ok(DeviceCol::F64(GpuVec::<f64>::uninit(n)?)),
+            DataType::Bool => Ok(DeviceCol::Bool(GpuVec::<u8>::uninit(n)?)),
+            DataType::Utf8 => Ok(DeviceCol::Utf8(DictionaryColumn {
+                dictionary: Vec::new(),
+                indices: GpuVec::<i32>::zeros(n)?,
+                n_rows: n,
+            })),
+            DataType::Decimal128(precision, scale) => Ok(DeviceCol::Decimal128 {
+                values: GpuVec::<u64>::uninit(2 * n)?,
+                precision,
+                scale,
+                valid_mask: None,
+            }),
+            DataType::Extended(t) => Err(BoltError::Type(format!(
+                "{t}: extended types run on their storage type, not here"
+            ))),
+        }
+    }
+
     /// Allocate a zero-initialised device column of `n` rows.
     ///
     /// Utf8 outputs allocate an empty dictionary; the engine must replace it
     /// with the source column's dictionary before download (today this only
     /// works for pure column-passthrough projections — `output_schema` field
     /// name matching an input column name).
+    #[cfg(test)]
     pub(crate) fn alloc_zeros(dtype: DataType, n: usize) -> BoltResult<Self> {
         match dtype {
             // Date32 is `i32` days and Timestamp `i64` ticks on the device
@@ -248,10 +279,12 @@ impl DeviceCol {
                     Arc::new(Float64Array::new(s.pinned.into_arrow_scalar_buffer(), None))
                 }
                 Pending::Bool(s) => {
-                    let host = s.into_vec();
-                    check_len(host.len(), n_rows)?;
-                    let bools: Vec<bool> = host.into_iter().map(|b| b != 0).collect();
-                    Arc::new(BooleanArray::from(bools))
+                    check_len(s.pinned.len(), n_rows)?;
+                    let mut builder = arrow_buffer::BooleanBufferBuilder::new(n_rows);
+                    for &b in s.pinned.as_slice() {
+                        builder.append(b != 0);
+                    }
+                    Arc::new(BooleanArray::new(builder.finish(), None))
                 }
                 Pending::Utf8(d) => Arc::new(d.to_string_array()?),
                 Pending::Decimal128 {
@@ -345,6 +378,208 @@ impl DeviceCol {
         }
         Ok(Some(out))
     }
+
+    /// Pipelined chunked projection + async D2H overlap for large
+    /// predicate-free queries (`n_rows >= 4_000_000`).
+    ///
+    /// Double-buffers `8M`-row device output chunks across two CUDA streams so
+    /// kernel execution on chunk `k+1` overlaps with PCIe D2H DMA of chunk `k`
+    /// directly into the final contiguous `PinnedHostBuffer<T>`. Returns
+    /// `Ok(None)` if any input/output type is ineligible.
+    pub(crate) fn execute_pipelined_pinned(
+        function: &crate::jit::CudaFunction,
+        base_input_ptrs: &[CUdeviceptr],
+        kernel: &crate::plan::physical_plan::KernelSpec,
+        n_rows: usize,
+    ) -> BoltResult<Option<Vec<ArrayRef>>> {
+        use std::ffi::c_void;
+        use std::ptr;
+
+        const CHUNK_ROWS: usize = 8 * 1024 * 1024;
+
+        if kernel.predicate.is_some()
+            || !kernel.input_has_validity.iter().all(|&b| !b)
+            || n_rows == 0
+        {
+            return Ok(None);
+        }
+
+        let mut in_strides = Vec::with_capacity(kernel.inputs.len());
+        for io in &kernel.inputs {
+            if io.name.starts_with("__idx_") || io.name.starts_with("__rank_") {
+                return Ok(None);
+            }
+            let stride = match io.dtype {
+                DataType::Bool => 1usize,
+                DataType::Int32 | DataType::Date32 | DataType::Float32 => 4usize,
+                DataType::Int64 | DataType::Timestamp(_, _) | DataType::Float64 => 8usize,
+                _ => return Ok(None),
+            };
+            in_strides.push(stride);
+        }
+
+        enum PinnedCol {
+            I32(crate::cuda::PinnedHostBuffer<i32>),
+            I64(crate::cuda::PinnedHostBuffer<i64>),
+            F32(crate::cuda::PinnedHostBuffer<f32>),
+            F64(crate::cuda::PinnedHostBuffer<f64>),
+        }
+
+        let mut pinned = Vec::with_capacity(kernel.outputs.len());
+        for io in &kernel.outputs {
+            let p = match io.dtype {
+                DataType::Int32 | DataType::Date32 => {
+                    PinnedCol::I32(crate::cuda::PinnedHostBuffer::<i32>::new(n_rows)?)
+                }
+                DataType::Int64 | DataType::Timestamp(_, _) => {
+                    PinnedCol::I64(crate::cuda::PinnedHostBuffer::<i64>::new(n_rows)?)
+                }
+                DataType::Float32 => {
+                    PinnedCol::F32(crate::cuda::PinnedHostBuffer::<f32>::new(n_rows)?)
+                }
+                DataType::Float64 => {
+                    PinnedCol::F64(crate::cuda::PinnedHostBuffer::<f64>::new(n_rows)?)
+                }
+                _ => return Ok(None),
+            };
+            pinned.push(p);
+        }
+
+        let chunk_cap = CHUNK_ROWS.min(n_rows);
+        let mut slot_cols = [
+            Vec::with_capacity(kernel.outputs.len()),
+            Vec::with_capacity(kernel.outputs.len()),
+        ];
+        for io in &kernel.outputs {
+            slot_cols[0].push(Self::alloc_uninit(io.dtype, chunk_cap)?);
+            slot_cols[1].push(Self::alloc_uninit(io.dtype, chunk_cap)?);
+        }
+
+        let streams = [CudaStream::null_or_default(), CudaStream::null_or_default()];
+        let mut device_ptrs: Vec<CUdeviceptr> =
+            vec![0; base_input_ptrs.len() + kernel.outputs.len()];
+
+        for (chunk_idx, chunk_start) in (0..n_rows).step_by(chunk_cap).enumerate() {
+            let chunk_len = (n_rows - chunk_start).min(chunk_cap);
+            let slot = chunk_idx & 1;
+            if chunk_idx >= 2 {
+                streams[slot].synchronize()?;
+            }
+
+            for (i, &base) in base_input_ptrs.iter().enumerate() {
+                device_ptrs[i] = base + (chunk_start * in_strides[i]) as u64;
+            }
+            for (j, col) in slot_cols[slot].iter().enumerate() {
+                device_ptrs[base_input_ptrs.len() + j] = col.device_ptr();
+            }
+
+            let mut chunk_len_u32 = u32::try_from(chunk_len).map_err(|_| {
+                BoltError::Plan(format!("chunk row count {chunk_len} exceeds u32::MAX"))
+            })?;
+            let mut kernel_params: Vec<*mut c_void> = Vec::with_capacity(device_ptrs.len() + 1);
+            for p in device_ptrs.iter_mut() {
+                kernel_params.push(p as *mut CUdeviceptr as *mut c_void);
+            }
+            kernel_params.push(&mut chunk_len_u32 as *mut u32 as *mut c_void);
+
+            let raw_stream = streams[slot].raw();
+            let grid_x = chunk_len_u32.div_ceil(256).max(1);
+            unsafe {
+                crate::cuda::cuda_sys::check(crate::cuda::cuda_sys::cuLaunchKernel(
+                    function.raw(),
+                    grid_x,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    raw_stream,
+                    kernel_params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ))?;
+            }
+            crate::metrics::metrics().inc(crate::metrics::Counter::GpuLaunchesTotal);
+
+            for (j, col) in slot_cols[slot].iter().enumerate() {
+                col.mark_launch_stream(raw_stream);
+                let src = col.device_ptr();
+                match &mut pinned[j] {
+                    PinnedCol::I32(p) => {
+                        p.mark_stream_use(raw_stream);
+                        unsafe {
+                            crate::cuda::cuda_sys::memcpy_d2h_async(
+                                p.as_mut_ptr().add(chunk_start),
+                                src,
+                                chunk_len,
+                                raw_stream,
+                            )?;
+                        }
+                    }
+                    PinnedCol::I64(p) => {
+                        p.mark_stream_use(raw_stream);
+                        unsafe {
+                            crate::cuda::cuda_sys::memcpy_d2h_async(
+                                p.as_mut_ptr().add(chunk_start),
+                                src,
+                                chunk_len,
+                                raw_stream,
+                            )?;
+                        }
+                    }
+                    PinnedCol::F32(p) => {
+                        p.mark_stream_use(raw_stream);
+                        unsafe {
+                            crate::cuda::cuda_sys::memcpy_d2h_async(
+                                p.as_mut_ptr().add(chunk_start),
+                                src,
+                                chunk_len,
+                                raw_stream,
+                            )?;
+                        }
+                    }
+                    PinnedCol::F64(p) => {
+                        p.mark_stream_use(raw_stream);
+                        unsafe {
+                            crate::cuda::cuda_sys::memcpy_d2h_async(
+                                p.as_mut_ptr().add(chunk_start),
+                                src,
+                                chunk_len,
+                                raw_stream,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        streams[0].synchronize()?;
+        streams[1].synchronize()?;
+
+        let mut out = Vec::with_capacity(pinned.len());
+        for p in pinned {
+            let arr: ArrayRef = match p {
+                PinnedCol::I32(b) => {
+                    check_len(b.len(), n_rows)?;
+                    Arc::new(Int32Array::new(b.into_arrow_scalar_buffer(), None))
+                }
+                PinnedCol::I64(b) => {
+                    check_len(b.len(), n_rows)?;
+                    Arc::new(Int64Array::new(b.into_arrow_scalar_buffer(), None))
+                }
+                PinnedCol::F32(b) => {
+                    check_len(b.len(), n_rows)?;
+                    Arc::new(Float32Array::new(b.into_arrow_scalar_buffer(), None))
+                }
+                PinnedCol::F64(b) => {
+                    check_len(b.len(), n_rows)?;
+                    Arc::new(Float64Array::new(b.into_arrow_scalar_buffer(), None))
+                }
+            };
+            out.push(arr);
+        }
+        Ok(Some(out))
+    }
 }
 
 /// Tiny invariant check used by the pinned-download path: every
@@ -378,26 +613,22 @@ fn decimal128_from_interleaved(
     scale: i8,
     ctx: &str,
 ) -> BoltResult<Decimal128Array> {
-    let mut out: Vec<Option<i128>> = Vec::with_capacity(n_rows);
+    let mut vals: Vec<i128> = Vec::with_capacity(n_rows);
     for row in 0..n_rows {
         let lo = host[2 * row];
         let hi = host[2 * row + 1];
-        let bits = (lo as u128) | ((hi as u128) << 64);
-        // lsb-first packed bitmap: bit `row % 8` of byte `row / 8`. Absent
-        // mask ⇒ all rows valid.
-        let is_valid = match mask_bits {
-            None => true,
-            Some(b) => {
-                let byte = b.get(row / 8).copied().unwrap_or(0);
-                (byte >> (row % 8)) & 1 == 1
-            }
-        };
-        out.push(if is_valid { Some(bits as i128) } else { None });
+        vals.push(((lo as u128) | ((hi as u128) << 64)) as i128);
     }
-    // `FromIterator<Option<i128>>` builds the array with the correct null
-    // bitmap; `with_precision_and_scale` reattaches the plan dtype.
-    out.into_iter()
-        .collect::<Decimal128Array>()
+    let nulls = mask_bits.and_then(|b| {
+        let mut nb = arrow_buffer::NullBufferBuilder::new(n_rows);
+        for row in 0..n_rows {
+            // lsb-first packed bitmap: bit `row % 8` of byte `row / 8`.
+            let byte = b.get(row / 8).copied().unwrap_or(0);
+            nb.append((byte >> (row % 8)) & 1 == 1);
+        }
+        nb.finish()
+    });
+    Decimal128Array::new(vals.into(), nulls)
         .with_precision_and_scale(precision, scale)
         .map_err(|e| {
             BoltError::Type(format!(
@@ -432,22 +663,11 @@ struct StagedDownload<T: bytemuck::Pod> {
 
 impl<T: bytemuck::Pod> StagedDownload<T> {
     /// Enqueue an async D2H from `v` into a fresh pinned host buffer on
-    /// `stream`. The caller MUST synchronize `stream` before calling
-    /// [`into_vec`] / borrowing the pinned slice.
+    /// `stream`. The caller MUST synchronize `stream` before borrowing the
+    /// pinned slice.
     fn from_gpu(v: &GpuVec<T>, stream: crate::cuda::CUstream) -> BoltResult<Self> {
         let pinned = v.to_pinned_async(stream)?;
         Ok(Self { pinned })
-    }
-
-    /// Consume the staged download and produce a regular host `Vec<T>`.
-    ///
-    /// Assumes the caller has synchronized the stream — there is no way
-    /// to detect "not yet synchronized" without an event, which we skip
-    /// in Stage 3. Calling this before sync produces uninitialised
-    /// bytes (defined behaviour for `T: Pod` but functionally
-    /// incorrect).
-    fn into_vec(self) -> Vec<T> {
-        self.pinned.as_slice().to_vec()
     }
 }
 
