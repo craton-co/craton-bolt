@@ -5079,6 +5079,79 @@ impl Engine {
         let gpu_table: &crate::exec::gpu_table::GpuTable = &gpu_table_ref;
         let n_rows = gpu_table.n_rows;
 
+        // Fast path for pure passthrough projections when a host `QueryHandle`
+        // is requested:
+        // 1) If the table is backed by host `tables`/`streaming_sources`,
+        //    serve via zero-copy Arrow `ArrayRef` clones (no GPU alloc, no
+        //    kernel launch, no D2H).
+        // 2) Otherwise (device-only overlay), skip `alloc_zeros` + copy kernel
+        //    and DMA directly from the input device buffers via pinned host
+        //    staging.
+        if !device {
+            if let Some(out_src) = passthrough_output_sources(kernel) {
+                let can_serve_from_host = !self.device_overlays.borrow().contains_key(table)
+                    && (self.tables.contains_key(table)
+                        || self.streaming_sources.borrow().contains_key(table))
+                    && out_src.iter().all(|&in_idx| {
+                        kernel.inputs.get(in_idx).is_some_and(|io| {
+                            !io.name.starts_with("__idx_") && !io.name.starts_with("__rank_")
+                        })
+                    });
+                if can_serve_from_host {
+                    drop(gpu_table_ref);
+                    return Ok(ProjectionOutput::Host(
+                        self.execute_projection_passthrough_host(
+                            table,
+                            kernel,
+                            output_schema,
+                            &out_src,
+                        )?,
+                    ));
+                }
+
+                let mut src_cols = Vec::with_capacity(kernel.outputs.len());
+                let mut ok = true;
+                for (out_idx, out_io) in kernel.outputs.iter().enumerate() {
+                    let Some(in_io) = kernel.inputs.get(out_src[out_idx]) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(col) = gpu_table.column(&in_io.name) else {
+                        ok = false;
+                        break;
+                    };
+                    if col.dtype != in_io.dtype {
+                        ok = false;
+                        break;
+                    }
+                    src_cols.push((&col.data, out_io.dtype));
+                }
+                if ok {
+                    let stream = CudaStream::null_or_default();
+                    if let Some(arrays) =
+                        DeviceCol::download_passthrough_pinned(&src_cols, n_rows, &stream)?
+                    {
+                        let materialize_start = Instant::now();
+                        let arrow_schema = plan_schema_to_arrow_schema(output_schema)?;
+                        let arrays = crate::exec::engine_support::restore_temporal_types(
+                            arrays,
+                            &arrow_schema,
+                        )?;
+                        let batch_out = RecordBatch::try_new(arrow_schema, arrays).map_err(|e| {
+                            BoltError::Other(format!("failed to build output RecordBatch: {e}"))
+                        })?;
+                        crate::metrics::metrics().observe_duration(
+                            crate::metrics::Phase::Materialize,
+                            materialize_start.elapsed(),
+                        );
+                        return Ok(ProjectionOutput::Host(QueryHandle::from_record_batch(
+                            batch_out,
+                        )));
+                    }
+                }
+            }
+        }
+
         // 1. Resolve input device pointers in place — every column already
         //    lives on the GPU. No host bounce, no per-query upload.
         //
@@ -5658,7 +5731,18 @@ impl Engine {
         // passthrough (predicate present, or a compute/cast/select op), so we
         // re-raise the decline rather than risk a wrong host result.
         let out_src = passthrough_output_sources(kernel).ok_or_else(reraise)?;
+        self.execute_projection_passthrough_host(table, kernel, output_schema, &out_src)
+    }
 
+    /// Serve a pure identity-passthrough projection directly from the host
+    /// table via zero-copy `ArrayRef` clones.
+    fn execute_projection_passthrough_host(
+        &self,
+        table: &str,
+        kernel: &KernelSpec,
+        output_schema: &Schema,
+        out_src: &[usize],
+    ) -> BoltResult<QueryHandle> {
         // Pull the source rows from the host-materialised table and pick the
         // mapped input column for each output, casting to the declared output
         // arrow dtype (an identity/no-op cast for a true passthrough, but it
@@ -5670,7 +5754,11 @@ impl Engine {
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(kernel.outputs.len());
         for (out_idx, out_io) in kernel.outputs.iter().enumerate() {
             let in_idx = out_src[out_idx];
-            let in_io = kernel.inputs.get(in_idx).ok_or_else(reraise)?;
+            let in_io = kernel.inputs.get(in_idx).ok_or_else(|| {
+                BoltError::Plan(format!(
+                    "passthrough projection: input ordinal {in_idx} out of bounds for table '{table}'"
+                ))
+            })?;
             let col_pos = src_schema.index_of(&in_io.name).map_err(|_| {
                 BoltError::Plan(format!(
                     "host projection fallback: input column '{}' not found in \
@@ -6680,6 +6768,100 @@ mod tests {
         );
         let out = h.record_batch();
         assert_eq!(out.num_rows(), 4);
+    }
+
+    #[test]
+    #[ignore = "gpu:projection"]
+    fn passthrough_projection_preserves_values_aliases_and_zero_copy() {
+        let mut engine = Engine::new().expect("ctx");
+        let batch = three_col_batch(10, 5);
+        let src_a_ptr = batch.column(0).to_data().buffers()[0].as_ptr();
+        engine.register_table("t", batch).expect("install");
+
+        let h1 = engine.sql("SELECT a FROM t").expect("single col");
+        let b1 = h1.record_batch();
+        assert_eq!(b1.num_rows(), 5);
+        assert_eq!(
+            b1.column(0).to_data().buffers()[0].as_ptr(),
+            src_a_ptr,
+            "host-backed passthrough should reuse the source column buffer zero-copy"
+        );
+
+        let h2 = engine
+            .sql("SELECT a AS x, a AS y, b FROM t")
+            .expect("aliased + dup col");
+        let b2 = h2.record_batch();
+        assert_eq!(b2.num_columns(), 3);
+        assert_eq!(b2.schema().field(0).name(), "x");
+        assert_eq!(b2.schema().field(1).name(), "y");
+        let x = b2
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int32Array>()
+            .unwrap();
+        let y = b2
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Int32Array>()
+            .unwrap();
+        assert_eq!(x.values(), &[10, 11, 12, 13, 14]);
+        assert_eq!(y.values(), &[10, 11, 12, 13, 14]);
+    }
+
+    #[test]
+    #[ignore = "gpu:projection"]
+    fn passthrough_projection_gpu_only_overlay_d2h() {
+        let engine = Engine::new().expect("ctx");
+        let gpu_vec = crate::cuda::GpuVec::<f64>::from_slice(&[1.5, 2.5, 3.5]).expect("upload");
+        let col = crate::exec::gpu_table::GpuColumn {
+            name: "price".to_string(),
+            dtype: DataType::Float64,
+            data: crate::exec::gpu_table::GpuColumnData::F64 {
+                values: gpu_vec,
+                validity: None,
+            },
+            host_revision: 0,
+        };
+        let gt = crate::exec::gpu_table::GpuTable {
+            columns: vec![col],
+            n_rows: 3,
+            last_uploaded_revision: 0,
+        };
+        let schema = Schema::new(vec![Field::new("price", DataType::Float64, false)]);
+        let kernel = spec_with(
+            vec![col_io("price", DataType::Float64)],
+            vec![col_io("price", DataType::Float64)],
+            vec![
+                crate::plan::physical_plan::Op::LoadColumn {
+                    dst: crate::plan::physical_plan::Reg(0),
+                    col_idx: 0,
+                    dtype: DataType::Float64,
+                },
+                crate::plan::physical_plan::Op::Store {
+                    src: crate::plan::physical_plan::Reg(0),
+                    col_idx: 0,
+                    dtype: DataType::Float64,
+                },
+            ],
+        );
+        engine
+            .gpu_tables
+            .borrow_mut()
+            .insert("dev_only".to_string(), Some(gt));
+        engine
+            .device_overlays
+            .borrow_mut()
+            .insert("dev_only".to_string(), schema.clone());
+        let h = engine
+            .execute_projection("dev_only", &kernel, &schema)
+            .expect("gpu-only passthrough");
+        let arr = h
+            .record_batch()
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        assert_eq!(arr.values(), &[1.5, 2.5, 3.5]);
     }
 
     /// Verify that a bare projection still returns the right rows after the

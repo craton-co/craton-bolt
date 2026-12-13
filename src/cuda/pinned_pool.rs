@@ -25,7 +25,9 @@ use crate::cuda::cuda_sys;
 use crate::error::BoltResult;
 
 const MIN_CLASS_BYTES: usize = 4096;
-const DEFAULT_MAX_POOL_BYTES: usize = 256 * 1024 * 1024;
+const LINEAR_STEP_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+const LINEAR_STEP_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_POOL_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_PER_CLASS_PER_CTX: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,9 +74,12 @@ pub(crate) fn size_class_for(byte_len: usize) -> Option<usize> {
     if byte_len == 0 {
         return Some(0);
     }
-    byte_len
-        .checked_next_power_of_two()
-        .map(|p| p.max(MIN_CLASS_BYTES))
+    if byte_len <= LINEAR_STEP_THRESHOLD_BYTES {
+        return byte_len
+            .checked_next_power_of_two()
+            .map(|p| p.max(MIN_CLASS_BYTES));
+    }
+    byte_len.checked_next_multiple_of(LINEAR_STEP_BYTES)
 }
 
 fn take_matching(state: &mut PinnedPoolState, ctx: usize, size_class: usize) -> Option<usize> {
@@ -230,6 +235,12 @@ mod tests {
         assert_eq!(size_class_for(4096), Some(4096));
         assert_eq!(size_class_for(4097), Some(8192));
         assert_eq!(size_class_for(16 * 1024 * 1024), Some(16 * 1024 * 1024));
+        // Above 16 MiB, step linearly in 16 MiB increments so 400 MB (50M f64)
+        // rounds to 384 MiB (24 * 16 MiB) instead of 512 MiB and stays pooled.
+        assert_eq!(
+            size_class_for(400_000_000),
+            Some(24 * 16 * 1024 * 1024)
+        );
     }
 
     #[test]
