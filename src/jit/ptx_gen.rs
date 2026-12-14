@@ -1184,6 +1184,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
         &[],
         &idx,
         &store_sources,
+        &[],
     )?;
 
     if let Some(pred_reg) = spec.predicate {
@@ -1204,6 +1205,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
         &[],
         &idx,
         &store_sources,
+        &[],
     )?;
 
     emit_fmt!(b, "add.u64 {}, {}, 1;", surv_acc, surv_acc)?;
@@ -2825,7 +2827,7 @@ fn emit_fused_slot_accumulators(
                 emit_fmt!(b, "add.s64 {}, {}, {};", addr, acc_ptr, off4)?;
                 emit_fmt!(b, "mov.b32 {}, {};", new_bits, acc_f)?;
                 emit_fmt!(b, "testp.notanumber.f32 {}, {};", cand_nan, acc_f)?;
-                b.emit_label(&format!("FCAS_LOOP_{i}"))?;
+                b.emit_label(&format!("FCAS_LOOP{label_suffix}_{i}"))?;
                 emit_fmt!(b, "ld.global.b32 {}, [{}];", old_bits, addr)?;
                 emit_fmt!(b, "mov.b32 {}, {};", old_f, old_bits)?;
                 emit_fmt!(b, "testp.notanumber.f32 {}, {};", slot_nan, old_f)?;
@@ -2839,7 +2841,7 @@ fn emit_fused_slot_accumulators(
                 emit_fmt!(b, "and.pred {}, !{}, !{};", p_both_ok, cand_nan, slot_nan)?;
                 emit_fmt!(b, "and.pred {}, {}, {};", p_ord, p_ord, p_both_ok)?;
                 emit_fmt!(b, "or.pred {}, {}, {};", p_replace, p_nan_win, p_ord)?;
-                emit_fmt!(b, "@!{} bra FCAS_DONE_{};", p_replace, i)?;
+                emit_fmt!(b, "@!{} bra FCAS_DONE{}_{};", p_replace, label_suffix, i)?;
                 emit_fmt!(
                     b,
                     "atom.global.cas.b32 {}, [{}], {}, {};",
@@ -2849,8 +2851,8 @@ fn emit_fused_slot_accumulators(
                     new_bits
                 )?;
                 emit_fmt!(b, "setp.eq.b32 {}, {}, {};", p_won, actual, old_bits)?;
-                emit_fmt!(b, "@!{} bra FCAS_LOOP_{};", p_won, i)?;
-                b.emit_label(&format!("FCAS_DONE_{i}"))?;
+                emit_fmt!(b, "@!{} bra FCAS_LOOP{}_{};", p_won, label_suffix, i)?;
+                b.emit_label(&format!("FCAS_DONE{label_suffix}_{i}"))?;
             }
             WarpAcc::F64MinMax { acc_fd, op, .. } => {
                 let addr = b.alloc.alloc("rd");
@@ -2868,7 +2870,7 @@ fn emit_fused_slot_accumulators(
                 emit_fmt!(b, "add.s64 {}, {}, {};", addr, acc_ptr, off8)?;
                 emit_fmt!(b, "mov.b64 {}, {};", new_bits, acc_fd)?;
                 emit_fmt!(b, "testp.notanumber.f64 {}, {};", cand_nan, acc_fd)?;
-                b.emit_label(&format!("FCAS_LOOP_{i}"))?;
+                b.emit_label(&format!("FCAS_LOOP{label_suffix}_{i}"))?;
                 emit_fmt!(b, "ld.global.b64 {}, [{}];", old_bits, addr)?;
                 emit_fmt!(b, "mov.b64 {}, {};", old_f, old_bits)?;
                 emit_fmt!(b, "testp.notanumber.f64 {}, {};", slot_nan, old_f)?;
@@ -2882,7 +2884,7 @@ fn emit_fused_slot_accumulators(
                 emit_fmt!(b, "and.pred {}, !{}, !{};", p_both_ok, cand_nan, slot_nan)?;
                 emit_fmt!(b, "and.pred {}, {}, {};", p_ord, p_ord, p_both_ok)?;
                 emit_fmt!(b, "or.pred {}, {}, {};", p_replace, p_nan_win, p_ord)?;
-                emit_fmt!(b, "@!{} bra FCAS_DONE_{};", p_replace, i)?;
+                emit_fmt!(b, "@!{} bra FCAS_DONE{}_{};", p_replace, label_suffix, i)?;
                 emit_fmt!(
                     b,
                     "atom.global.cas.b64 {}, [{}], {}, {};",
@@ -2892,8 +2894,8 @@ fn emit_fused_slot_accumulators(
                     new_bits
                 )?;
                 emit_fmt!(b, "setp.eq.b64 {}, {}, {};", p_won, actual, old_bits)?;
-                emit_fmt!(b, "@!{} bra FCAS_LOOP_{};", p_won, i)?;
-                b.emit_label(&format!("FCAS_DONE_{i}"))?;
+                emit_fmt!(b, "@!{} bra FCAS_LOOP{}_{};", p_won, label_suffix, i)?;
+                b.emit_label(&format!("FCAS_DONE{label_suffix}_{i}"))?;
             }
             WarpAcc::I128Add { acc_lo, acc_hi, .. } => {
                 let off16 = b.alloc.alloc("rd");
@@ -2909,7 +2911,7 @@ fn emit_fused_slot_accumulators(
                 emit_fmt!(b, "add.cc.u64 {}, {}, {};", tmp, old_lo, acc_lo)?;
                 emit_fmt!(b, "addc.u64 {}, {}, 0;", hi_d, acc_hi)?;
                 emit_fmt!(b, "setp.eq.u64 {}, {}, 0;", p_z, hi_d)?;
-                emit_fmt!(b, "@{} bra ISUM_DONE_{};", p_z, i)?;
+                emit_fmt!(b, "@{} bra ISUM_DONE{}_{};", p_z, label_suffix, i)?;
                 emit_fmt!(
                     b,
                     "atom.global.add.u64 {}, [{}+8], {};",
@@ -2917,7 +2919,7 @@ fn emit_fused_slot_accumulators(
                     addr,
                     hi_d
                 )?;
-                b.emit_label(&format!("ISUM_DONE_{i}"))?;
+                b.emit_label(&format!("ISUM_DONE{label_suffix}_{i}"))?;
             }
             WarpAcc::I192Add {
                 acc_lo,
@@ -2952,7 +2954,7 @@ fn emit_fused_slot_accumulators(
                 emit_fmt!(b, "add.cc.u64 {}, {}, {};", tmp1, old_mid, mid_d)?;
                 emit_fmt!(b, "addc.u64 {}, {}, 0;", hi_d, hi_c1)?;
                 emit_fmt!(b, "setp.eq.u64 {}, {}, 0;", p_z, hi_d)?;
-                emit_fmt!(b, "@{} bra DSUM_DONE_{};", p_z, i)?;
+                emit_fmt!(b, "@{} bra DSUM_DONE{}_{};", p_z, label_suffix, i)?;
                 emit_fmt!(
                     b,
                     "atom.global.add.u64 {}, [{}+16], {};",
@@ -2960,7 +2962,7 @@ fn emit_fused_slot_accumulators(
                     addr,
                     hi_d
                 )?;
-                b.emit_label(&format!("DSUM_DONE_{i}"))?;
+                b.emit_label(&format!("DSUM_DONE{label_suffix}_{i}"))?;
             }
             WarpAcc::I128MinMax {
                 acc_lo, acc_hi, op, ..
@@ -2995,24 +2997,24 @@ fn emit_fused_slot_accumulators(
                 emit_fmt!(b, "mul.wide.u32 {}, {}, 24;", off24, slot)?;
                 emit_fmt!(b, "add.s64 {}, {}, {};", addr, acc_ptr, off24)?;
                 emit_fmt!(b, "mov.u32 {}, 0;", attempt)?;
-                b.emit_label(&format!("DMM_LOOP_{i}"))?;
+                b.emit_label(&format!("DMM_LOOP{label_suffix}_{i}"))?;
                 emit_fmt!(b, "ld.global.cg.u32 {}, [{}+16];", s1, addr)?;
                 emit_fmt!(b, "and.b32 {}, {}, 1;", odd, s1)?;
                 emit_fmt!(b, "setp.ne.u32 {}, {}, 0;", p_odd, odd)?;
-                emit_fmt!(b, "@{} bra DMM_WAIT_{};", p_odd, i)?;
+                emit_fmt!(b, "@{} bra DMM_WAIT{}_{};", p_odd, label_suffix, i)?;
                 emit_fmt!(b, "membar.gl;")?;
                 emit_fmt!(b, "ld.global.cg.u64 {}, [{}];", cur_lo, addr)?;
                 emit_fmt!(b, "ld.global.cg.u64 {}, [{}+8];", cur_hi, addr)?;
                 emit_fmt!(b, "membar.gl;")?;
                 emit_fmt!(b, "ld.global.cg.u32 {}, [{}+16];", s2, addr)?;
                 emit_fmt!(b, "setp.ne.u32 {}, {}, {};", p_chg, s2, s1)?;
-                emit_fmt!(b, "@{} bra DMM_WAIT_{};", p_chg, i)?;
+                emit_fmt!(b, "@{} bra DMM_WAIT{}_{};", p_chg, label_suffix, i)?;
                 emit_fmt!(b, "{} {}, {}, {};", hi_cmp, p_hi, acc_hi, cur_hi)?;
                 emit_fmt!(b, "setp.eq.s64 {}, {}, {};", p_eq, acc_hi, cur_hi)?;
                 emit_fmt!(b, "{} {}, {}, {};", lo_cmp, p_lo, acc_lo, cur_lo)?;
                 emit_fmt!(b, "and.pred {}, {}, {};", p_eq, p_eq, p_lo)?;
                 emit_fmt!(b, "or.pred {}, {}, {};", p_hi, p_hi, p_eq)?;
-                emit_fmt!(b, "@!{} bra DMM_DONE_{};", p_hi, i)?;
+                emit_fmt!(b, "@!{} bra DMM_DONE{}_{};", p_hi, label_suffix, i)?;
                 emit_fmt!(b, "add.u32 {}, {}, 1;", s_lock, s1)?;
                 emit_fmt!(
                     b,
@@ -3023,15 +3025,15 @@ fn emit_fused_slot_accumulators(
                     s_lock
                 )?;
                 emit_fmt!(b, "setp.eq.u32 {}, {}, {};", p_acq, prev_s, s1)?;
-                emit_fmt!(b, "@{} bra DMM_LOCKED_{};", p_acq, i)?;
-                b.emit_label(&format!("DMM_WAIT_{i}"))?;
+                emit_fmt!(b, "@{} bra DMM_LOCKED{}_{};", p_acq, label_suffix, i)?;
+                b.emit_label(&format!("DMM_WAIT{label_suffix}_{i}"))?;
                 emit_fmt!(b, "add.u32 {}, {}, 1;", attempt, attempt)?;
                 emit_fmt!(b, "setp.gt.u32 {}, {}, 1048576;", p_bail, attempt)?;
                 emit_fmt!(b, "@{} bra {};", p_bail, bail_label)?;
                 emit_fmt!(b, "mov.u32 {}, 32;", ns_reg)?;
                 emit_fmt!(b, "nanosleep.u32 {};", ns_reg)?;
-                emit_fmt!(b, "bra DMM_LOOP_{};", i)?;
-                b.emit_label(&format!("DMM_LOCKED_{i}"))?;
+                emit_fmt!(b, "bra DMM_LOOP{}_{};", label_suffix, i)?;
+                b.emit_label(&format!("DMM_LOCKED{label_suffix}_{i}"))?;
                 emit_fmt!(b, "membar.gl;")?;
                 emit_fmt!(b, "ld.global.cg.u64 {}, [{}];", cur_lo, addr)?;
                 emit_fmt!(b, "ld.global.cg.u64 {}, [{}+8];", cur_hi, addr)?;
@@ -3053,7 +3055,7 @@ fn emit_fused_slot_accumulators(
                     addr,
                     s_next
                 )?;
-                b.emit_label(&format!("DMM_DONE_{i}"))?;
+                b.emit_label(&format!("DMM_DONE{label_suffix}_{i}"))?;
             }
         }
         if warp_vcnts[i].is_some() {
@@ -3304,6 +3306,7 @@ pub(crate) fn compile_fused_groupby_kernel_encoded(
         &[],
         &tid,
         &store_sources,
+        &[],
     )?;
 
     if let Some(pred_reg) = spec.predicate {
@@ -3324,6 +3327,7 @@ pub(crate) fn compile_fused_groupby_kernel_encoded(
         &[],
         &tid,
         &store_sources,
+        &[],
     )?;
 
     let encode_key_u64 = |b: &mut PtxBuilder, gk: FusedGroupKey| -> BoltResult<String> {
@@ -3929,44 +3933,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         "DONE"
     };
 
-    b.emit_label("ROW_LOOP")?;
-    emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_oob, tid, n_rows)?;
-    emit_fmt!(b, "@{} bra {};", p_oob, loop_exit_label)?;
-
     let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
-    emit_ops_with_fma(
-        &mut b,
-        &pred_ops,
-        &spec.inputs,
-        &input_ptrs,
-        &[],
-        &input_validity_ptrs,
-        input_encodings,
-        &input_dict_ptrs,
-        &dict_shmem_regs,
-        &tid,
-        &store_sources,
-    )?;
-
-    if let Some(pred_reg) = spec.predicate {
-        let p_skip = b.alloc.alloc("p");
-        emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_skip, b.alloc.get(pred_reg)?)?;
-        emit_fmt!(b, "@{} bra ROW_NEXT;", p_skip)?;
-    }
-
-    emit_ops_with_fma(
-        &mut b,
-        &post_ops,
-        &spec.inputs,
-        &input_ptrs,
-        &[],
-        &input_validity_ptrs,
-        input_encodings,
-        &input_dict_ptrs,
-        &dict_shmem_regs,
-        &tid,
-        &store_sources,
-    )?;
 
     let emit_idx = |b: &mut PtxBuilder, gk: FusedGroupKey, min_rl: &str| -> BoltResult<String> {
         let src_reg = match store_sources.get(gk.out_col).and_then(|o| *o) {
@@ -4008,163 +3975,385 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         Ok(idx)
     };
 
-    let idx0 = emit_idx(&mut b, keys[0], &min0_rl)?;
-    let slot = if let Some((min1_rl, span1_r)) = &min1_span1 {
-        let idx1 = emit_idx(&mut b, keys[1], min1_rl)?;
-        let s = b.alloc.alloc("r");
-        emit_fmt!(b, "mad.lo.u32 {}, {}, {}, {};", s, idx0, span1_r, idx1)?;
-        s
-    } else {
-        idx0
-    };
-
-    if let Some((s_slots, ref spres, ref scnt, ref saccs, ref warp_id)) = shmem_ptrs {
-        let so1 = b.alloc.alloc("rd");
-        let so4 = b.alloc.alloc("rd");
-        let so8 = b.alloc.alloc("rd");
-        let spa = b.alloc.alloc("rd");
-        emit_fmt!(b, "cvt.u64.u32 {}, {};", so1, slot)?;
-        emit_fmt!(b, "add.u64 {}, {}, {};", spa, spres, so1)?;
-        emit_fmt!(b, "st.shared.u8 [{}], 1;", spa)?;
-        let wslot = if let Some(wid) = warp_id {
-            let ws = b.alloc.alloc("r");
-            emit_fmt!(b, "mad.lo.u32 {}, {}, {}, {};", ws, wid, s_slots, slot)?;
-            ws
+    let emit_slot_update =
+        |b: &mut PtxBuilder, row_tid: &str, label_prefix: &str| -> BoltResult<()> {
+        let idx0 = emit_idx(b, keys[0], &min0_rl)?;
+        let slot = if let Some((min1_rl, span1_r)) = &min1_span1 {
+            let idx1 = emit_idx(b, keys[1], min1_rl)?;
+            let s = b.alloc.alloc("r");
+            emit_fmt!(b, "mad.lo.u32 {}, {}, {}, {};", s, idx0, span1_r, idx1)?;
+            s
         } else {
-            slot.clone()
+            idx0
         };
-        emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", so4, wslot)?;
-        emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", so8, wslot)?;
-        if let Some(sc) = scnt {
-            let ca = b.alloc.alloc("rd");
-            let ign = b.alloc.alloc("r");
-            emit_fmt!(b, "add.u64 {}, {}, {};", ca, sc, so4)?;
-            emit_fmt!(b, "atom.shared.add.u32 {}, [{}], 1;", ign, ca)?;
-        }
-        for (i, agg) in aggs.iter().enumerate() {
-            let Some(sa) = saccs[i].as_ref() else {
-                continue;
+
+        if let Some((s_slots, ref spres, ref scnt, ref saccs, ref warp_id)) = shmem_ptrs {
+            let so1 = b.alloc.alloc("rd");
+            let so4 = b.alloc.alloc("rd");
+            let so8 = b.alloc.alloc("rd");
+            let spa = b.alloc.alloc("rd");
+            emit_fmt!(b, "cvt.u64.u32 {}, {};", so1, slot)?;
+            emit_fmt!(b, "add.u64 {}, {}, {};", spa, spres, so1)?;
+            emit_fmt!(b, "st.shared.u8 [{}], 1;", spa)?;
+            let wslot = if let Some(wid) = warp_id {
+                let ws = b.alloc.alloc("r");
+                emit_fmt!(b, "mad.lo.u32 {}, {}, {}, {};", ws, wid, s_slots, slot)?;
+                ws
+            } else {
+                slot.clone()
             };
-            let out_col = match *agg {
-                FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => continue,
-                FusedGroupAgg::Reduce { out_col, .. } | FusedGroupAgg::Avg { out_col, .. } => {
-                    out_col
-                }
-            };
-            let (src_reg, src_dtype) = match store_sources.get(out_col).and_then(|o| *o) {
-                Some(StoredSource::Single(r, dt)) => (r, dt),
-                _ => {
-                    return Err(BoltError::Other(format!(
-                        "direct_groupby shmem: missing scalar Store for agg col {out_col}"
-                    )));
-                }
-            };
-            let src_phys = b.alloc.get(src_reg)?.to_string();
-            let aa = b.alloc.alloc("rd");
-            match *agg {
-                FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => {}
-                FusedGroupAgg::Avg { in_dtype, .. } => {
-                    let f64_val = b.alloc.alloc("fd");
-                    match in_dtype {
-                        DataType::Int32 | DataType::Bool | DataType::Date32 => {
-                            emit_fmt!(b, "cvt.rn.f64.s32 {}, {};", f64_val, src_phys)?;
+            emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", so4, wslot)?;
+            emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", so8, wslot)?;
+            if let Some(sc) = scnt {
+                let ca = b.alloc.alloc("rd");
+                let ign = b.alloc.alloc("r");
+                emit_fmt!(b, "add.u64 {}, {}, {};", ca, sc, so4)?;
+                emit_fmt!(b, "atom.shared.add.u32 {}, [{}], 1;", ign, ca)?;
+            }
+            for (i, agg) in aggs.iter().enumerate() {
+                let Some(sa) = saccs[i].as_ref() else {
+                    continue;
+                };
+                let out_col = match *agg {
+                    FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => continue,
+                    FusedGroupAgg::Reduce { out_col, .. } | FusedGroupAgg::Avg { out_col, .. } => {
+                        out_col
+                    }
+                };
+                let (src_reg, src_dtype) = match store_sources.get(out_col).and_then(|o| *o) {
+                    Some(StoredSource::Single(r, dt)) => (r, dt),
+                    _ => {
+                        return Err(BoltError::Other(format!(
+                            "direct_groupby shmem: missing scalar Store for agg col {out_col}"
+                        )));
+                    }
+                };
+                let src_phys = b.alloc.get(src_reg)?.to_string();
+                let aa = b.alloc.alloc("rd");
+                match *agg {
+                    FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => {}
+                    FusedGroupAgg::Avg { in_dtype, .. } => {
+                        let f64_val = b.alloc.alloc("fd");
+                        match in_dtype {
+                            DataType::Int32 | DataType::Bool | DataType::Date32 => {
+                                emit_fmt!(b, "cvt.rn.f64.s32 {}, {};", f64_val, src_phys)?;
+                            }
+                            DataType::Int64 => {
+                                emit_fmt!(b, "cvt.rn.f64.s64 {}, {};", f64_val, src_phys)?;
+                            }
+                            DataType::Float32 => {
+                                emit_fmt!(b, "cvt.f64.f32 {}, {};", f64_val, src_phys)?;
+                            }
+                            DataType::Float64 => {
+                                emit_fmt!(b, "mov.f64 {}, {};", f64_val, src_phys)?;
+                            }
+                            _ => unreachable!(),
                         }
-                        DataType::Int64 => {
-                            emit_fmt!(b, "cvt.rn.f64.s64 {}, {};", f64_val, src_phys)?;
+                        let ign = b.alloc.alloc("fd");
+                        emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
+                        emit_fmt!(b, "atom.shared.add.f64 {}, [{}], {};", ign, aa, f64_val)?;
+                    }
+                    FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
+                        (ReduceOp::Sum, DataType::Int32 | DataType::Int64) => {
+                            let lo32 = b.alloc.alloc("r");
+                            let hi32 = b.alloc.alloc("r");
+                            if in_dtype == DataType::Int32 && src_dtype != DataType::Int64 {
+                                emit_fmt!(b, "mov.u32 {}, {};", lo32, src_phys)?;
+                                emit_fmt!(b, "shr.s32 {}, {}, 31;", hi32, src_phys)?;
+                            } else {
+                                let tmp_hi = b.alloc.alloc("rl");
+                                emit_fmt!(b, "cvt.u32.u64 {}, {};", lo32, src_phys)?;
+                                emit_fmt!(b, "shr.s64 {}, {}, 32;", tmp_hi, src_phys)?;
+                                emit_fmt!(b, "cvt.s32.s64 {}, {};", hi32, tmp_hi)?;
+                            }
+                            let n_warps = if warp_id.is_some() { NUM_WARPS } else { 1 };
+                            let acc_slots_bytes = s_slots * n_warps * 4;
+                            let old_lo = b.alloc.alloc("r");
+                            let new_lo = b.alloc.alloc("r");
+                            let p_carry = b.alloc.alloc("p");
+                            let carry = b.alloc.alloc("r");
+                            let hi_add = b.alloc.alloc("r");
+                            let p_nohi = b.alloc.alloc("p");
+                            let aa_hi = b.alloc.alloc("rd");
+                            let ign = b.alloc.alloc("r");
+                            emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so4)?;
+                            emit_fmt!(b, "atom.shared.add.u32 {}, [{}], {};", old_lo, aa, lo32)?;
+                            emit_fmt!(b, "add.u32 {}, {}, {};", new_lo, old_lo, lo32)?;
+                            emit_fmt!(b, "setp.lt.u32 {}, {}, {};", p_carry, new_lo, old_lo)?;
+                            emit_fmt!(b, "selp.u32 {}, 1, 0, {};", carry, p_carry)?;
+                            emit_fmt!(b, "add.s32 {}, {}, {};", hi_add, hi32, carry)?;
+                            emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_nohi, hi_add)?;
+                            emit_fmt!(
+                                b,
+                                "@!{} add.u64 {}, {}, {};",
+                                p_nohi,
+                                aa_hi,
+                                aa,
+                                acc_slots_bytes
+                            )?;
+                            emit_fmt!(
+                                b,
+                                "@!{} atom.shared.add.u32 {}, [{}], {};",
+                                p_nohi,
+                                ign,
+                                aa_hi,
+                                hi_add
+                            )?;
                         }
-                        DataType::Float32 => {
-                            emit_fmt!(b, "cvt.f64.f32 {}, {};", f64_val, src_phys)?;
+                        (ReduceOp::Sum, DataType::Float32) => {
+                            let v64 = b.alloc.alloc("fd");
+                            let ign = b.alloc.alloc("fd");
+                            emit_fmt!(b, "cvt.f64.f32 {}, {};", v64, src_phys)?;
+                            emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
+                            emit_fmt!(b, "atom.shared.add.f64 {}, [{}], {};", ign, aa, v64)?;
                         }
-                        DataType::Float64 => {
-                            emit_fmt!(b, "mov.f64 {}, {};", f64_val, src_phys)?;
+                        (ReduceOp::Sum, DataType::Float64) => {
+                            let ign = b.alloc.alloc("fd");
+                            emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
+                            emit_fmt!(b, "atom.shared.add.f64 {}, [{}], {};", ign, aa, src_phys)?;
+                        }
+                        (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32) => {
+                            let ign = b.alloc.alloc("r");
+                            let ptx_op = if op == ReduceOp::Min { "min" } else { "max" };
+                            emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so4)?;
+                            emit_fmt!(
+                                b,
+                                "atom.shared.{}.s32 {}, [{}], {};",
+                                ptx_op,
+                                ign,
+                                aa,
+                                src_phys
+                            )?;
+                        }
+                        (
+                            ReduceOp::Min | ReduceOp::Max,
+                            DataType::Int64 | DataType::Timestamp(_, _),
+                        ) => {
+                            let ign = b.alloc.alloc("rl");
+                            let ptx_op = if op == ReduceOp::Min { "min" } else { "max" };
+                            emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
+                            emit_fmt!(
+                                b,
+                                "atom.shared.{}.s64 {}, [{}], {};",
+                                ptx_op,
+                                ign,
+                                aa,
+                                src_phys
+                            )?;
                         }
                         _ => unreachable!(),
-                    }
-                    let ign = b.alloc.alloc("fd");
-                    emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
-                    emit_fmt!(b, "atom.shared.add.f64 {}, [{}], {};", ign, aa, f64_val)?;
+                    },
                 }
-                FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
-                    (ReduceOp::Sum, DataType::Int32) => {
-                        let ign = b.alloc.alloc("rl");
-                        emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
-                        if src_dtype == DataType::Int64 {
-                            emit_fmt!(b, "atom.shared.add.u64 {}, [{}], {};", ign, aa, src_phys)?;
-                        } else {
-                            let v64 = b.alloc.alloc("rl");
-                            emit_fmt!(b, "cvt.s64.s32 {}, {};", v64, src_phys)?;
-                            emit_fmt!(b, "atom.shared.add.u64 {}, [{}], {};", ign, aa, v64)?;
-                        }
-                    }
-                    (ReduceOp::Sum, DataType::Int64) => {
-                        let ign = b.alloc.alloc("rl");
-                        emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
-                        emit_fmt!(b, "atom.shared.add.u64 {}, [{}], {};", ign, aa, src_phys)?;
-                    }
-                    (ReduceOp::Sum, DataType::Float32) => {
-                        let v64 = b.alloc.alloc("fd");
-                        let ign = b.alloc.alloc("fd");
-                        emit_fmt!(b, "cvt.f64.f32 {}, {};", v64, src_phys)?;
-                        emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
-                        emit_fmt!(b, "atom.shared.add.f64 {}, [{}], {};", ign, aa, v64)?;
-                    }
-                    (ReduceOp::Sum, DataType::Float64) => {
-                        let ign = b.alloc.alloc("fd");
-                        emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
-                        emit_fmt!(b, "atom.shared.add.f64 {}, [{}], {};", ign, aa, src_phys)?;
-                    }
-                    (ReduceOp::Min | ReduceOp::Max, DataType::Int32 | DataType::Date32) => {
-                        let ign = b.alloc.alloc("r");
-                        let ptx_op = if op == ReduceOp::Min { "min" } else { "max" };
-                        emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so4)?;
-                        emit_fmt!(
-                            b,
-                            "atom.shared.{}.s32 {}, [{}], {};",
-                            ptx_op,
-                            ign,
-                            aa,
-                            src_phys
-                        )?;
-                    }
-                    (
-                        ReduceOp::Min | ReduceOp::Max,
-                        DataType::Int64 | DataType::Timestamp(_, _),
-                    ) => {
-                        let ign = b.alloc.alloc("rl");
-                        let ptx_op = if op == ReduceOp::Min { "min" } else { "max" };
-                        emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
-                        emit_fmt!(
-                            b,
-                            "atom.shared.{}.s64 {}, [{}], {};",
-                            ptx_op,
-                            ign,
-                            aa,
-                            src_phys
-                        )?;
-                    }
-                    _ => unreachable!(),
-                },
+            }
+        } else {
+            let empty_deps: Vec<Vec<usize>> = vec![Vec::new(); aggs.len()];
+            let empty_vc: Vec<Option<String>> = vec![None; aggs.len()];
+            emit_fused_slot_accumulators(
+                b,
+                &slot,
+                row_tid,
+                Some(&present_bits_ptr),
+                count_ptr.as_deref(),
+                &agg_ptrs,
+                &empty_vc,
+                aggs,
+                &empty_deps,
+                &input_validity_ptrs,
+                &store_sources,
+                "DONE",
+                label_prefix,
+            )?;
+        }
+        Ok(())
+    };
+
+    let can_vec4 = input_validity_ptrs.iter().all(Option::is_none)
+        && !input_encodings.iter().any(|e| e.is_dict())
+        && compute_ops.iter().all(|op| {
+            matches!(
+                op,
+                Op::LoadColumn { .. }
+                    | Op::Const { .. }
+                    | Op::Cast { .. }
+                    | Op::Binary { .. }
+                    | Op::Select { .. }
+                    | Op::Not { .. }
+            )
+        });
+    if can_vec4 {
+        let mut pred_cols: Vec<usize> = Vec::new();
+        let mut post_only_cols: Vec<usize> = Vec::new();
+        for op in &pred_ops {
+            if let Op::LoadColumn { col_idx, .. } = *op {
+                if !pred_cols.contains(col_idx) {
+                    pred_cols.push(*col_idx);
+                }
             }
         }
-    } else {
-        let empty_deps: Vec<Vec<usize>> = vec![Vec::new(); aggs.len()];
-        let empty_vc: Vec<Option<String>> = vec![None; aggs.len()];
-        emit_fused_slot_accumulators(
-            &mut b,
-            &slot,
-            &tid,
-            Some(&present_bits_ptr),
-            count_ptr.as_deref(),
-            &agg_ptrs,
-            &empty_vc,
-            aggs,
-            &empty_deps,
-            &input_validity_ptrs,
-            &store_sources,
-            "DONE",
-            "",
-        )?;
+        for op in &post_ops {
+            if let Op::LoadColumn { col_idx, .. } = *op {
+                if !pred_cols.contains(col_idx) && !post_only_cols.contains(col_idx) {
+                    post_only_cols.push(*col_idx);
+                }
+            }
+        }
+
+        let tid_orig = b.alloc.alloc("r");
+        let vec_limit = b.alloc.alloc("r");
+        let tid4 = b.alloc.alloc("r");
+        let stride4 = b.alloc.alloc("r");
+        let p_voob = b.alloc.alloc("p");
+        emit_fmt!(b, "mov.u32 {}, {};", tid_orig, tid)?;
+        emit_fmt!(b, "and.b32 {}, {}, 0xFFFFFFFC;", vec_limit, n_rows)?;
+        emit_fmt!(b, "shl.b32 {}, {}, 2;", tid4, tid)?;
+        emit_fmt!(b, "shl.b32 {}, {}, 2;", stride4, stride)?;
+
+        b.emit_label("VEC4_LOOP")?;
+        emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_voob, tid4, vec_limit)?;
+        emit_fmt!(b, "@{} bra VEC4_DONE;", p_voob)?;
+
+        let mut vec_regs: Vec<Option<[String; 4]>> = vec![None; spec.inputs.len()];
+        for &c in &pred_cols {
+            let enc = input_encodings.get(c).copied().unwrap_or_default();
+            let regs = emit_load_vec4(&mut b, &input_ptrs[c], spec.inputs[c].dtype, enc, &tid4)?;
+            vec_regs[c] = Some(regs);
+        }
+
+        let mut pred_lanes: Vec<String> = Vec::with_capacity(4);
+        if let Some(pred_reg) = spec.predicate {
+            for lane in 0..4 {
+                let lane_raw: Vec<Option<String>> = vec_regs
+                    .iter()
+                    .map(|o| o.as_ref().map(|a| a[lane].clone()))
+                    .collect();
+                emit_ops_with_fma(
+                    &mut b,
+                    &pred_ops,
+                    &spec.inputs,
+                    &input_ptrs,
+                    &[],
+                    &input_validity_ptrs,
+                    input_encodings,
+                    &input_dict_ptrs,
+                    &dict_shmem_regs,
+                    &tid4,
+                    &store_sources,
+                    &lane_raw,
+                )?;
+                let pr = b.alloc.alloc("r");
+                emit_fmt!(b, "mov.s32 {}, {};", pr, b.alloc.get(pred_reg)?)?;
+                pred_lanes.push(pr);
+            }
+            let p_any0 = b.alloc.alloc("r");
+            let p_any1 = b.alloc.alloc("r");
+            let p_any = b.alloc.alloc("r");
+            let p_none = b.alloc.alloc("p");
+            emit_fmt!(b, "or.b32 {}, {}, {};", p_any0, pred_lanes[0], pred_lanes[1])?;
+            emit_fmt!(b, "or.b32 {}, {}, {};", p_any1, pred_lanes[2], pred_lanes[3])?;
+            emit_fmt!(b, "or.b32 {}, {}, {};", p_any, p_any0, p_any1)?;
+            emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_none, p_any)?;
+            emit_fmt!(b, "@{} bra VEC4_NEXT;", p_none)?;
+        }
+
+        for &c in &post_only_cols {
+            let enc = input_encodings.get(c).copied().unwrap_or_default();
+            let regs = emit_load_vec4(&mut b, &input_ptrs[c], spec.inputs[c].dtype, enc, &tid4)?;
+            vec_regs[c] = Some(regs);
+        }
+
+        for lane in 0..4 {
+            if spec.predicate.is_some() {
+                let p_skip = b.alloc.alloc("p");
+                emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_skip, pred_lanes[lane])?;
+                emit_fmt!(b, "@{} bra VEC4_LANE_DONE_{};", p_skip, lane)?;
+            }
+            let lane_raw: Vec<Option<String>> = vec_regs
+                .iter()
+                .map(|o| o.as_ref().map(|a| a[lane].clone()))
+                .collect();
+            emit_ops_with_fma(
+                &mut b,
+                &pred_ops,
+                &spec.inputs,
+                &input_ptrs,
+                &[],
+                &input_validity_ptrs,
+                input_encodings,
+                &input_dict_ptrs,
+                &dict_shmem_regs,
+                &tid4,
+                &store_sources,
+                &lane_raw,
+            )?;
+            emit_ops_with_fma(
+                &mut b,
+                &post_ops,
+                &spec.inputs,
+                &input_ptrs,
+                &[],
+                &input_validity_ptrs,
+                input_encodings,
+                &input_dict_ptrs,
+                &dict_shmem_regs,
+                &tid4,
+                &store_sources,
+                &lane_raw,
+            )?;
+            emit_slot_update(&mut b, &tid4, &format!("L{lane}_"))?;
+            if spec.predicate.is_some() {
+                b.emit_label(&format!("VEC4_LANE_DONE_{lane}"))?;
+            }
+        }
+
+        b.emit_label("VEC4_NEXT")?;
+        emit_fmt!(b, "add.u32 {}, {}, {};", tid4, tid4, stride4)?;
+        emit_fmt!(b, "bra VEC4_LOOP;")?;
+
+        b.emit_label("VEC4_DONE")?;
+        emit_fmt!(b, "add.u32 {}, {}, {};", tid, vec_limit, tid_orig)?;
     }
+
+    b.emit_label("ROW_LOOP")?;
+    emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_oob, tid, n_rows)?;
+    emit_fmt!(b, "@{} bra {};", p_oob, loop_exit_label)?;
+
+    emit_ops_with_fma(
+        &mut b,
+        &pred_ops,
+        &spec.inputs,
+        &input_ptrs,
+        &[],
+        &input_validity_ptrs,
+        input_encodings,
+        &input_dict_ptrs,
+        &dict_shmem_regs,
+        &tid,
+        &store_sources,
+        &[],
+    )?;
+
+    if let Some(pred_reg) = spec.predicate {
+        let p_skip = b.alloc.alloc("p");
+        emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_skip, b.alloc.get(pred_reg)?)?;
+        emit_fmt!(b, "@{} bra ROW_NEXT;", p_skip)?;
+    }
+
+    emit_ops_with_fma(
+        &mut b,
+        &post_ops,
+        &spec.inputs,
+        &input_ptrs,
+        &[],
+        &input_validity_ptrs,
+        input_encodings,
+        &input_dict_ptrs,
+        &dict_shmem_regs,
+        &tid,
+        &store_sources,
+        &[],
+    )?;
+
+    emit_slot_update(&mut b, &tid, "R_")?;
 
     b.emit_label("ROW_NEXT")?;
     emit_fmt!(b, "add.u32 {}, {}, {};", tid, tid, stride)?;
@@ -4262,14 +4451,29 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                 }
                 FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
                     (ReduceOp::Sum, DataType::Int32 | DataType::Int64) => {
+                        let acc_slots = s_slots * n_warps;
                         let v = b.alloc.alloc("rl");
                         let ign = b.alloc.alloc("rl");
-                        emit_fmt!(b, "add.u64 {}, {}, {};", saa, sa, fo8)?;
-                        emit_fmt!(b, "ld.shared.u64 {}, [{}];", v, saa)?;
-                        for w in 1..n_warps {
-                            let wv = b.alloc.alloc("rl");
-                            emit_fmt!(b, "ld.shared.u64 {}, [{}+{}];", wv, saa, w * s_slots * 8)?;
-                            emit_fmt!(b, "add.u64 {}, {}, {};", v, v, wv)?;
+                        emit_fmt!(b, "mov.s64 {}, 0;", v)?;
+                        emit_fmt!(b, "add.u64 {}, {}, {};", saa, sa, fo4)?;
+                        for w in 0..n_warps {
+                            let w_lo = b.alloc.alloc("r");
+                            let w_hi = b.alloc.alloc("r");
+                            let w64 = b.alloc.alloc("rl");
+                            let wh64 = b.alloc.alloc("rl");
+                            emit_fmt!(b, "ld.shared.u32 {}, [{}+{}];", w_lo, saa, w * s_slots * 4)?;
+                            emit_fmt!(
+                                b,
+                                "ld.shared.s32 {}, [{}+{}];",
+                                w_hi,
+                                saa,
+                                (acc_slots + w * s_slots) * 4
+                            )?;
+                            emit_fmt!(b, "cvt.u64.u32 {}, {};", w64, w_lo)?;
+                            emit_fmt!(b, "cvt.s64.s32 {}, {};", wh64, w_hi)?;
+                            emit_fmt!(b, "shl.b64 {}, {}, 32;", wh64, wh64)?;
+                            emit_fmt!(b, "add.s64 {}, {}, {};", w64, w64, wh64)?;
+                            emit_fmt!(b, "add.s64 {}, {}, {};", v, v, w64)?;
                         }
                         emit_fmt!(b, "add.s64 {}, {}, {};", gaa, ga, fo8)?;
                         emit_fmt!(b, "atom.global.add.u64 {}, [{}], {};", ign, gaa, v)?;
@@ -9713,6 +9917,7 @@ fn emit_ops_with_fma(
     dict_shmem_regs: &[Option<String>],
     tid: &str,
     store_sources: &[Option<StoredSource>],
+    preloaded_raw: &[Option<String>],
 ) -> BoltResult<()> {
     let mut uses: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     let mut bump = |r: Reg| {
@@ -9856,6 +10061,19 @@ fn emit_ops_with_fma(
             }
         }
 
+        if let Op::LoadColumn {
+            dst,
+            col_idx,
+            dtype,
+        } = *ops[i]
+        {
+            if let Some(raw_reg) = preloaded_raw.get(col_idx).and_then(|o| o.as_deref()) {
+                let enc = input_encodings.get(col_idx).copied().unwrap_or_default();
+                emit_load_from_reg(b, dst, dtype, enc, raw_reg)?;
+                i += 1;
+                continue;
+            }
+        }
         emit_op_with_shmem(
             b,
             ops[i],
@@ -9867,6 +10085,7 @@ fn emit_ops_with_fma(
             input_dict_ptrs,
             dict_shmem_regs,
             tid,
+            false,
         )?;
         i += 1;
     }
@@ -9896,6 +10115,7 @@ fn emit_op(
         input_dict_ptrs,
         &[],
         tid,
+        true,
     )
 }
 
@@ -9911,6 +10131,7 @@ fn emit_op_with_shmem(
     input_dict_ptrs: &[Option<String>],
     dict_shmem_regs: &[Option<String>],
     tid: &str,
+    exact_f64_div: bool,
 ) -> BoltResult<()> {
     match op {
         Op::LoadColumn {
@@ -9927,6 +10148,7 @@ fn emit_op_with_shmem(
             input_dict_ptrs,
             dict_shmem_regs,
             tid,
+            exact_f64_div,
         ),
         Op::Const { dst, lit } => emit_const(b, *dst, lit),
         Op::Cast { dst, src, from, to } => emit_cast(b, *dst, *src, *from, *to),
@@ -11229,6 +11451,7 @@ fn emit_load_with_shmem(
     input_dict_ptrs: &[Option<String>],
     dict_shmem_regs: &[Option<String>],
     tid: &str,
+    exact_f64_div: bool,
 ) -> BoltResult<()> {
     if col_idx >= input_ptrs.len() {
         return Err(BoltError::Other(format!(
@@ -11296,8 +11519,294 @@ fn emit_load_with_shmem(
                 emit_fmt!(b, "ld.global.nc.{} {}, [{}];", suffix, dst_name, daddr)?;
             }
         }
+        ColumnEncoding::FixedU8 { scale, min_scaled }
+        | ColumnEncoding::FixedU16 { scale, min_scaled } => {
+            let (width, suffix) = if matches!(enc, ColumnEncoding::FixedU8 { .. }) {
+                (1_u32, "u8")
+            } else {
+                (2_u32, "u16")
+            };
+            let off = b.alloc.alloc("rd");
+            let addr = b.alloc.alloc("rd");
+            let raw = b.alloc.alloc("r");
+            emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, width)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+            emit_fmt!(b, "ld.global.nc.{} {}, [{}];", suffix, raw, addr)?;
+            let dst_name = b.alloc.assign(dst, dtype)?;
+            if dtype == DataType::Int64 {
+                if min_scaled == 0 {
+                    emit_fmt!(b, "cvt.s64.u32 {}, {};", dst_name, raw)?;
+                } else {
+                    let r64 = b.alloc.alloc("rl");
+                    let min_r = b.alloc.alloc("rl");
+                    emit_fmt!(b, "cvt.s64.u32 {}, {};", r64, raw)?;
+                    emit_fmt!(b, "mov.s64 {}, 0x{:016X};", min_r, min_scaled as u64)?;
+                    emit_fmt!(b, "add.s64 {}, {}, {};", dst_name, r64, min_r)?;
+                }
+            } else if dtype == DataType::Int32 {
+                if min_scaled == 0 {
+                    emit_fmt!(b, "mov.u32 {}, {};", dst_name, raw)?;
+                } else {
+                    let min_r = b.alloc.alloc("r");
+                    emit_fmt!(b, "mov.s32 {}, 0x{:08X};", min_r, (min_scaled as i32) as u32)?;
+                    emit_fmt!(b, "add.s32 {}, {}, {};", dst_name, raw, min_r)?;
+                }
+            } else {
+                let f_raw = if scale == 1 {
+                    dst_name.clone()
+                } else {
+                    b.alloc.alloc("fd")
+                };
+                if min_scaled >= i64::from(i32::MIN)
+                    && min_scaled + 65_535 <= i64::from(i32::MAX)
+                {
+                    if min_scaled != 0 {
+                        let min_r = b.alloc.alloc("r");
+                        emit_fmt!(b, "mov.s32 {}, 0x{:08X};", min_r, (min_scaled as i32) as u32)?;
+                        emit_fmt!(b, "add.s32 {}, {}, {};", raw, raw, min_r)?;
+                    }
+                    emit_fmt!(b, "cvt.rn.f64.s32 {}, {};", f_raw, raw)?;
+                } else {
+                    let r64 = b.alloc.alloc("rl");
+                    let min_r = b.alloc.alloc("rl");
+                    emit_fmt!(b, "cvt.s64.u32 {}, {};", r64, raw)?;
+                    emit_fmt!(b, "mov.s64 {}, 0x{:016X};", min_r, min_scaled as u64)?;
+                    emit_fmt!(b, "add.s64 {}, {}, {};", r64, r64, min_r)?;
+                    emit_fmt!(b, "cvt.rn.f64.s64 {}, {};", f_raw, r64)?;
+                }
+                if scale != 1 {
+                    let rhs_f = b.alloc.alloc("fd");
+                    if exact_f64_div {
+                        let s_bits = (scale as f64).to_bits();
+                        emit_fmt!(b, "mov.f64 {}, 0d{:016X};", rhs_f, s_bits)?;
+                        emit_fmt!(b, "div.rn.f64 {}, {}, {};", dst_name, f_raw, rhs_f)?;
+                    } else {
+                        let inv_bits = (1.0_f64 / (scale as f64)).to_bits();
+                        emit_fmt!(b, "mov.f64 {}, 0d{:016X};", rhs_f, inv_bits)?;
+                        emit_fmt!(b, "mul.rn.f64 {}, {}, {};", dst_name, f_raw, rhs_f)?;
+                    }
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// Emit `dst` from an already-loaded register `raw_reg` (used by 4x vectorized loops).
+fn emit_load_from_reg(
+    b: &mut PtxBuilder,
+    dst: Reg,
+    dtype: DataType,
+    enc: ColumnEncoding,
+    raw_reg: &str,
+) -> BoltResult<()> {
+    let dst_name = b.alloc.assign(dst, dtype)?;
+    match enc {
+        ColumnEncoding::Raw => {
+            let mov_ty = match dtype {
+                DataType::Bool | DataType::Int32 | DataType::Date32 => "b32",
+                DataType::Float32 => "f32",
+                DataType::Int64 | DataType::Timestamp(_, _) => "b64",
+                DataType::Float64 => "f64",
+                other => {
+                    return Err(BoltError::Other(format!(
+                        "emit_load_from_reg: unsupported Raw dtype {other:?}"
+                    )));
+                }
+            };
+            emit_fmt!(b, "mov.{} {}, {};", mov_ty, dst_name, raw_reg)?;
+        }
+        ColumnEncoding::U8 | ColumnEncoding::U16 => {
+            emit_fmt!(b, "mov.u32 {}, {};", dst_name, raw_reg)?;
+        }
+        ColumnEncoding::FixedU8 { scale, min_scaled }
+        | ColumnEncoding::FixedU16 { scale, min_scaled } => {
+            if dtype == DataType::Int64 {
+                if min_scaled == 0 {
+                    emit_fmt!(b, "cvt.s64.u32 {}, {};", dst_name, raw_reg)?;
+                } else {
+                    let r64 = b.alloc.alloc("rl");
+                    let min_r = b.alloc.alloc("rl");
+                    emit_fmt!(b, "cvt.s64.u32 {}, {};", r64, raw_reg)?;
+                    emit_fmt!(b, "mov.s64 {}, 0x{:016X};", min_r, min_scaled as u64)?;
+                    emit_fmt!(b, "add.s64 {}, {}, {};", dst_name, r64, min_r)?;
+                }
+            } else if dtype == DataType::Int32 {
+                if min_scaled == 0 {
+                    emit_fmt!(b, "mov.u32 {}, {};", dst_name, raw_reg)?;
+                } else {
+                    let min_r = b.alloc.alloc("r");
+                    emit_fmt!(b, "mov.s32 {}, 0x{:08X};", min_r, (min_scaled as i32) as u32)?;
+                    emit_fmt!(b, "add.s32 {}, {}, {};", dst_name, raw_reg, min_r)?;
+                }
+            } else {
+                let f_raw = if scale == 1 {
+                    dst_name.clone()
+                } else {
+                    b.alloc.alloc("fd")
+                };
+                if min_scaled >= i64::from(i32::MIN)
+                    && min_scaled + 65_535 <= i64::from(i32::MAX)
+                {
+                    let val_r = if min_scaled != 0 {
+                        let tmp = b.alloc.alloc("r");
+                        let min_r = b.alloc.alloc("r");
+                        emit_fmt!(b, "mov.s32 {}, 0x{:08X};", min_r, (min_scaled as i32) as u32)?;
+                        emit_fmt!(b, "add.s32 {}, {}, {};", tmp, raw_reg, min_r)?;
+                        tmp
+                    } else {
+                        raw_reg.to_string()
+                    };
+                    emit_fmt!(b, "cvt.rn.f64.s32 {}, {};", f_raw, val_r)?;
+                } else {
+                    let r64 = b.alloc.alloc("rl");
+                    let min_r = b.alloc.alloc("rl");
+                    emit_fmt!(b, "cvt.s64.u32 {}, {};", r64, raw_reg)?;
+                    emit_fmt!(b, "mov.s64 {}, 0x{:016X};", min_r, min_scaled as u64)?;
+                    emit_fmt!(b, "add.s64 {}, {}, {};", r64, r64, min_r)?;
+                    emit_fmt!(b, "cvt.rn.f64.s64 {}, {};", f_raw, r64)?;
+                }
+                if scale != 1 {
+                    let inv_s = b.alloc.alloc("fd");
+                    let inv_bits = (1.0_f64 / (scale as f64)).to_bits();
+                    emit_fmt!(b, "mov.f64 {}, 0d{:016X};", inv_s, inv_bits)?;
+                    emit_fmt!(b, "mul.rn.f64 {}, {}, {};", dst_name, f_raw, inv_s)?;
+                }
+            }
+        }
+        ColumnEncoding::DictU8 | ColumnEncoding::DictU16 => {
+            return Err(BoltError::Other(
+                "emit_load_from_reg: Dict encoding not supported".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Vectorized 4-row coalesced load of `col_idx` at base row `tid4` (`tid4` is a multiple of 4).
+fn emit_load_vec4(
+    b: &mut PtxBuilder,
+    ptr: &str,
+    dtype: DataType,
+    enc: ColumnEncoding,
+    tid4: &str,
+) -> BoltResult<[String; 4]> {
+    let addr = b.alloc.alloc("rd");
+    let off = b.alloc.alloc("rd");
+    match enc {
+        ColumnEncoding::U8 | ColumnEncoding::FixedU8 { .. } => {
+            emit_fmt!(b, "cvt.u64.u32 {}, {};", off, tid4)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", addr, ptr, off)?;
+            let pkt = b.alloc.alloc("r");
+            emit_fmt!(b, "ld.global.nc.u32 {}, [{}];", pkt, addr)?;
+            let r0 = b.alloc.alloc("r");
+            let r1 = b.alloc.alloc("r");
+            let r2 = b.alloc.alloc("r");
+            let r3 = b.alloc.alloc("r");
+            emit_fmt!(b, "bfe.u32 {}, {}, 0, 8;", r0, pkt)?;
+            emit_fmt!(b, "bfe.u32 {}, {}, 8, 8;", r1, pkt)?;
+            emit_fmt!(b, "bfe.u32 {}, {}, 16, 8;", r2, pkt)?;
+            emit_fmt!(b, "bfe.u32 {}, {}, 24, 8;", r3, pkt)?;
+            Ok([r0, r1, r2, r3])
+        }
+        ColumnEncoding::U16 | ColumnEncoding::FixedU16 { .. } => {
+            emit_fmt!(b, "mul.wide.u32 {}, {}, 2;", off, tid4)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", addr, ptr, off)?;
+            let p0 = b.alloc.alloc("r");
+            let p1 = b.alloc.alloc("r");
+            emit_fmt!(b, "ld.global.nc.v2.u32 {{{}, {}}}, [{}];", p0, p1, addr)?;
+            let r0 = b.alloc.alloc("r");
+            let r1 = b.alloc.alloc("r");
+            let r2 = b.alloc.alloc("r");
+            let r3 = b.alloc.alloc("r");
+            emit_fmt!(b, "bfe.u32 {}, {}, 0, 16;", r0, p0)?;
+            emit_fmt!(b, "bfe.u32 {}, {}, 16, 16;", r1, p0)?;
+            emit_fmt!(b, "bfe.u32 {}, {}, 0, 16;", r2, p1)?;
+            emit_fmt!(b, "bfe.u32 {}, {}, 16, 16;", r3, p1)?;
+            Ok([r0, r1, r2, r3])
+        }
+        ColumnEncoding::Raw => match dtype {
+            DataType::Bool => {
+                emit_fmt!(b, "cvt.u64.u32 {}, {};", off, tid4)?;
+                emit_fmt!(b, "add.s64 {}, {}, {};", addr, ptr, off)?;
+                let pkt = b.alloc.alloc("r");
+                emit_fmt!(b, "ld.global.nc.u32 {}, [{}];", pkt, addr)?;
+                let r0 = b.alloc.alloc("r");
+                let r1 = b.alloc.alloc("r");
+                let r2 = b.alloc.alloc("r");
+                let r3 = b.alloc.alloc("r");
+                emit_fmt!(b, "bfe.u32 {}, {}, 0, 8;", r0, pkt)?;
+                emit_fmt!(b, "bfe.u32 {}, {}, 8, 8;", r1, pkt)?;
+                emit_fmt!(b, "bfe.u32 {}, {}, 16, 8;", r2, pkt)?;
+                emit_fmt!(b, "bfe.u32 {}, {}, 24, 8;", r3, pkt)?;
+                Ok([r0, r1, r2, r3])
+            }
+            DataType::Int32 | DataType::Date32 => {
+                emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", off, tid4)?;
+                emit_fmt!(b, "add.s64 {}, {}, {};", addr, ptr, off)?;
+                let r0 = b.alloc.alloc("r");
+                let r1 = b.alloc.alloc("r");
+                let r2 = b.alloc.alloc("r");
+                let r3 = b.alloc.alloc("r");
+                emit_fmt!(
+                    b,
+                    "ld.global.nc.v4.s32 {{{}, {}, {}, {}}}, [{}];",
+                    r0,
+                    r1,
+                    r2,
+                    r3,
+                    addr
+                )?;
+                Ok([r0, r1, r2, r3])
+            }
+            DataType::Float32 => {
+                emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", off, tid4)?;
+                emit_fmt!(b, "add.s64 {}, {}, {};", addr, ptr, off)?;
+                let r0 = b.alloc.alloc("f");
+                let r1 = b.alloc.alloc("f");
+                let r2 = b.alloc.alloc("f");
+                let r3 = b.alloc.alloc("f");
+                emit_fmt!(
+                    b,
+                    "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{}];",
+                    r0,
+                    r1,
+                    r2,
+                    r3,
+                    addr
+                )?;
+                Ok([r0, r1, r2, r3])
+            }
+            DataType::Int64 | DataType::Timestamp(_, _) => {
+                emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", off, tid4)?;
+                emit_fmt!(b, "add.s64 {}, {}, {};", addr, ptr, off)?;
+                let r0 = b.alloc.alloc("rl");
+                let r1 = b.alloc.alloc("rl");
+                let r2 = b.alloc.alloc("rl");
+                let r3 = b.alloc.alloc("rl");
+                emit_fmt!(b, "ld.global.nc.v2.s64 {{{}, {}}}, [{}];", r0, r1, addr)?;
+                emit_fmt!(b, "ld.global.nc.v2.s64 {{{}, {}}}, [{}+16];", r2, r3, addr)?;
+                Ok([r0, r1, r2, r3])
+            }
+            DataType::Float64 => {
+                emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", off, tid4)?;
+                emit_fmt!(b, "add.s64 {}, {}, {};", addr, ptr, off)?;
+                let r0 = b.alloc.alloc("fd");
+                let r1 = b.alloc.alloc("fd");
+                let r2 = b.alloc.alloc("fd");
+                let r3 = b.alloc.alloc("fd");
+                emit_fmt!(b, "ld.global.nc.v2.f64 {{{}, {}}}, [{}];", r0, r1, addr)?;
+                emit_fmt!(b, "ld.global.nc.v2.f64 {{{}, {}}}, [{}+16];", r2, r3, addr)?;
+                Ok([r0, r1, r2, r3])
+            }
+            other => Err(BoltError::Other(format!(
+                "emit_load_vec4: unsupported Raw dtype {other:?}"
+            ))),
+        },
+        ColumnEncoding::DictU8 | ColumnEncoding::DictU16 => Err(BoltError::Other(
+            "emit_load_vec4: Dict encoding not supported".into(),
+        )),
+    }
 }
 
 /// Emit a `st.global.<type>` of register `src` to output column `col_idx` at row `tid`.

@@ -281,6 +281,21 @@ fn take_column(
             max_val: *max_val,
             validity: validity(v)?,
         },
+        GpuColumnData::F64Fixed {
+            values,
+            width: 1,
+            scale,
+            min_scaled,
+            max_scaled,
+            validity: v,
+        } => GpuColumnData::F64Fixed {
+            values: take(values, idx, n, stream)?,
+            width: 1,
+            scale: *scale,
+            min_scaled: *min_scaled,
+            max_scaled: *max_scaled,
+            validity: validity(v)?,
+        },
         _ => return Ok(None),
     }))
 }
@@ -369,6 +384,21 @@ pub(crate) fn copy_column(data: &GpuColumnData, n: usize) -> BoltResult<Option<G
             index_width: *index_width,
             dict: copy(dict, dict.len())?,
             host_dict: Arc::clone(host_dict),
+            validity: validity(v)?,
+        },
+        GpuColumnData::F64Fixed {
+            values,
+            width,
+            scale,
+            min_scaled,
+            max_scaled,
+            validity: v,
+        } => GpuColumnData::F64Fixed {
+            values: copy(values, n * usize::from(*width))?,
+            width: *width,
+            scale: *scale,
+            min_scaled: *min_scaled,
+            max_scaled: *max_scaled,
             validity: validity(v)?,
         },
         _ => return Ok(None),
@@ -497,6 +527,30 @@ pub(crate) fn download_table(gt: &GpuTable, schema: &Schema) -> BoltResult<Recor
                 };
                 Arc::new(Float64Array::from(nulls(v, valid(validity)?.map(trim))))
             }
+            GpuColumnData::F64Fixed {
+                values,
+                width,
+                scale,
+                min_scaled,
+                validity,
+                ..
+            } => {
+                let raw = values.to_vec()?;
+                let sf = *scale as f64;
+                let v: Vec<f64> = if *width == 1 {
+                    raw[..n]
+                        .iter()
+                        .map(|&x| (i64::from(x) + *min_scaled) as f64 / sf)
+                        .collect()
+                } else {
+                    let u16s: &[u16] = bytemuck::cast_slice(&raw);
+                    u16s[..n]
+                        .iter()
+                        .map(|&x| (i64::from(x) + *min_scaled) as f64 / sf)
+                        .collect()
+                };
+                Arc::new(Float64Array::from(nulls(v, valid(validity)?.map(trim))))
+            }
             GpuColumnData::Bool(values) => {
                 let v = trim(values.to_vec()?);
                 Arc::new(BooleanArray::from(
@@ -563,6 +617,10 @@ pub(crate) fn column_has_validity(data: &GpuColumnData) -> bool {
             ..
         }
         | GpuColumnData::F64Dict {
+            validity: Some(_),
+            ..
+        }
+        | GpuColumnData::F64Fixed {
             validity: Some(_),
             ..
         }

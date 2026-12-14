@@ -37,6 +37,7 @@ pub(crate) fn column_storage_rows(data: &crate::exec::gpu_table::GpuColumnData) 
             index_width,
             ..
         } => indices.len() / usize::from((*index_width).max(1)),
+        F64Fixed { values, width, .. } => values.len() / usize::from((*width).max(1)),
         Bool(v) => v.len(),
         BoolNullable { values, .. } => values.len(),
         Utf8 { indices, .. } => indices.len(),
@@ -249,7 +250,8 @@ pub(crate) fn try_extend_column(
         // path through `GpuColumn::upload`.
         GpuColumnData::Decimal128 { .. }
         | GpuColumnData::I32Narrow { .. }
-        | GpuColumnData::F64Dict { .. } => {
+        | GpuColumnData::F64Dict { .. }
+        | GpuColumnData::F64Fixed { .. } => {
             return Ok(None);
         }
     };

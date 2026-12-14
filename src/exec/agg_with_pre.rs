@@ -382,7 +382,8 @@ pub(crate) fn resolve_fused_resident_inputs(
             GpuColumnData::I64 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::F32 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::F64 { validity, .. }
-            | GpuColumnData::F64Dict { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            | GpuColumnData::F64Dict { validity, .. }
+            | GpuColumnData::F64Fixed { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::Bool(_) => None,
             GpuColumnData::BoolNullable { validity, .. } => Some(validity.device_ptr()),
             GpuColumnData::Decimal128 { valid_mask, .. } => match valid_mask {

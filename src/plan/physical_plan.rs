@@ -626,6 +626,10 @@ pub enum ColumnEncoding {
     DictU8,
     /// `Float64` dictionary-encoded with `u16` indices (`<= 65536` entries) + device `f64` dict.
     DictU16,
+    /// Non-null `Float64` stored as `u8` offset from `min_scaled` at decimal `scale`.
+    FixedU8 { scale: i64, min_scaled: i64 },
+    /// Non-null `Float64` stored as `u16` offset from `min_scaled` at decimal `scale`.
+    FixedU16 { scale: i64, min_scaled: i64 },
 }
 
 impl ColumnEncoding {
