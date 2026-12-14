@@ -189,20 +189,36 @@ fn e2e_q2_region_category_rev_exact_benchmark_query() {
     let mut engine = Engine::new().expect("ctx");
     engine.register_table("sales", batch).unwrap();
 
-    let h = engine
-        .sql(
-            "SELECT region_id, category_id, \
-                    SUM(quantity * price * (1.0 - discount / 100.0)) AS gross_revenue, \
-                    AVG(price) AS avg_price, \
-                    COUNT(*) AS order_lines \
-             FROM sales \
-             WHERE order_day >= 365 AND order_day < 1460 \
-             GROUP BY region_id, category_id \
-             ORDER BY region_id, category_id",
-        )
-        .expect("q2 execute");
+    let q2_sql = "SELECT region_id, category_id, \
+                       SUM(quantity * price * (1.0 - discount / 100.0)) AS gross_revenue, \
+                       AVG(price) AS avg_price, \
+                       COUNT(*) AS order_lines \
+                FROM sales \
+                WHERE order_day >= 365 AND order_day < 1460 \
+                GROUP BY region_id, category_id \
+                ORDER BY region_id, category_id";
+    let dp_before = craton_bolt::metrics()
+        .counter(craton_bolt::Counter::DevicePipelines)
+        .get();
+    let h = engine.sql(q2_sql).expect("q2 sql");
+    let dp_after_sql = craton_bolt::metrics()
+        .counter(craton_bolt::Counter::DevicePipelines)
+        .get();
+    assert!(
+        dp_after_sql > dp_before,
+        "q2 sql must execute on resident-VRAM DevicePipelines"
+    );
+    let h_exec = engine.execute_sql(q2_sql).expect("q2 execute_sql");
+    let dp_after_exec = craton_bolt::metrics()
+        .counter(craton_bolt::Counter::DevicePipelines)
+        .get();
+    assert!(
+        dp_after_exec > dp_after_sql,
+        "q2 execute_sql must also route through resident-VRAM DevicePipelines"
+    );
     let out = h.record_batch();
     assert_eq!(out.num_rows(), want_keys.len());
+    assert_eq!(h_exec.record_batch().num_rows(), want_keys.len());
 
     let out_r = out.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
     let out_c = out.column(1).as_any().downcast_ref::<Int32Array>().unwrap();

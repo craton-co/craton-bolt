@@ -2336,7 +2336,7 @@ fn try_execute_fused_resident_inner(
                 module_path!(),
                 DIRECT_GB_ENTRY,
                 &(
-                    "direct_gb_v4",
+                    "direct_gb_v7",
                     shmem_slots,
                     &pre_spec_no_val,
                     &fused_keys,

@@ -1172,19 +1172,18 @@ pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
     emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_done, idx, n_rows)?;
     emit_fmt!(b, "@{} bra FUSED_LOOP_END;", p_done)?;
 
-    for op in &pred_ops {
-        emit_op(
-            &mut b,
-            op,
-            &spec.inputs,
-            &input_ptrs,
-            &[],
-            &input_validity_ptrs,
-            input_encodings,
-            &input_dict_ptrs,
-            &idx,
-        )?;
-    }
+    emit_ops_with_fma(
+        &mut b,
+        &pred_ops,
+        &spec.inputs,
+        &input_ptrs,
+        &[],
+        &input_validity_ptrs,
+        input_encodings,
+        &input_dict_ptrs,
+        &idx,
+        &store_sources,
+    )?;
 
     if let Some(pred_reg) = spec.predicate {
         let p_skip = b.alloc.alloc("p");
@@ -1192,19 +1191,18 @@ pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
         emit_fmt!(b, "@{} bra FUSED_LOOP_NEXT;", p_skip)?;
     }
 
-    for op in &post_ops {
-        emit_op(
-            &mut b,
-            op,
-            &spec.inputs,
-            &input_ptrs,
-            &[],
-            &input_validity_ptrs,
-            input_encodings,
-            &input_dict_ptrs,
-            &idx,
-        )?;
-    }
+    emit_ops_with_fma(
+        &mut b,
+        &post_ops,
+        &spec.inputs,
+        &input_ptrs,
+        &[],
+        &input_validity_ptrs,
+        input_encodings,
+        &input_dict_ptrs,
+        &idx,
+        &store_sources,
+    )?;
 
     emit_fmt!(b, "add.u64 {}, {}, 1;", surv_acc, surv_acc)?;
 
@@ -1902,6 +1900,7 @@ fn emit_fused_slot_accumulators(
     input_validity_ptrs: &[Option<String>],
     store_sources: &[Option<StoredSource>],
     bail_label: &str,
+    label_suffix: &str,
 ) -> BoltResult<()> {
     enum WarpAcc {
         None,
@@ -2374,10 +2373,12 @@ fn emit_fused_slot_accumulators(
         emit_fmt!(b, "sub.u32 {}, {}, 1;", r_pm1, r_peers)?;
         emit_fmt!(b, "and.b32 {}, {}, {};", r_rem_init, r_peers, r_pm1)?;
         emit_fmt!(b, "selp.b32 {}, {}, 0, {};", r_rem, r_rem_init, p_leader)?;
-        b.emit_label("WCOAL_LOOP")?;
+        let l_wcoal_loop = format!("WCOAL_LOOP{label_suffix}");
+        let l_wcoal_done = format!("WCOAL_DONE{label_suffix}");
+        b.emit_label(&l_wcoal_loop)?;
         emit_fmt!(b, "setp.ne.u32 {}, {}, 0;", p_has, r_rem)?;
         emit_fmt!(b, "vote.sync.any.pred {}, {}, {};", p_any, p_has, r_act)?;
-        emit_fmt!(b, "@!{} bra WCOAL_DONE;", p_any)?;
+        emit_fmt!(b, "@!{} bra {};", p_any, l_wcoal_done)?;
         emit_fmt!(b, "brev.b32 {}, {};", r_rev, r_rem)?;
         emit_fmt!(b, "clz.b32 {}, {};", r_src_cand, r_rev)?;
         emit_fmt!(
@@ -2679,12 +2680,12 @@ fn emit_fused_slot_accumulators(
         }
         emit_fmt!(b, "sub.u32 {}, {}, 1;", r_rm1, r_rem)?;
         emit_fmt!(b, "and.b32 {}, {}, {};", r_rem, r_rem, r_rm1)?;
-        emit_fmt!(b, "bra WCOAL_LOOP;")?;
-        b.emit_label("WCOAL_DONE")?;
+        emit_fmt!(b, "bra WCOAL_LOOP{};", label_suffix)?;
+        b.emit_label(&format!("WCOAL_DONE{label_suffix}"))?;
     }
 
     // 4. Only the lowest-lane leader per unique slot in the warp writes to global memory.
-    emit_fmt!(b, "@!{} bra WCOAL_SKIP;", p_leader)?;
+    emit_fmt!(b, "@!{} bra WCOAL_SKIP{};", p_leader, label_suffix)?;
 
     if let Some(pptr) = present_bits_ptr {
         let r_widx = b.alloc.alloc("r");
@@ -2740,7 +2741,7 @@ fn emit_fused_slot_accumulators(
         if let Some(ref r_vcnt) = warp_vcnts[i] {
             let p_vz = b.alloc.alloc("p");
             emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_vz, r_vcnt)?;
-            emit_fmt!(b, "@{} bra WVC_SKIP_{};", p_vz, i)?;
+            emit_fmt!(b, "@{} bra WVC_SKIP{}_{};", p_vz, label_suffix, i)?;
             if let Some(vc_ptr) = val_cnt_ptrs.get(i).and_then(|o| o.as_deref()) {
                 let off4 = b.alloc.alloc("rd");
                 let addr = b.alloc.alloc("rd");
@@ -2752,7 +2753,7 @@ fn emit_fused_slot_accumulators(
         }
         let Some(acc_ptr) = agg_ptrs[i].as_ref() else {
             if warp_vcnts[i].is_some() {
-                b.emit_label(&format!("WVC_SKIP_{i}"))?;
+                b.emit_label(&format!("WVC_SKIP{label_suffix}_{i}"))?;
             }
             continue;
         };
@@ -3050,10 +3051,10 @@ fn emit_fused_slot_accumulators(
             }
         }
         if warp_vcnts[i].is_some() {
-            b.emit_label(&format!("WVC_SKIP_{i}"))?;
+            b.emit_label(&format!("WVC_SKIP{label_suffix}_{i}"))?;
         }
     }
-    b.emit_label("WCOAL_SKIP")?;
+    b.emit_label(&format!("WCOAL_SKIP{label_suffix}"))?;
     Ok(())
 }
 
@@ -3285,19 +3286,18 @@ pub(crate) fn compile_fused_groupby_kernel_encoded(
     emit_fmt!(b, "@{} bra DONE;", p_early)?;
 
     let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
-    for op in &pred_ops {
-        emit_op(
-            &mut b,
-            op,
-            &spec.inputs,
-            &input_ptrs,
-            &[],
-            &input_validity_ptrs,
-            input_encodings,
-            &input_dict_ptrs,
-            &tid,
-        )?;
-    }
+    emit_ops_with_fma(
+        &mut b,
+        &pred_ops,
+        &spec.inputs,
+        &input_ptrs,
+        &[],
+        &input_validity_ptrs,
+        input_encodings,
+        &input_dict_ptrs,
+        &tid,
+        &store_sources,
+    )?;
 
     if let Some(pred_reg) = spec.predicate {
         let p_skip = b.alloc.alloc("p");
@@ -3305,19 +3305,18 @@ pub(crate) fn compile_fused_groupby_kernel_encoded(
         emit_fmt!(b, "@{} bra ROW_NEXT;", p_skip)?;
     }
 
-    for op in &post_ops {
-        emit_op(
-            &mut b,
-            op,
-            &spec.inputs,
-            &input_ptrs,
-            &[],
-            &input_validity_ptrs,
-            input_encodings,
-            &input_dict_ptrs,
-            &tid,
-        )?;
-    }
+    emit_ops_with_fma(
+        &mut b,
+        &post_ops,
+        &spec.inputs,
+        &input_ptrs,
+        &[],
+        &input_validity_ptrs,
+        input_encodings,
+        &input_dict_ptrs,
+        &tid,
+        &store_sources,
+    )?;
 
     let encode_key_u64 = |b: &mut PtxBuilder, gk: FusedGroupKey| -> BoltResult<String> {
         let src_reg = match store_sources.get(gk.out_col).and_then(|o| *o) {
@@ -3493,6 +3492,7 @@ pub(crate) fn compile_fused_groupby_kernel_encoded(
         &input_validity_ptrs,
         &store_sources,
         "OVERFLOW",
+        "",
     )?;
 
     b.emit_label("ROW_NEXT")?;
@@ -3886,19 +3886,18 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
     emit_fmt!(b, "@{} bra {};", p_oob, loop_exit_label)?;
 
     let (pred_ops, post_ops) = split_predicate_ops(&compute_ops, spec.predicate);
-    for op in &pred_ops {
-        emit_op(
-            &mut b,
-            op,
-            &spec.inputs,
-            &input_ptrs,
-            &[],
-            &input_validity_ptrs,
-            input_encodings,
-            &input_dict_ptrs,
-            &tid,
-        )?;
-    }
+    emit_ops_with_fma(
+        &mut b,
+        &pred_ops,
+        &spec.inputs,
+        &input_ptrs,
+        &[],
+        &input_validity_ptrs,
+        input_encodings,
+        &input_dict_ptrs,
+        &tid,
+        &store_sources,
+    )?;
 
     if let Some(pred_reg) = spec.predicate {
         let p_skip = b.alloc.alloc("p");
@@ -3906,19 +3905,18 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         emit_fmt!(b, "@{} bra ROW_NEXT;", p_skip)?;
     }
 
-    for op in &post_ops {
-        emit_op(
-            &mut b,
-            op,
-            &spec.inputs,
-            &input_ptrs,
-            &[],
-            &input_validity_ptrs,
-            input_encodings,
-            &input_dict_ptrs,
-            &tid,
-        )?;
-    }
+    emit_ops_with_fma(
+        &mut b,
+        &post_ops,
+        &spec.inputs,
+        &input_ptrs,
+        &[],
+        &input_validity_ptrs,
+        input_encodings,
+        &input_dict_ptrs,
+        &tid,
+        &store_sources,
+    )?;
 
     let emit_idx = |b: &mut PtxBuilder, gk: FusedGroupKey, min_rl: &str| -> BoltResult<String> {
         let src_reg = match store_sources.get(gk.out_col).and_then(|o| *o) {
@@ -4110,6 +4108,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
             &input_validity_ptrs,
             &store_sources,
             "DONE",
+            "",
         )?;
     }
 
@@ -9643,6 +9642,179 @@ pub(crate) fn compile_direct_compact_512_kernel(
         Some(64),
     )?;
     Ok(out)
+}
+
+/// Emit a slice of ops, fusing adjacent `Mul` + `Add`/`Sub` on `Float64`
+/// into a single `fma.rn.f64` when the intermediate product is single-use.
+#[allow(clippy::too_many_arguments)]
+fn emit_ops_with_fma(
+    b: &mut PtxBuilder,
+    ops: &[&Op],
+    inputs: &[crate::plan::physical_plan::ColumnIO],
+    input_ptrs: &[String],
+    output_ptrs: &[String],
+    input_validity_ptrs: &[Option<String>],
+    input_encodings: &[ColumnEncoding],
+    input_dict_ptrs: &[Option<String>],
+    tid: &str,
+    store_sources: &[Option<StoredSource>],
+) -> BoltResult<()> {
+    let mut uses: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    let mut bump = |r: Reg| {
+        *uses.entry(r.id()).or_insert(0) += 1;
+    };
+    for ss in store_sources.iter().flatten() {
+        match *ss {
+            StoredSource::Single(r, _) => bump(r),
+            StoredSource::Pair128(lo, hi, _) => {
+                bump(lo);
+                bump(hi);
+            }
+        }
+    }
+    for op in ops {
+        match *op {
+            Op::Cast { src, .. } | Op::Not { src, .. } | Op::WidenToI128 { src, .. } | Op::F64ToI128 { src, .. } | Op::Store { src, .. } => bump(*src),
+            Op::Binary { lhs, rhs, .. } => {
+                bump(*lhs);
+                bump(*rhs);
+            }
+            Op::Cmp128 { a_lo, a_hi, b_lo, b_hi, .. } => {
+                bump(*a_lo);
+                bump(*a_hi);
+                bump(*b_lo);
+                bump(*b_hi);
+            }
+            Op::Select { cond, then_val, else_val, .. } => {
+                bump(*cond);
+                bump(*then_val);
+                bump(*else_val);
+            }
+            Op::Add128 { a_lo, a_hi, b_lo, b_hi, .. }
+            | Op::Sub128 { a_lo, a_hi, b_lo, b_hi, .. }
+            | Op::Mul128 { a_lo, a_hi, b_lo, b_hi, .. }
+            | Op::Div128 { a_lo, a_hi, b_lo, b_hi, .. } => {
+                bump(*a_lo);
+                bump(*a_hi);
+                bump(*b_lo);
+                bump(*b_hi);
+            }
+            Op::Select128 { cond, then_lo, then_hi, else_lo, else_hi, .. } => {
+                bump(*cond);
+                bump(*then_lo);
+                bump(*then_hi);
+                bump(*else_lo);
+                bump(*else_hi);
+            }
+            Op::NarrowI128ToInt { src_lo, src_hi, .. } | Op::I128ToF64 { src_lo, src_hi, .. } | Op::Store128 { src_lo, src_hi, .. } => {
+                bump(*src_lo);
+                bump(*src_hi);
+            }
+            Op::LoadColumn { .. } | Op::Const { .. } | Op::IsNullCheck { .. } | Op::LoadColumn128 { .. } | Op::Const128 { .. } => {}
+        }
+    }
+
+    let mut const_f64: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+    let mut i = 0usize;
+    while i < ops.len() {
+        if let Op::Const {
+            dst,
+            lit: Literal::Float64(v),
+        } = *ops[i]
+        {
+            const_f64.insert(dst.id(), v);
+        }
+
+        if i + 1 < ops.len() {
+            if let (
+                Op::Binary {
+                    dst: t,
+                    op: BinaryOp::Mul,
+                    lhs: a,
+                    rhs: rhs_m,
+                    dtype: DataType::Float64,
+                    result_dtype: DataType::Float64,
+                },
+                Op::Binary {
+                    dst: out,
+                    op: op2 @ (BinaryOp::Add | BinaryOp::Sub),
+                    lhs: l2,
+                    rhs: r2,
+                    dtype: DataType::Float64,
+                    result_dtype: DataType::Float64,
+                },
+            ) = (ops[i], ops[i + 1])
+            {
+                if uses.get(&t.id()).copied().unwrap_or(0) == 1 {
+                    let fused = match *op2 {
+                        BinaryOp::Add if l2 == t || r2 == t => {
+                            let c = if l2 == t { *r2 } else { *l2 };
+                            let ra = b.alloc.get(*a)?.to_string();
+                            let rb = b.alloc.get(*rhs_m)?.to_string();
+                            let rc = b.alloc.get(c)?.to_string();
+                            let rout = b.alloc.assign(*out, DataType::Float64)?;
+                            emit_fmt!(b, "fma.rn.f64 {}, {}, {}, {};", rout, ra, rb, rc)?;
+                            true
+                        }
+                        BinaryOp::Sub if r2 == t => {
+                            // `c - (a * rhs_m)` -> `fma(var, -const, c)` when one factor is const.
+                            if let Some(&vc) = const_f64.get(&rhs_m.id()) {
+                                let neg = b.alloc.alloc("fd");
+                                emit_fmt!(b, "mov.f64 {}, 0d{:016x};", neg, (-vc).to_bits())?;
+                                let ra = b.alloc.get(*a)?.to_string();
+                                let rc = b.alloc.get(*l2)?.to_string();
+                                let rout = b.alloc.assign(*out, DataType::Float64)?;
+                                emit_fmt!(b, "fma.rn.f64 {}, {}, {}, {};", rout, ra, neg, rc)?;
+                                true
+                            } else if let Some(&vc) = const_f64.get(&a.id()) {
+                                let neg = b.alloc.alloc("fd");
+                                emit_fmt!(b, "mov.f64 {}, 0d{:016x};", neg, (-vc).to_bits())?;
+                                let rb = b.alloc.get(*rhs_m)?.to_string();
+                                let rc = b.alloc.get(*l2)?.to_string();
+                                let rout = b.alloc.assign(*out, DataType::Float64)?;
+                                emit_fmt!(b, "fma.rn.f64 {}, {}, {}, {};", rout, rb, neg, rc)?;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        BinaryOp::Sub if l2 == t => {
+                            if let Some(&vc) = const_f64.get(&r2.id()) {
+                                let neg = b.alloc.alloc("fd");
+                                emit_fmt!(b, "mov.f64 {}, 0d{:016x};", neg, (-vc).to_bits())?;
+                                let ra = b.alloc.get(*a)?.to_string();
+                                let rb = b.alloc.get(*rhs_m)?.to_string();
+                                let rout = b.alloc.assign(*out, DataType::Float64)?;
+                                emit_fmt!(b, "fma.rn.f64 {}, {}, {}, {};", rout, ra, rb, neg)?;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if fused {
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        emit_op(
+            b,
+            ops[i],
+            inputs,
+            input_ptrs,
+            output_ptrs,
+            input_validity_ptrs,
+            input_encodings,
+            input_dict_ptrs,
+            tid,
+        )?;
+        i += 1;
+    }
+    Ok(())
 }
 
 /// Lower a single non-Store op (or a Store, addressing into the right output column).
@@ -15924,5 +16096,99 @@ mod temporal_plan_tests {
                 "expected warp-leader coalescing instructions in PTX, got:\n{ptx}"
             );
         }
+    }
+
+    #[test]
+    fn direct_groupby_emits_fma_for_sub_mul_const() {
+        use super::*;
+        use crate::plan::logical_plan::{BinaryOp, DataType, Literal};
+        use crate::plan::physical_plan::{ColumnIO, KernelSpec, Op, Reg};
+        let spec = KernelSpec {
+            inputs: vec![
+                ColumnIO {
+                    name: "k".into(),
+                    dtype: DataType::Int32,
+                },
+                ColumnIO {
+                    name: "d".into(),
+                    dtype: DataType::Float64,
+                },
+            ],
+            outputs: vec![
+                ColumnIO {
+                    name: "k".into(),
+                    dtype: DataType::Int32,
+                },
+                ColumnIO {
+                    name: "v".into(),
+                    dtype: DataType::Float64,
+                },
+            ],
+            ops: vec![
+                Op::LoadColumn {
+                    dst: Reg(0),
+                    col_idx: 0,
+                    dtype: DataType::Int32,
+                },
+                Op::Store {
+                    src: Reg(0),
+                    col_idx: 0,
+                    dtype: DataType::Int32,
+                },
+                Op::Const {
+                    dst: Reg(1),
+                    lit: Literal::Float64(1.0),
+                },
+                Op::LoadColumn {
+                    dst: Reg(2),
+                    col_idx: 1,
+                    dtype: DataType::Float64,
+                },
+                Op::Const {
+                    dst: Reg(3),
+                    lit: Literal::Float64(0.01),
+                },
+                Op::Binary {
+                    dst: Reg(4),
+                    op: BinaryOp::Mul,
+                    lhs: Reg(2),
+                    rhs: Reg(3),
+                    dtype: DataType::Float64,
+                    result_dtype: DataType::Float64,
+                },
+                Op::Binary {
+                    dst: Reg(5),
+                    op: BinaryOp::Sub,
+                    lhs: Reg(1),
+                    rhs: Reg(4),
+                    dtype: DataType::Float64,
+                    result_dtype: DataType::Float64,
+                },
+                Op::Store {
+                    src: Reg(5),
+                    col_idx: 1,
+                    dtype: DataType::Float64,
+                },
+            ],
+            predicate: None,
+            register_count: 6,
+            input_has_validity: vec![false, false],
+            output_has_validity: vec![false, false],
+        };
+        let keys = [FusedGroupKey {
+            out_col: 0,
+            dtype: DataType::Int32,
+        }];
+        let aggs = [FusedGroupAgg::Reduce {
+            out_col: 1,
+            op: ReduceOp::Sum,
+            in_dtype: DataType::Float64,
+        }];
+        let ptx = compile_direct_groupby_kernel(&spec, &keys, &aggs, None, "bolt_dgb_fma")
+            .expect("dgb fma");
+        assert!(
+            ptx.contains("fma.rn.f64"),
+            "expected fma.rn.f64 in PTX, got:\n{ptx}"
+        );
     }
 }
