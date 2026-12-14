@@ -332,39 +332,114 @@ fn try_narrow_i32(vals: &[i32], no_nulls: bool) -> Option<(Vec<u8>, u8, i32, i32
     }
 }
 
-/// Dictionary-encode a non-null `f64` slice when distinct bit patterns `<= 65_536`.
+/// Dictionary-encode a non-null `f64` slice when distinct bit patterns `<= 4_096`
+/// (32 KiB dictionary fits in GPU L1/Tex cache, avoiding L2 gather misses).
 // shortcut: skips compression when null_count > 0, generalize if nullable columns need it
 fn try_dict_encode_f64(vals: &[f64], no_nulls: bool) -> Option<(Vec<u8>, u8, Vec<f64>)> {
     if !no_nulls || vals.len() < COMPRESS_MIN_ROWS {
         return None;
     }
-    const MAX_DICT: usize = 65_536;
-    const HT_MASK: usize = 131_072 - 1;
+    const MAX_DICT: usize = 4_096;
+    const HT_MASK: usize = 8_192 - 1;
+    #[inline]
+    fn hash_f64_bits(bits: u64) -> usize {
+        ((bits.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 51) as usize & HT_MASK
+    }
+
     // `(key_bits, index_plus_1)` — `0` in `index_plus_1` marks an empty slot.
     let mut ht: Vec<(u64, u32)> = vec![(0, 0); HT_MASK + 1];
     let mut dict: Vec<f64> = Vec::with_capacity(256);
-    let mut indices: Vec<u16> = Vec::with_capacity(vals.len());
 
-    for &v in vals {
-        let bits = v.to_bits();
-        let mut slot = ((bits.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 47) as usize & HT_MASK;
-        loop {
-            let (k, idx1) = ht[slot];
-            if idx1 == 0 {
-                if dict.len() >= MAX_DICT {
-                    return None;
+    fn insert_seq(
+        vals: &[f64],
+        start: usize,
+        end: usize,
+        ht: &mut [(u64, u32)],
+        dict: &mut Vec<f64>,
+        indices: &mut [u16],
+    ) -> bool {
+        for i in start..end {
+            let v = vals[i];
+            let bits = v.to_bits();
+            let mut slot = hash_f64_bits(bits);
+            loop {
+                let (k, idx1) = ht[slot];
+                if idx1 == 0 {
+                    if dict.len() >= MAX_DICT {
+                        return false;
+                    }
+                    let new_idx = dict.len() as u16;
+                    dict.push(v);
+                    ht[slot] = (bits, (new_idx as u32) + 1);
+                    indices[i] = new_idx;
+                    break;
                 }
-                let new_idx = dict.len() as u16;
-                dict.push(v);
-                ht[slot] = (bits, (new_idx as u32) + 1);
-                indices.push(new_idx);
-                break;
+                if k == bits {
+                    indices[i] = (idx1 - 1) as u16;
+                    break;
+                }
+                slot = (slot + 1) & HT_MASK;
             }
-            if k == bits {
-                indices.push((idx1 - 1) as u16);
-                break;
+        }
+        true
+    }
+
+    // 1. Sample prefix sequentially so high-cardinality columns bail out in < 1 ms.
+    let sample_len = vals.len().min(65_536);
+    let mut indices: Vec<u16> = vec![0; vals.len()];
+    if !insert_seq(vals, 0, sample_len, &mut ht, &mut dict, &mut indices) {
+        return None;
+    }
+
+    // 2. For large arrays, encode the tail in parallel against the frozen sample table;
+    //    any chunk that encounters an unseen value falls back to sequential insert.
+    if vals.len() > sample_len {
+        if vals.len() >= 262_144 {
+            let n_threads = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(1, 16);
+            let tail_vals = &vals[sample_len..];
+            let tail_idx = &mut indices[sample_len..];
+            let chunk = tail_vals.len().div_ceil(n_threads).max(1);
+            let ht_ref = &ht;
+            let results: Vec<bool> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for (vc, ic) in tail_vals.chunks(chunk).zip(tail_idx.chunks_mut(chunk)) {
+                    handles.push(s.spawn(move || {
+                        for (&v, out) in vc.iter().zip(ic.iter_mut()) {
+                            let bits = v.to_bits();
+                            let mut slot = hash_f64_bits(bits);
+                            loop {
+                                let (k, idx1) = ht_ref[slot];
+                                if idx1 == 0 {
+                                    return false;
+                                }
+                                if k == bits {
+                                    *out = (idx1 - 1) as u16;
+                                    break;
+                                }
+                                slot = (slot + 1) & HT_MASK;
+                            }
+                        }
+                        true
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or(false))
+                    .collect()
+            });
+            for (c_idx, ok) in results.into_iter().enumerate() {
+                if !ok {
+                    let s = sample_len + c_idx * chunk;
+                    let e = (s + chunk).min(vals.len());
+                    if !insert_seq(vals, s, e, &mut ht, &mut dict, &mut indices) {
+                        return None;
+                    }
+                }
             }
-            slot = (slot + 1) & HT_MASK;
+        } else if !insert_seq(vals, sample_len, vals.len(), &mut ht, &mut dict, &mut indices) {
+            return None;
         }
     }
 

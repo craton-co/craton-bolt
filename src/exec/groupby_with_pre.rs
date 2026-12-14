@@ -685,6 +685,88 @@ fn infer_key_output_bounds(
         }
     }
 
+    let pred_col_bounds: HashMap<usize, (i128, i128)> = if let Some(pred_reg) = pre_spec.predicate {
+        let mut reg_col: HashMap<Reg, usize> = HashMap::new();
+        let mut reg_const: HashMap<Reg, i128> = HashMap::new();
+        let mut reg_preds: HashMap<Reg, Vec<(usize, i128, i128)>> = HashMap::new();
+        for op in &pre_spec.ops {
+            match *op {
+                Op::LoadColumn { dst, col_idx, .. } => {
+                    reg_col.insert(dst, col_idx);
+                }
+                Op::Const { dst, ref lit } => {
+                    let c = match *lit {
+                        Literal::Int32(v) | Literal::Date32(v) => Some(i128::from(v)),
+                        Literal::Int64(v) | Literal::Timestamp(v, _, _) => Some(i128::from(v)),
+                        _ => None,
+                    };
+                    if let Some(v) = c {
+                        reg_const.insert(dst, v);
+                    }
+                }
+                Op::Binary {
+                    dst,
+                    op: bop,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    if bop == BinaryOp::And {
+                        if let (Some(l), Some(r)) = (reg_preds.get(&lhs), reg_preds.get(&rhs)) {
+                            let mut merged = l.clone();
+                            merged.extend_from_slice(r);
+                            reg_preds.insert(dst, merged);
+                        } else if let Some(l) = reg_preds.get(&lhs) {
+                            reg_preds.insert(dst, l.clone());
+                        } else if let Some(r) = reg_preds.get(&rhs) {
+                            reg_preds.insert(dst, r.clone());
+                        }
+                    } else if let (Some(&col_idx), Some(&c)) =
+                        (reg_col.get(&lhs), reg_const.get(&rhs))
+                    {
+                        let b = match bop {
+                            BinaryOp::Lt => Some((i128::MIN, c.saturating_sub(1))),
+                            BinaryOp::LtEq => Some((i128::MIN, c)),
+                            BinaryOp::Gt => Some((c.saturating_add(1), i128::MAX)),
+                            BinaryOp::GtEq => Some((c, i128::MAX)),
+                            BinaryOp::Eq => Some((c, c)),
+                            _ => None,
+                        };
+                        if let Some((lo, hi)) = b {
+                            reg_preds.insert(dst, vec![(col_idx, lo, hi)]);
+                        }
+                    } else if let (Some(&c), Some(&col_idx)) =
+                        (reg_const.get(&lhs), reg_col.get(&rhs))
+                    {
+                        let b = match bop {
+                            BinaryOp::Lt => Some((c.saturating_add(1), i128::MAX)),
+                            BinaryOp::LtEq => Some((c, i128::MAX)),
+                            BinaryOp::Gt => Some((i128::MIN, c.saturating_sub(1))),
+                            BinaryOp::GtEq => Some((i128::MIN, c)),
+                            BinaryOp::Eq => Some((c, c)),
+                            _ => None,
+                        };
+                        if let Some((lo, hi)) = b {
+                            reg_preds.insert(dst, vec![(col_idx, lo, hi)]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = HashMap::new();
+        if let Some(list) = reg_preds.get(&pred_reg) {
+            for &(col_idx, lo, hi) in list {
+                let entry = out.entry(col_idx).or_insert((i128::MIN, i128::MAX));
+                entry.0 = entry.0.max(lo);
+                entry.1 = entry.1.min(hi);
+            }
+        }
+        out
+    } else {
+        HashMap::new()
+    };
+
     let mut in_cache: Vec<Option<Option<(i128, i128)>>> = vec![None; pre_spec.inputs.len()];
     let mut reg_bounds: HashMap<Reg, (i128, i128)> = HashMap::new();
     let mut out_bounds: Vec<Option<(i64, i64)>> = vec![None; pre_spec.outputs.len()];
@@ -699,7 +781,7 @@ fn infer_key_output_bounds(
                 let b_opt = match in_cache.get(*col_idx).copied().flatten() {
                     Some(cached) => cached,
                     None => {
-                        let computed = if let Some((lo, hi)) =
+                        let base = if let Some((lo, hi)) =
                             known_input_bounds.get(*col_idx).copied().flatten()
                         {
                             Some((i128::from(lo), i128::from(hi)))
@@ -719,6 +801,19 @@ fn infer_key_output_bounds(
                                 _ => None,
                             }
                         };
+                        let computed = base.map(|(lo, hi)| {
+                            if let Some(&(f_lo, f_hi)) = pred_col_bounds.get(col_idx) {
+                                let n_lo = lo.max(f_lo);
+                                let n_hi = hi.min(f_hi);
+                                if n_lo <= n_hi {
+                                    (n_lo, n_hi)
+                                } else {
+                                    (lo, lo)
+                                }
+                            } else {
+                                (lo, hi)
+                            }
+                        });
                         if let Some(slot) = in_cache.get_mut(*col_idx) {
                             *slot = Some(computed);
                         }
