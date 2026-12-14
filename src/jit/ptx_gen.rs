@@ -3707,9 +3707,32 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
     emit_fmt!(b, "mad.lo.u32 {}, {}, {}, {};", tid, ctaid, ntid, tid_x)?;
     emit_fmt!(b, "mul.lo.u32 {}, {}, {};", stride, nctaid, ntid)?;
 
+    const NUM_WARPS: u32 = FUSED_GROUPBY_BLOCK_SIZE / 32;
     let mut shmem_decls = String::new();
     let shmem_ptrs = if let Some(s_slots) = shmem_slots {
         let pres_bytes = s_slots.div_ceil(4) * 4;
+        let cnt_b = if needs_count { s_slots * 4 } else { 0 };
+        let agg_b: u32 = aggs
+            .iter()
+            .map(|agg| match *agg {
+                FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => 0,
+                FusedGroupAgg::Avg { .. } => s_slots * 8,
+                FusedGroupAgg::Reduce { op, in_dtype, .. } => {
+                    let is_32b = matches!(
+                        (op, in_dtype),
+                        (
+                            ReduceOp::Min | ReduceOp::Max,
+                            DataType::Int32 | DataType::Date32
+                        )
+                    );
+                    s_slots * if is_32b { 4 } else { 8 }
+                }
+            })
+            .sum();
+        let per_warp = pres_bytes + NUM_WARPS * (cnt_b + agg_b) <= 24_576;
+        let shmem_mult = if per_warp { NUM_WARPS } else { 1 };
+        let acc_slots = s_slots * shmem_mult;
+
         writeln!(shmem_decls, "\t.shared .align 4 .b8 s_pres[{pres_bytes}];").map_err(write_err)?;
         let spres = b.alloc.alloc("rd");
         emit_fmt!(b, "mov.u64 {}, s_pres;", spres)?;
@@ -3718,7 +3741,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
             writeln!(
                 shmem_decls,
                 "\t.shared .align 4 .b8 s_cnt[{}];",
-                s_slots * 4
+                acc_slots * 4
             )
             .map_err(write_err)?;
             let rd = b.alloc.alloc("rd");
@@ -3736,7 +3759,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                     writeln!(
                         shmem_decls,
                         "\t.shared .align 8 .b8 s_acc_{i}[{}];",
-                        s_slots * 8
+                        acc_slots * 8
                     )
                     .map_err(write_err)?;
                     let rd = b.alloc.alloc("rd");
@@ -3755,7 +3778,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                     writeln!(
                         shmem_decls,
                         "\t.shared .align {elem_b} .b8 s_acc_{i}[{}];",
-                        s_slots * elem_b
+                        acc_slots * elem_b
                     )
                     .map_err(write_err)?;
                     let rd = b.alloc.alloc("rd");
@@ -3765,12 +3788,13 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
             }
         }
 
-        // Initialize per-block shared arrays.
+        // Initialize per-block `s_pres` and per-block or per-warp accumulators.
         let s_idx = b.alloc.alloc("r");
         let p_sinit_end = b.alloc.alloc("p");
+        let p_spres_ok = b.alloc.alloc("p");
         emit_fmt!(b, "mov.u32 {}, {};", s_idx, tid_x)?;
         b.emit_label("SHMEM_INIT_LOOP")?;
-        emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_sinit_end, s_idx, s_slots)?;
+        emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_sinit_end, s_idx, acc_slots)?;
         emit_fmt!(b, "@{} bra SHMEM_INIT_DONE;", p_sinit_end)?;
         let so1 = b.alloc.alloc("rd");
         let so4 = b.alloc.alloc("rd");
@@ -3779,8 +3803,9 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         emit_fmt!(b, "cvt.u64.u32 {}, {};", so1, s_idx)?;
         emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", so4, s_idx)?;
         emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", so8, s_idx)?;
+        emit_fmt!(b, "setp.lt.u32 {}, {}, {};", p_spres_ok, s_idx, s_slots)?;
         emit_fmt!(b, "add.u64 {}, {}, {};", sp_a, spres, so1)?;
-        emit_fmt!(b, "st.shared.u8 [{}], 0;", sp_a)?;
+        emit_fmt!(b, "@{} st.shared.u8 [{}], 0;", p_spres_ok, sp_a)?;
         if let Some(sc) = &scnt {
             let ca = b.alloc.alloc("rd");
             emit_fmt!(b, "add.u64 {}, {}, {};", ca, sc, so4)?;
@@ -3838,7 +3863,14 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         emit_fmt!(b, "bra SHMEM_INIT_LOOP;")?;
         b.emit_label("SHMEM_INIT_DONE")?;
         b.emit("bar.sync 0;")?;
-        Some((s_slots, spres, scnt, saccs))
+        let warp_id = if per_warp {
+            let wid = b.alloc.alloc("r");
+            emit_fmt!(b, "shr.u32 {}, {}, 5;", wid, tid_x)?;
+            Some(wid)
+        } else {
+            None
+        };
+        Some((s_slots, spres, scnt, saccs, warp_id))
     } else {
         None
     };
@@ -3938,16 +3970,23 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         idx0
     };
 
-    if let Some((_, ref spres, ref scnt, ref saccs)) = shmem_ptrs {
+    if let Some((s_slots, ref spres, ref scnt, ref saccs, ref warp_id)) = shmem_ptrs {
         let so1 = b.alloc.alloc("rd");
         let so4 = b.alloc.alloc("rd");
         let so8 = b.alloc.alloc("rd");
         let spa = b.alloc.alloc("rd");
         emit_fmt!(b, "cvt.u64.u32 {}, {};", so1, slot)?;
-        emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", so4, slot)?;
-        emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", so8, slot)?;
         emit_fmt!(b, "add.u64 {}, {}, {};", spa, spres, so1)?;
         emit_fmt!(b, "st.shared.u8 [{}], 1;", spa)?;
+        let wslot = if let Some(wid) = warp_id {
+            let ws = b.alloc.alloc("r");
+            emit_fmt!(b, "mad.lo.u32 {}, {}, {}, {};", ws, wid, s_slots, slot)?;
+            ws
+        } else {
+            slot.clone()
+        };
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", so4, wslot)?;
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", so8, wslot)?;
         if let Some(sc) = scnt {
             let ca = b.alloc.alloc("rd");
             let ign = b.alloc.alloc("r");
@@ -4078,7 +4117,8 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
     emit_fmt!(b, "add.u32 {}, {}, {};", tid, tid, stride)?;
     emit_fmt!(b, "bra ROW_LOOP;")?;
 
-    if let Some((s_slots, spres, scnt, saccs)) = shmem_ptrs {
+    if let Some((s_slots, spres, scnt, saccs, warp_id)) = shmem_ptrs {
+        let n_warps = if warp_id.is_some() { NUM_WARPS } else { 1 };
         b.emit_label("SHMEM_FLUSH")?;
         b.emit("bar.sync 0;")?;
         let f_idx = b.alloc.alloc("r");
@@ -4137,6 +4177,11 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
             let ign = b.alloc.alloc("r");
             emit_fmt!(b, "add.u64 {}, {}, {};", sca, sc, fo4)?;
             emit_fmt!(b, "ld.shared.u32 {}, [{}];", scv, sca)?;
+            for w in 1..n_warps {
+                let wv = b.alloc.alloc("r");
+                emit_fmt!(b, "ld.shared.u32 {}, [{}+{}];", wv, sca, w * s_slots * 4)?;
+                emit_fmt!(b, "add.u32 {}, {}, {};", scv, scv, wv)?;
+            }
             emit_fmt!(b, "add.s64 {}, {}, {};", gca, gc, fo4)?;
             emit_fmt!(b, "atom.global.add.u32 {}, [{}], {};", ign, gca, scv)?;
         }
@@ -4154,6 +4199,11 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                     let ign = b.alloc.alloc("fd");
                     emit_fmt!(b, "add.u64 {}, {}, {};", saa, sa, fo8)?;
                     emit_fmt!(b, "ld.shared.f64 {}, [{}];", v, saa)?;
+                    for w in 1..n_warps {
+                        let wv = b.alloc.alloc("fd");
+                        emit_fmt!(b, "ld.shared.f64 {}, [{}+{}];", wv, saa, w * s_slots * 8)?;
+                        emit_fmt!(b, "add.f64 {}, {}, {};", v, v, wv)?;
+                    }
                     emit_fmt!(b, "add.s64 {}, {}, {};", gaa, ga, fo8)?;
                     emit_fmt!(b, "atom.global.add.f64 {}, [{}], {};", ign, gaa, v)?;
                 }
@@ -4163,6 +4213,11 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                         let ign = b.alloc.alloc("rl");
                         emit_fmt!(b, "add.u64 {}, {}, {};", saa, sa, fo8)?;
                         emit_fmt!(b, "ld.shared.u64 {}, [{}];", v, saa)?;
+                        for w in 1..n_warps {
+                            let wv = b.alloc.alloc("rl");
+                            emit_fmt!(b, "ld.shared.u64 {}, [{}+{}];", wv, saa, w * s_slots * 8)?;
+                            emit_fmt!(b, "add.u64 {}, {}, {};", v, v, wv)?;
+                        }
                         emit_fmt!(b, "add.s64 {}, {}, {};", gaa, ga, fo8)?;
                         emit_fmt!(b, "atom.global.add.u64 {}, [{}], {};", ign, gaa, v)?;
                     }
@@ -4171,6 +4226,11 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                         let ign = b.alloc.alloc("fd");
                         emit_fmt!(b, "add.u64 {}, {}, {};", saa, sa, fo8)?;
                         emit_fmt!(b, "ld.shared.f64 {}, [{}];", v, saa)?;
+                        for w in 1..n_warps {
+                            let wv = b.alloc.alloc("fd");
+                            emit_fmt!(b, "ld.shared.f64 {}, [{}+{}];", wv, saa, w * s_slots * 8)?;
+                            emit_fmt!(b, "add.f64 {}, {}, {};", v, v, wv)?;
+                        }
                         emit_fmt!(b, "add.s64 {}, {}, {};", gaa, ga, fo8)?;
                         emit_fmt!(b, "atom.global.add.f64 {}, [{}], {};", ign, gaa, v)?;
                     }
@@ -4180,6 +4240,11 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                         let ptx_op = if op == ReduceOp::Min { "min" } else { "max" };
                         emit_fmt!(b, "add.u64 {}, {}, {};", saa, sa, fo4)?;
                         emit_fmt!(b, "ld.shared.s32 {}, [{}];", v, saa)?;
+                        for w in 1..n_warps {
+                            let wv = b.alloc.alloc("r");
+                            emit_fmt!(b, "ld.shared.s32 {}, [{}+{}];", wv, saa, w * s_slots * 4)?;
+                            emit_fmt!(b, "{}.s32 {}, {}, {};", ptx_op, v, v, wv)?;
+                        }
                         emit_fmt!(b, "add.s64 {}, {}, {};", gaa, ga, fo4)?;
                         emit_fmt!(b, "atom.global.{}.s32 {}, [{}], {};", ptx_op, ign, gaa, v)?;
                     }
@@ -4192,6 +4257,11 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                         let ptx_op = if op == ReduceOp::Min { "min" } else { "max" };
                         emit_fmt!(b, "add.u64 {}, {}, {};", saa, sa, fo8)?;
                         emit_fmt!(b, "ld.shared.s64 {}, [{}];", v, saa)?;
+                        for w in 1..n_warps {
+                            let wv = b.alloc.alloc("rl");
+                            emit_fmt!(b, "ld.shared.s64 {}, [{}+{}];", wv, saa, w * s_slots * 8)?;
+                            emit_fmt!(b, "{}.s64 {}, {}, {};", ptx_op, v, v, wv)?;
+                        }
                         emit_fmt!(b, "add.s64 {}, {}, {};", gaa, ga, fo8)?;
                         emit_fmt!(b, "atom.global.{}.s64 {}, [{}], {};", ptx_op, ign, gaa, v)?;
                     }

@@ -160,4 +160,40 @@ fn compressed_columns_fallback_and_incremental_append() {
         .unwrap()
         .value(0);
     assert_eq!(cnt, 750);
+
+    // 300_000 rows exercises the `std::thread::scope` parallel `try_dict_encode_f64`
+    // path (>= 262_144 rows), including late unseen values in the tail.
+    let mut big_prices: Vec<f64> = (0..300_000).map(|i| ((i % 300) + 1) as f64 * 0.25).collect();
+    big_prices[280_000] = 9999.125; // unseen in the first 65_536 sample -> sequential fallback
+    let big_region: Vec<i32> = (0..300_000).map(|i| (i % 60) as i32).collect();
+    let big_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("region_id", ArrowDataType::Int32, false),
+        ArrowField::new("price", ArrowDataType::Float64, false),
+    ]));
+    let big_batch = RecordBatch::try_new(
+        big_schema,
+        vec![
+            Arc::new(Int32Array::from(big_region)) as ArrayRef,
+            Arc::new(Float64Array::from(big_prices.clone())) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("big_sales", big_batch).expect("register big_sales");
+    let rb = engine
+        .sql("SELECT SUM(price) FROM big_sales WHERE region_id < 50")
+        .expect("big_sales sum")
+        .into_record_batch();
+    let got_sum = rb
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0);
+    let exp_sum: f64 = big_prices
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 60 < 50)
+        .map(|(_, &p)| p)
+        .sum();
+    assert!((got_sum - exp_sum).abs() < 1e-4);
 }
