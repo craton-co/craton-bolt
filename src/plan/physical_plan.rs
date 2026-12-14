@@ -2692,16 +2692,74 @@ impl<'a> Codegen<'a> {
             return Err(BoltError::Type(format!("unsupported operator {op:?}")));
         };
 
+        // Strength-reduce floating-point division by a finite non-zero constant
+        // (`x / C` -> `x * (1.0 / C)`) to avoid `div.rn.f64`/`div.rn.f32` on
+        // GPUs with low FP64/div throughput.
+        let mut final_op = op;
+        let mut final_rhs = rhs_v.reg;
+        if op == BinaryOp::Div && matches!(operand_dtype, DataType::Float32 | DataType::Float64) {
+            if let Some(c) = self.const_float_value(rhs_v.reg) {
+                match operand_dtype {
+                    DataType::Float64 => {
+                        let inv = 1.0_f64 / c;
+                        if inv.is_normal() {
+                            final_op = BinaryOp::Mul;
+                            final_rhs = self.emit_float64_const(inv).reg;
+                        }
+                    }
+                    DataType::Float32 => {
+                        let inv = 1.0_f32 / (c as f32);
+                        if inv.is_normal() {
+                            final_op = BinaryOp::Mul;
+                            let inv_reg = self.fresh();
+                            self.ops.push(Op::Const {
+                                dst: inv_reg,
+                                lit: Literal::Float32(inv),
+                            });
+                            final_rhs = inv_reg;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let dst = self.fresh();
         self.ops.push(Op::Binary {
             dst,
-            op,
+            op: final_op,
             lhs: lhs_v.reg,
-            rhs: rhs_v.reg,
+            rhs: final_rhs,
             dtype: operand_dtype,
             result_dtype,
         });
         Ok(Value::single(dst, result_dtype))
+    }
+
+    /// If `reg` was produced by a constant literal (possibly widened via `Cast`),
+    /// return its `f64` value.
+    fn const_float_value(&self, reg: Reg) -> Option<f64> {
+        let mut cur = reg;
+        for _ in 0..4 {
+            let op = self.ops.iter().rev().find(|op| match op {
+                Op::Const { dst, .. } | Op::Cast { dst, .. } => *dst == cur,
+                _ => false,
+            })?;
+            match op {
+                Op::Const { lit, .. } => {
+                    return match *lit {
+                        Literal::Float64(v) => Some(v),
+                        Literal::Float32(v) => Some(f64::from(v)),
+                        Literal::Int32(v) => Some(f64::from(v)),
+                        Literal::Int64(v) => Some(v as f64),
+                        _ => None,
+                    };
+                }
+                Op::Cast { src, .. } => cur = *src,
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Emit a 128-bit constant `value` (a positive power of ten, used as a
@@ -9738,6 +9796,44 @@ mod tests {
             assert!(
                 format!("{err}").contains("integer"),
                 "expected integer-only rejection, got: {err}"
+            );
+        }
+
+        #[test]
+        fn float_div_by_nonzero_const_strength_reduces_to_mul() {
+            use crate::plan::lit;
+            let sch = Schema::new(vec![Field::new("d", DataType::Float64, false)]);
+            let mut cg = Codegen::new(&sch);
+            cg.emit_expr(&col("d").div(lit(100.0_f64)))
+                .expect("d / 100.0 lowers");
+            assert!(
+                cg.ops.iter().any(|op| matches!(
+                    op,
+                    Op::Binary {
+                        op: BinaryOp::Mul,
+                        dtype: DataType::Float64,
+                        ..
+                    }
+                )),
+                "expected d / 100.0 to strength-reduce to Mul, got: {:?}",
+                cg.ops
+            );
+
+            let mut cg_zero = Codegen::new(&sch);
+            cg_zero
+                .emit_expr(&col("d").div(lit(0.0_f64)))
+                .expect("d / 0.0 lowers");
+            assert!(
+                cg_zero.ops.iter().any(|op| matches!(
+                    op,
+                    Op::Binary {
+                        op: BinaryOp::Div,
+                        dtype: DataType::Float64,
+                        ..
+                    }
+                )),
+                "expected d / 0.0 to remain Div, got: {:?}",
+                cg_zero.ops
             );
         }
     }
