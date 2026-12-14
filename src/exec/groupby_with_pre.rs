@@ -1258,6 +1258,25 @@ fn try_execute_fused_resident_inner(
             }
         })
         .collect();
+    let known_fixed_bounds: Vec<Option<(i64, i64, i64)>> = pre_spec
+        .inputs
+        .iter()
+        .map(|io| {
+            resident
+                .columns
+                .iter()
+                .find(|c| c.name == io.name)
+                .and_then(|col| match &col.data {
+                    crate::exec::gpu_table::GpuColumnData::F64Fixed {
+                        scale,
+                        min_scaled,
+                        max_scaled,
+                        ..
+                    } => Some((*scale, *min_scaled, *max_scaled)),
+                    _ => None,
+                })
+        })
+        .collect();
     let synth_2 = |name: &str| synthetic(name).map(|(dt, ptr, _)| (dt, ptr));
 
     // 1. Resolve resident input value & validity pointers on device.
@@ -1932,6 +1951,7 @@ fn try_execute_fused_resident_inner(
                 pre_spec_no_val,
                 &fused_aggs,
                 &known_input_bounds,
+                &known_fixed_bounds,
                 input_ptrs,
                 input_encodings,
                 dict_ptrs,
@@ -2432,7 +2452,7 @@ fn try_execute_fused_resident_inner(
                 module_path!(),
                 DIRECT_GB_ENTRY,
                 &(
-                    "direct_gb_v8",
+                    "direct_gb_v10",
                     shmem_slots,
                     &dict_shmem_lens,
                     &pre_spec_no_val,
@@ -5539,6 +5559,7 @@ fn try_rewrite_fixed_point_aggs(
     spec: &KernelSpec,
     aggs: &[FusedGroupAgg],
     known_input_bounds: &[Option<(i64, i64)>],
+    known_fixed_bounds: &[Option<(i64, i64, i64)>],
     input_ptrs: &[CUdeviceptr],
     input_encodings: &[crate::plan::physical_plan::ColumnEncoding],
     dict_ptrs: &[CUdeviceptr],
@@ -5553,7 +5574,8 @@ fn try_rewrite_fixed_point_aggs(
         Const(i64),
         I32Col(usize),
         DictI64Col(usize),
-        Bin(BinaryOp, Box<FpNode>, Box<FpNode>),
+        FixedI64Col(usize, bool),
+        Bin(BinaryOp, Box<FpNode>, Box<FpNode>, bool),
     }
     #[derive(Clone)]
     struct FpVal {
@@ -5601,6 +5623,7 @@ fn try_rewrite_fixed_point_aggs(
 
     let mut reg_fp: HashMap<u32, FpVal> = HashMap::new();
     let mut store_src: HashMap<usize, u32> = HashMap::new();
+    let mut cmp_rewrites: HashMap<u32, (BinaryOp, FpNode, FpNode)> = HashMap::new();
     for op in &spec.ops {
         match *op {
             Op::Const {
@@ -5657,16 +5680,46 @@ fn try_rewrite_fixed_point_aggs(
                 col_idx,
                 dtype: DataType::Float64,
             } => {
-                if let Some(Some((s, mn, mx, _))) = dict_scaled.get(col_idx) {
-                    reg_fp.insert(
-                        dst.id(),
-                        FpVal {
-                            scale: *s,
-                            min: *mn,
-                            max: *mx,
-                            node: FpNode::DictI64Col(col_idx),
-                        },
-                    );
+                use crate::plan::physical_plan::ColumnEncoding;
+                match input_encodings.get(col_idx) {
+                    Some(
+                        enc @ (ColumnEncoding::FixedU8 { scale, min_scaled }
+                        | ColumnEncoding::FixedU16 { scale, min_scaled }),
+                    ) => {
+                        let span = if matches!(enc, ColumnEncoding::FixedU8 { .. }) {
+                            255_i64
+                        } else {
+                            65_535_i64
+                        };
+                        let (s, mn, mx) = known_fixed_bounds
+                            .get(col_idx)
+                            .copied()
+                            .flatten()
+                            .unwrap_or((*scale, *min_scaled, *min_scaled + span));
+                        let fits_i32 = mn >= i64::from(i32::MIN) && mx <= i64::from(i32::MAX);
+                        reg_fp.insert(
+                            dst.id(),
+                            FpVal {
+                                scale: s,
+                                min: mn,
+                                max: mx,
+                                node: FpNode::FixedI64Col(col_idx, fits_i32),
+                            },
+                        );
+                    }
+                    _ => {
+                        if let Some(Some((s, mn, mx, _))) = dict_scaled.get(col_idx) {
+                            reg_fp.insert(
+                                dst.id(),
+                                FpVal {
+                                    scale: *s,
+                                    min: *mn,
+                                    max: *mx,
+                                    node: FpNode::DictI64Col(col_idx),
+                                },
+                            );
+                        }
+                    }
                 }
             }
             Op::Cast {
@@ -5702,6 +5755,12 @@ fn try_rewrite_fixed_point_aggs(
                             let mn = *p.iter().min().unwrap();
                             let mx = *p.iter().max().unwrap();
                             if mn >= i128::from(i64::MIN / 2) && mx <= i128::from(i64::MAX / 2) {
+                                let fits_i32 = mn >= i128::from(i32::MIN)
+                                    && mx <= i128::from(i32::MAX)
+                                    && l.min >= i64::from(i32::MIN)
+                                    && l.max <= i64::from(i32::MAX)
+                                    && r.min >= i64::from(i32::MIN)
+                                    && r.max <= i64::from(i32::MAX);
                                 Some(FpVal {
                                     scale: ns,
                                     min: mn as i64,
@@ -5710,6 +5769,7 @@ fn try_rewrite_fixed_point_aggs(
                                         BinaryOp::Mul,
                                         Box::new(l.node.clone()),
                                         Box::new(r.node.clone()),
+                                        fits_i32,
                                     ),
                                 })
                             } else {
@@ -5721,20 +5781,29 @@ fn try_rewrite_fixed_point_aggs(
                             if target_s % l.scale == 0 && target_s % r.scale == 0 {
                                 let fl = target_s / l.scale;
                                 let fr = target_s / r.scale;
-                                let scale_node = |n: &FpNode, f: i64| -> Option<FpNode> {
+                                let scale_node = |n: &FpNode, v_min: i64, v_max: i64, f: i64| -> Option<FpNode> {
                                     if f == 1 {
                                         Some(n.clone())
                                     } else {
+                                        let pmin = i128::from(v_min) * i128::from(f);
+                                        let pmax = i128::from(v_max) * i128::from(f);
+                                        let fits_i32 = pmin >= i128::from(i32::MIN)
+                                            && pmax <= i128::from(i32::MAX)
+                                            && v_min >= i64::from(i32::MIN)
+                                            && v_max <= i64::from(i32::MAX)
+                                            && i32::try_from(f).is_ok();
                                         Some(FpNode::Bin(
                                             BinaryOp::Mul,
                                             Box::new(n.clone()),
                                             Box::new(FpNode::Const(f)),
+                                            fits_i32,
                                         ))
                                     }
                                 };
-                                if let (Some(ln), Some(rn)) =
-                                    (scale_node(&l.node, fl), scale_node(&r.node, fr))
-                                {
+                                if let (Some(ln), Some(rn)) = (
+                                    scale_node(&l.node, l.min, l.max, fl),
+                                    scale_node(&r.node, r.min, r.max, fr),
+                                ) {
                                     let lmn = i128::from(l.min) * i128::from(fl);
                                     let lmx = i128::from(l.max) * i128::from(fl);
                                     let rmn = i128::from(r.min) * i128::from(fr);
@@ -5745,11 +5814,22 @@ fn try_rewrite_fixed_point_aggs(
                                         (lmn - rmx, lmx - rmn)
                                     };
                                     if mn >= i128::from(i64::MIN / 2) && mx <= i128::from(i64::MAX / 2) {
+                                        let fits_i32 = mn >= i128::from(i32::MIN)
+                                            && mx <= i128::from(i32::MAX)
+                                            && lmn >= i128::from(i32::MIN)
+                                            && lmx <= i128::from(i32::MAX)
+                                            && rmn >= i128::from(i32::MIN)
+                                            && rmx <= i128::from(i32::MAX);
                                         Some(FpVal {
                                             scale: target_s,
                                             min: mn as i64,
                                             max: mx as i64,
-                                            node: FpNode::Bin(bin_op, Box::new(ln), Box::new(rn)),
+                                            node: FpNode::Bin(
+                                                bin_op,
+                                                Box::new(ln),
+                                                Box::new(rn),
+                                                fits_i32,
+                                            ),
                                         })
                                     } else {
                                         None
@@ -5770,6 +5850,54 @@ fn try_rewrite_fixed_point_aggs(
             }
             Op::Store { col_idx, src, .. } => {
                 store_src.insert(col_idx, src.id());
+            }
+            Op::Binary {
+                dst,
+                op: cmp_op @ (BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq),
+                lhs,
+                rhs,
+                dtype: DataType::Float64,
+                result_dtype: DataType::Bool,
+            } => {
+                if let (Some(l), Some(r)) = (reg_fp.get(&lhs.id()), reg_fp.get(&rhs.id())) {
+                    let target_s = l.scale.max(r.scale);
+                    if target_s % l.scale == 0 && target_s % r.scale == 0 {
+                        let fl = target_s / l.scale;
+                        let fr = target_s / r.scale;
+                        let scale_ok = |v: &FpVal, f: i64| -> Option<FpNode> {
+                            if f == 1 {
+                                Some(v.node.clone())
+                            } else {
+                                let mn = i128::from(v.min) * i128::from(f);
+                                let mx = i128::from(v.max) * i128::from(f);
+                                if mn >= i128::from(i64::MIN / 2) && mx <= i128::from(i64::MAX / 2)
+                                {
+                                    let fits_i32 = mn >= i128::from(i32::MIN)
+                                        && mx <= i128::from(i32::MAX)
+                                        && v.min >= i64::from(i32::MIN)
+                                        && v.max <= i64::from(i32::MAX)
+                                        && i32::try_from(f).is_ok();
+                                    Some(FpNode::Bin(
+                                        BinaryOp::Mul,
+                                        Box::new(v.node.clone()),
+                                        Box::new(FpNode::Const(f)),
+                                        fits_i32,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        if let (Some(ln), Some(rn)) = (scale_ok(l, fl), scale_ok(r, fr)) {
+                            cmp_rewrites.insert(dst.id(), (cmp_op, ln, rn));
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -5848,31 +5976,46 @@ fn try_rewrite_fixed_point_aggs(
         new_dict_lens: &mut Vec<Option<usize>>,
         owned_dicts: &mut Vec<GpuVec<i64>>,
         stream: &CudaStream,
-    ) -> BoltResult<Reg> {
+    ) -> BoltResult<(Reg, DataType)> {
         match node {
             FpNode::Const(v) => {
                 let r = fresh();
-                ops.push(Op::Const {
-                    dst: r,
-                    lit: Literal::Int64(*v),
-                });
-                Ok(r)
+                if let Ok(v32) = i32::try_from(*v) {
+                    ops.push(Op::Const {
+                        dst: r,
+                        lit: Literal::Int32(v32),
+                    });
+                    Ok((r, DataType::Int32))
+                } else {
+                    ops.push(Op::Const {
+                        dst: r,
+                        lit: Literal::Int64(*v),
+                    });
+                    Ok((r, DataType::Int64))
+                }
             }
             FpNode::I32Col(col_idx) => {
                 let r32 = fresh();
-                let r64 = fresh();
                 ops.push(Op::LoadColumn {
                     dst: r32,
                     col_idx: *col_idx,
                     dtype: DataType::Int32,
                 });
-                ops.push(Op::Cast {
-                    dst: r64,
-                    src: r32,
-                    from: DataType::Int32,
-                    to: DataType::Int64,
+                Ok((r32, DataType::Int32))
+            }
+            FpNode::FixedI64Col(col_idx, fits_i32) => {
+                let r = fresh();
+                let dt = if *fits_i32 {
+                    DataType::Int32
+                } else {
+                    DataType::Int64
+                };
+                ops.push(Op::LoadColumn {
+                    dst: r,
+                    col_idx: *col_idx,
+                    dtype: dt,
                 });
-                Ok(r64)
+                Ok((r, dt))
             }
             FpNode::DictI64Col(orig_col) => {
                 let fp_col = if let Some(&c) = dict_col_cache.get(orig_col) {
@@ -5902,10 +6045,10 @@ fn try_rewrite_fixed_point_aggs(
                     col_idx: fp_col,
                     dtype: DataType::Int64,
                 });
-                Ok(r64)
+                Ok((r64, DataType::Int64))
             }
-            FpNode::Bin(op, l, r) => {
-                let lr = emit_fp_node(
+            FpNode::Bin(op, l, r, fits_i32) => {
+                let (mut lr, ldt) = emit_fp_node(
                     l,
                     ops,
                     fresh,
@@ -5919,7 +6062,7 @@ fn try_rewrite_fixed_point_aggs(
                     owned_dicts,
                     stream,
                 )?;
-                let rr = emit_fp_node(
+                let (mut rr, rdt) = emit_fp_node(
                     r,
                     ops,
                     fresh,
@@ -5933,23 +6076,48 @@ fn try_rewrite_fixed_point_aggs(
                     owned_dicts,
                     stream,
                 )?;
+                let dt = if *fits_i32 && ldt == DataType::Int32 && rdt == DataType::Int32 {
+                    DataType::Int32
+                } else {
+                    if ldt == DataType::Int32 {
+                        let r64 = fresh();
+                        ops.push(Op::Cast {
+                            dst: r64,
+                            src: lr,
+                            from: DataType::Int32,
+                            to: DataType::Int64,
+                        });
+                        lr = r64;
+                    }
+                    if rdt == DataType::Int32 {
+                        let r64 = fresh();
+                        ops.push(Op::Cast {
+                            dst: r64,
+                            src: rr,
+                            from: DataType::Int32,
+                            to: DataType::Int64,
+                        });
+                        rr = r64;
+                    }
+                    DataType::Int64
+                };
                 let dst = fresh();
                 ops.push(Op::Binary {
                     dst,
                     op: *op,
                     lhs: lr,
                     rhs: rr,
-                    dtype: DataType::Int64,
-                    result_dtype: DataType::Int64,
+                    dtype: dt,
+                    result_dtype: dt,
                 });
-                Ok(dst)
+                Ok((dst, dt))
             }
         }
     }
 
     let mut extra_ops: Vec<Op> = Vec::new();
     for (agg_i, fv, is_avg) in conversions {
-        let res_reg = emit_fp_node(
+        let (mut res_reg, res_dt) = emit_fp_node(
             &fv.node,
             &mut extra_ops,
             &mut fresh,
@@ -5963,6 +6131,16 @@ fn try_rewrite_fixed_point_aggs(
             &mut owned_dicts,
             stream,
         )?;
+        if res_dt == DataType::Int32 {
+            let r64 = fresh();
+            extra_ops.push(Op::Cast {
+                dst: r64,
+                src: res_reg,
+                from: DataType::Int32,
+                to: DataType::Int64,
+            });
+            res_reg = r64;
+        }
         let new_out_col = new_spec.outputs.len();
         new_spec.outputs.push(ColumnIO {
             name: format!("__fp_agg_{agg_i}"),
@@ -5981,7 +6159,85 @@ fn try_rewrite_fixed_point_aggs(
         };
         meta[agg_i] = Some((fv.scale as f64, is_avg));
     }
-    new_spec.ops.extend(extra_ops);
+    let old_ops = std::mem::take(&mut new_spec.ops);
+    let mut new_ops: Vec<Op> = Vec::with_capacity(old_ops.len() + extra_ops.len());
+    for op in old_ops {
+        if let Op::Binary {
+            dst,
+            dtype: DataType::Float64,
+            result_dtype: DataType::Bool,
+            ..
+        } = op
+        {
+            if let Some((cmp_op, ln, rn)) = cmp_rewrites.get(&dst.id()) {
+                let (mut lr, ldt) = emit_fp_node(
+                    ln,
+                    &mut new_ops,
+                    &mut fresh,
+                    &mut dict_col_cache,
+                    &dict_scaled,
+                    &mut new_spec,
+                    &mut new_input_ptrs,
+                    &mut new_input_encodings,
+                    &mut new_dict_ptrs,
+                    &mut new_dict_lens,
+                    &mut owned_dicts,
+                    stream,
+                )?;
+                let (mut rr, rdt) = emit_fp_node(
+                    rn,
+                    &mut new_ops,
+                    &mut fresh,
+                    &mut dict_col_cache,
+                    &dict_scaled,
+                    &mut new_spec,
+                    &mut new_input_ptrs,
+                    &mut new_input_encodings,
+                    &mut new_dict_ptrs,
+                    &mut new_dict_lens,
+                    &mut owned_dicts,
+                    stream,
+                )?;
+                let cmp_dt = if ldt == DataType::Int32 && rdt == DataType::Int32 {
+                    DataType::Int32
+                } else {
+                    if ldt == DataType::Int32 {
+                        let r64 = fresh();
+                        new_ops.push(Op::Cast {
+                            dst: r64,
+                            src: lr,
+                            from: DataType::Int32,
+                            to: DataType::Int64,
+                        });
+                        lr = r64;
+                    }
+                    if rdt == DataType::Int32 {
+                        let r64 = fresh();
+                        new_ops.push(Op::Cast {
+                            dst: r64,
+                            src: rr,
+                            from: DataType::Int32,
+                            to: DataType::Int64,
+                        });
+                        rr = r64;
+                    }
+                    DataType::Int64
+                };
+                new_ops.push(Op::Binary {
+                    dst,
+                    op: *cmp_op,
+                    lhs: lr,
+                    rhs: rr,
+                    dtype: cmp_dt,
+                    result_dtype: DataType::Bool,
+                });
+                continue;
+            }
+        }
+        new_ops.push(op);
+    }
+    new_ops.extend(extra_ops);
+    new_spec.ops = new_ops;
     new_spec.register_count = next_reg;
 
     // Prune dead Float64 ops/stores that are no longer referenced by any key or agg.

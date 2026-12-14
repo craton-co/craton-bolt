@@ -94,6 +94,16 @@ pub enum GpuColumnData {
         host_dict: std::sync::Arc<[f64]>,
         validity: Option<GpuVec<u8>>,
     },
+    /// Narrow fixed-point `Float64` column (`width == 1` for `u8`, `2` for `u16`),
+    /// decoded as `(raw + min_scaled) / scale`.
+    F64Fixed {
+        values: GpuVec<u8>,
+        width: u8,
+        scale: i64,
+        min_scaled: i64,
+        max_scaled: i64,
+        validity: Option<GpuVec<u8>>,
+    },
     /// Boolean column, one byte per row.
     Bool(GpuVec<u8>),
     /// Nullable boolean column, values and validity mask buffers.
@@ -201,6 +211,7 @@ impl GpuColumnData {
             GpuColumnData::F32 { values, .. } => values.device_ptr(),
             GpuColumnData::F64 { values, .. } => values.device_ptr(),
             GpuColumnData::F64Dict { indices, .. } => indices.device_ptr(),
+            GpuColumnData::F64Fixed { values, .. } => values.device_ptr(),
             GpuColumnData::Bool(v) => v.device_ptr(),
             GpuColumnData::BoolNullable { values, .. } => values.device_ptr(),
             GpuColumnData::Utf8 { indices, .. } => indices.device_ptr(),
@@ -236,6 +247,7 @@ impl GpuColumnData {
             GpuColumnData::F32 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::F64 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::F64Dict { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            GpuColumnData::F64Fixed { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             _ => None,
         }
     }
@@ -248,6 +260,24 @@ impl GpuColumnData {
             GpuColumnData::I32Narrow { width: 2, .. } => ColumnEncoding::U16,
             GpuColumnData::F64Dict { index_width: 1, .. } => ColumnEncoding::DictU8,
             GpuColumnData::F64Dict { index_width: 2, .. } => ColumnEncoding::DictU16,
+            GpuColumnData::F64Fixed {
+                width: 1,
+                scale,
+                min_scaled,
+                ..
+            } => ColumnEncoding::FixedU8 {
+                scale: *scale,
+                min_scaled: *min_scaled,
+            },
+            GpuColumnData::F64Fixed {
+                width: 2,
+                scale,
+                min_scaled,
+                ..
+            } => ColumnEncoding::FixedU16 {
+                scale: *scale,
+                min_scaled: *min_scaled,
+            },
             _ => ColumnEncoding::Raw,
         }
     }
@@ -330,6 +360,150 @@ fn try_narrow_i32(vals: &[i32], no_nulls: bool) -> Option<(Vec<u8>, u8, i32, i32
             out.push(v as u16);
         }
         Some((bytemuck::cast_slice(&out).to_vec(), 2, min_v, max_v))
+    }
+}
+
+/// Encode a non-null `f64` slice as narrow `u8`/`u16` fixed-point offsets when all
+/// values are exact multiples of `1 / scale` (`scale` in `{1, 10, 100, 1000, 10000}`)
+/// and `max_scaled - min_scaled <= 65_535`.
+// shortcut: skips compression when null_count > 0, generalize if nullable columns need it
+fn try_fixed_point_f64(vals: &[f64], no_nulls: bool) -> Option<(Vec<u8>, u8, i64, i64, i64)> {
+    if !no_nulls || vals.len() < COMPRESS_MIN_ROWS {
+        return None;
+    }
+    #[inline]
+    fn scale_exact(v: f64, sf: f64) -> Option<i64> {
+        if !v.is_finite() {
+            return None;
+        }
+        let r = (v * sf).round();
+        if r.abs() > (i32::MAX as f64) || (r / sf - v).abs() > 1e-12 * v.abs().max(1.0) {
+            return None;
+        }
+        Some(r as i64)
+    }
+
+    let sample = &vals[..vals.len().min(4_096)];
+    let mut chosen_scale = None;
+    for &s in &[1_i64, 10, 100, 1_000, 10_000] {
+        let sf = s as f64;
+        let mut ok = true;
+        let (mut mn, mut mx) = (i64::MAX, i64::MIN);
+        for &v in sample {
+            let Some(ri) = scale_exact(v, sf) else {
+                ok = false;
+                break;
+            };
+            mn = mn.min(ri);
+            mx = mx.max(ri);
+            if mx - mn > 65_535 {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            chosen_scale = Some(s);
+            break;
+        }
+    }
+    let scale = chosen_scale?;
+    let sf = scale as f64;
+
+    let (min_scaled, max_scaled) = if vals.len() >= 262_144 {
+        let n_threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 16);
+        let chunk = vals.len().div_ceil(n_threads).max(1);
+        let bounds: Vec<Option<(i64, i64)>> = std::thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for vc in vals.chunks(chunk) {
+                handles.push(sc.spawn(move || {
+                    let (mut mn, mut mx) = (i64::MAX, i64::MIN);
+                    for &v in vc {
+                        let ri = scale_exact(v, sf)?;
+                        mn = mn.min(ri);
+                        mx = mx.max(ri);
+                    }
+                    Some((mn, mx))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(None))
+                .collect()
+        });
+        let (mut mn, mut mx) = (i64::MAX, i64::MIN);
+        for b in bounds {
+            let (cmn, cmx) = b?;
+            mn = mn.min(cmn);
+            mx = mx.max(cmx);
+        }
+        (mn, mx)
+    } else {
+        let (mut mn, mut mx) = (i64::MAX, i64::MIN);
+        for &v in vals {
+            let ri = scale_exact(v, sf)?;
+            mn = mn.min(ri);
+            mx = mx.max(ri);
+        }
+        (mn, mx)
+    };
+
+    let span = max_scaled - min_scaled;
+    if !(0..=65_535).contains(&span) {
+        return None;
+    }
+
+    if span <= 255 {
+        let mut out = vec![0_u8; vals.len()];
+        if vals.len() >= 262_144 {
+            let n_threads = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(1, 16);
+            let chunk = vals.len().div_ceil(n_threads).max(1);
+            std::thread::scope(|sc| {
+                for (vc, oc) in vals.chunks(chunk).zip(out.chunks_mut(chunk)) {
+                    sc.spawn(move || {
+                        for (&v, o) in vc.iter().zip(oc.iter_mut()) {
+                            *o = ((v * sf).round() as i64 - min_scaled) as u8;
+                        }
+                    });
+                }
+            });
+        } else {
+            for (v, o) in vals.iter().zip(out.iter_mut()) {
+                *o = ((*v * sf).round() as i64 - min_scaled) as u8;
+            }
+        }
+        Some((out, 1, scale, min_scaled, max_scaled))
+    } else {
+        let mut out = vec![0_u16; vals.len()];
+        if vals.len() >= 262_144 {
+            let n_threads = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(1, 16);
+            let chunk = vals.len().div_ceil(n_threads).max(1);
+            std::thread::scope(|sc| {
+                for (vc, oc) in vals.chunks(chunk).zip(out.chunks_mut(chunk)) {
+                    sc.spawn(move || {
+                        for (&v, o) in vc.iter().zip(oc.iter_mut()) {
+                            *o = ((v * sf).round() as i64 - min_scaled) as u16;
+                        }
+                    });
+                }
+            });
+        } else {
+            for (v, o) in vals.iter().zip(out.iter_mut()) {
+                *o = ((*v * sf).round() as i64 - min_scaled) as u16;
+            }
+        }
+        Some((
+            bytemuck::cast_slice(&out).to_vec(),
+            2,
+            scale,
+            min_scaled,
+            max_scaled,
+        ))
     }
 }
 
@@ -568,7 +742,18 @@ impl GpuColumn {
                     .downcast_ref::<Float64Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Float64"))?;
                 let validity = unpacked_validity_from_arrow(pa)?;
-                if let Some((indices, index_width, dict)) =
+                if let Some((bytes, width, scale, min_scaled, max_scaled)) =
+                    try_fixed_point_f64(pa.values(), pa.null_count() == 0)
+                {
+                    GpuColumnData::F64Fixed {
+                        values: GpuVec::from_slice(&bytes)?,
+                        width,
+                        scale,
+                        min_scaled,
+                        max_scaled,
+                        validity,
+                    }
+                } else if let Some((indices, index_width, dict)) =
                     try_dict_encode_f64(pa.values(), pa.null_count() == 0)
                 {
                     GpuColumnData::F64Dict {

@@ -966,6 +966,47 @@ fn emit_load(
             let dst_name = b.alloc.assign(dst, dtype)?;
             emit_fmt!(b, "ld.global.f64 {}, [{}];", dst_name, daddr)?;
         }
+        ColumnEncoding::FixedU8 { scale, min_scaled }
+        | ColumnEncoding::FixedU16 { scale, min_scaled } => {
+            let (width, suffix) = if matches!(enc, ColumnEncoding::FixedU8 { .. }) {
+                (1_u32, "u8")
+            } else {
+                (2_u32, "u16")
+            };
+            let off = b.alloc.alloc("rd");
+            let addr = b.alloc.alloc("rd");
+            let raw = b.alloc.alloc("r");
+            emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, width)?;
+            emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
+            emit_fmt!(b, "ld.global.{} {}, [{}];", suffix, raw, addr)?;
+            let dst_name = b.alloc.assign(dst, dtype)?;
+            let f_raw = if scale == 1 {
+                dst_name.clone()
+            } else {
+                b.alloc.alloc("fd")
+            };
+            if min_scaled >= i64::from(i32::MIN) && min_scaled + 65_535 <= i64::from(i32::MAX) {
+                if min_scaled != 0 {
+                    let min_r = b.alloc.alloc("r");
+                    emit_fmt!(b, "mov.s32 {}, 0x{:08X};", min_r, (min_scaled as i32) as u32)?;
+                    emit_fmt!(b, "add.s32 {}, {}, {};", raw, raw, min_r)?;
+                }
+                emit_fmt!(b, "cvt.rn.f64.s32 {}, {};", f_raw, raw)?;
+            } else {
+                let r64 = b.alloc.alloc("rl");
+                let min_r = b.alloc.alloc("rl");
+                emit_fmt!(b, "cvt.s64.u32 {}, {};", r64, raw)?;
+                emit_fmt!(b, "mov.s64 {}, 0x{:016X};", min_r, min_scaled as u64)?;
+                emit_fmt!(b, "add.s64 {}, {}, {};", r64, r64, min_r)?;
+                emit_fmt!(b, "cvt.rn.f64.s64 {}, {};", f_raw, r64)?;
+            }
+            if scale != 1 {
+                let s_f = b.alloc.alloc("fd");
+                let s_bits = (scale as f64).to_bits();
+                emit_fmt!(b, "mov.f64 {}, 0d{:016X};", s_f, s_bits)?;
+                emit_fmt!(b, "div.rn.f64 {}, {}, {};", dst_name, f_raw, s_f)?;
+            }
+        }
     }
     Ok(())
 }
