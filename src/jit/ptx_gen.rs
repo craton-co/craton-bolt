@@ -1181,6 +1181,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
         &input_validity_ptrs,
         input_encodings,
         &input_dict_ptrs,
+        &[],
         &idx,
         &store_sources,
     )?;
@@ -1200,6 +1201,7 @@ pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
         &input_validity_ptrs,
         input_encodings,
         &input_dict_ptrs,
+        &[],
         &idx,
         &store_sources,
     )?;
@@ -2186,12 +2188,16 @@ fn emit_fused_slot_accumulators(
                     op,
                 }
             }
-            (FusedGroupAgg::Reduce { op, in_dtype, .. }, StoredSource::Single(src_reg, _)) => {
+            (FusedGroupAgg::Reduce { op, in_dtype, .. }, StoredSource::Single(src_reg, src_dtype)) => {
                 let src_phys = b.alloc.get(src_reg)?.to_string();
                 match (op, in_dtype) {
                     (ReduceOp::Sum, DataType::Int32) => {
                         let acc_rl = b.alloc.alloc("rl");
-                        emit_fmt!(b, "cvt.s64.s32 {}, {};", acc_rl, src_phys)?;
+                        if src_dtype == DataType::Int64 {
+                            emit_fmt!(b, "mov.s64 {}, {};", acc_rl, src_phys)?;
+                        } else {
+                            emit_fmt!(b, "cvt.s64.s32 {}, {};", acc_rl, src_phys)?;
+                        }
                         if let Some(ref pv) = p_vok_opt {
                             emit_fmt!(b, "selp.b64 {}, {}, 0, {};", acc_rl, acc_rl, pv)?;
                         }
@@ -3295,6 +3301,7 @@ pub(crate) fn compile_fused_groupby_kernel_encoded(
         &input_validity_ptrs,
         input_encodings,
         &input_dict_ptrs,
+        &[],
         &tid,
         &store_sources,
     )?;
@@ -3314,6 +3321,7 @@ pub(crate) fn compile_fused_groupby_kernel_encoded(
         &input_validity_ptrs,
         input_encodings,
         &input_dict_ptrs,
+        &[],
         &tid,
         &store_sources,
     )?;
@@ -3551,7 +3559,7 @@ pub(crate) fn compile_direct_groupby_kernel(
     shmem_slots: Option<u32>,
     kernel_name: &str,
 ) -> BoltResult<String> {
-    compile_direct_groupby_kernel_encoded(spec, keys, aggs, shmem_slots, kernel_name, &[])
+    compile_direct_groupby_kernel_encoded(spec, keys, aggs, shmem_slots, kernel_name, &[], &[])
 }
 
 pub(crate) fn compile_direct_groupby_kernel_encoded(
@@ -3561,6 +3569,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
     shmem_slots: Option<u32>,
     kernel_name: &str,
     input_encodings: &[ColumnEncoding],
+    dict_shmem_lens: &[Option<u32>],
 ) -> BoltResult<String> {
     validate_kernel_name(kernel_name)?;
     if keys.is_empty() || keys.len() > 2 {
@@ -3875,6 +3884,45 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         None
     };
 
+    let mut dict_shmem_regs: Vec<Option<String>> = vec![None; spec.inputs.len()];
+    let mut any_dict_shmem = false;
+    for (i, &len_opt) in dict_shmem_lens.iter().enumerate() {
+        let Some(dlen) = len_opt else { continue };
+        let Some(ref gdict) = input_dict_ptrs.get(i).and_then(|o| o.as_ref()) else {
+            continue;
+        };
+        if dlen == 0 {
+            continue;
+        }
+        any_dict_shmem = true;
+        let sym = format!("s_dict_{i}");
+        shmem_decls.push_str(&format!("\t.shared .align 8 .b8 {sym}[{}];\n", dlen * 8));
+        let sreg = b.alloc.alloc("rd");
+        emit_fmt!(b, "mov.u64 {}, {};", sreg, sym)?;
+        let k = b.alloc.alloc("r");
+        let p_d = b.alloc.alloc("p");
+        let doff = b.alloc.alloc("rd");
+        let gaddr = b.alloc.alloc("rd");
+        let saddr = b.alloc.alloc("rd");
+        let dval = b.alloc.alloc("fd");
+        emit_fmt!(b, "mov.u32 {}, {};", k, tid_x)?;
+        b.emit_label(&format!("DICT_LOAD_{i}"))?;
+        emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_d, k, dlen)?;
+        emit_fmt!(b, "@{} bra DICT_DONE_{};", p_d, i)?;
+        emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", doff, k)?;
+        emit_fmt!(b, "add.s64 {}, {}, {};", gaddr, gdict, doff)?;
+        emit_fmt!(b, "ld.global.nc.f64 {}, [{}];", dval, gaddr)?;
+        emit_fmt!(b, "add.u64 {}, {}, {};", saddr, sreg, doff)?;
+        emit_fmt!(b, "st.shared.f64 [{}], {};", saddr, dval)?;
+        emit_fmt!(b, "add.u32 {}, {}, {};", k, k, ntid)?;
+        emit_fmt!(b, "bra DICT_LOAD_{};", i)?;
+        b.emit_label(&format!("DICT_DONE_{i}"))?;
+        dict_shmem_regs[i] = Some(sreg);
+    }
+    if any_dict_shmem {
+        b.emit("bar.sync 0;")?;
+    }
+
     let loop_exit_label = if shmem_ptrs.is_some() {
         "SHMEM_FLUSH"
     } else {
@@ -3895,6 +3943,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         &input_validity_ptrs,
         input_encodings,
         &input_dict_ptrs,
+        &dict_shmem_regs,
         &tid,
         &store_sources,
     )?;
@@ -3914,6 +3963,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         &input_validity_ptrs,
         input_encodings,
         &input_dict_ptrs,
+        &dict_shmem_regs,
         &tid,
         &store_sources,
     )?;
@@ -4001,8 +4051,8 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                     out_col
                 }
             };
-            let src_reg = match store_sources.get(out_col).and_then(|o| *o) {
-                Some(StoredSource::Single(r, _)) => r,
+            let (src_reg, src_dtype) = match store_sources.get(out_col).and_then(|o| *o) {
+                Some(StoredSource::Single(r, dt)) => (r, dt),
                 _ => {
                     return Err(BoltError::Other(format!(
                         "direct_groupby shmem: missing scalar Store for agg col {out_col}"
@@ -4036,11 +4086,15 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                 }
                 FusedGroupAgg::Reduce { op, in_dtype, .. } => match (op, in_dtype) {
                     (ReduceOp::Sum, DataType::Int32) => {
-                        let v64 = b.alloc.alloc("rl");
                         let ign = b.alloc.alloc("rl");
-                        emit_fmt!(b, "cvt.s64.s32 {}, {};", v64, src_phys)?;
                         emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so8)?;
-                        emit_fmt!(b, "atom.shared.add.u64 {}, [{}], {};", ign, aa, v64)?;
+                        if src_dtype == DataType::Int64 {
+                            emit_fmt!(b, "atom.shared.add.u64 {}, [{}], {};", ign, aa, src_phys)?;
+                        } else {
+                            let v64 = b.alloc.alloc("rl");
+                            emit_fmt!(b, "cvt.s64.s32 {}, {};", v64, src_phys)?;
+                            emit_fmt!(b, "atom.shared.add.u64 {}, [{}], {};", ign, aa, v64)?;
+                        }
                     }
                     (ReduceOp::Sum, DataType::Int64) => {
                         let ign = b.alloc.alloc("rl");
@@ -9656,6 +9710,7 @@ fn emit_ops_with_fma(
     input_validity_ptrs: &[Option<String>],
     input_encodings: &[ColumnEncoding],
     input_dict_ptrs: &[Option<String>],
+    dict_shmem_regs: &[Option<String>],
     tid: &str,
     store_sources: &[Option<StoredSource>],
 ) -> BoltResult<()> {
@@ -9801,7 +9856,7 @@ fn emit_ops_with_fma(
             }
         }
 
-        emit_op(
+        emit_op_with_shmem(
             b,
             ops[i],
             inputs,
@@ -9810,6 +9865,7 @@ fn emit_ops_with_fma(
             input_validity_ptrs,
             input_encodings,
             input_dict_ptrs,
+            dict_shmem_regs,
             tid,
         )?;
         i += 1;
@@ -9829,12 +9885,39 @@ fn emit_op(
     input_dict_ptrs: &[Option<String>],
     tid: &str,
 ) -> BoltResult<()> {
+    emit_op_with_shmem(
+        b,
+        op,
+        inputs,
+        input_ptrs,
+        output_ptrs,
+        input_validity_ptrs,
+        input_encodings,
+        input_dict_ptrs,
+        &[],
+        tid,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_op_with_shmem(
+    b: &mut PtxBuilder,
+    op: &Op,
+    inputs: &[crate::plan::physical_plan::ColumnIO],
+    input_ptrs: &[String],
+    output_ptrs: &[String],
+    input_validity_ptrs: &[Option<String>],
+    input_encodings: &[ColumnEncoding],
+    input_dict_ptrs: &[Option<String>],
+    dict_shmem_regs: &[Option<String>],
+    tid: &str,
+) -> BoltResult<()> {
     match op {
         Op::LoadColumn {
             dst,
             col_idx,
             dtype,
-        } => emit_load(
+        } => emit_load_with_shmem(
             b,
             *dst,
             *col_idx,
@@ -9842,6 +9925,7 @@ fn emit_op(
             input_ptrs,
             input_encodings,
             input_dict_ptrs,
+            dict_shmem_regs,
             tid,
         ),
         Op::Const { dst, lit } => emit_const(b, *dst, lit),
@@ -11135,7 +11219,7 @@ fn emit_not(b: &mut PtxBuilder, dst: Reg, src: Reg) -> BoltResult<()> {
 /// kernel. The read-only cache path takes L2 pressure off shared scalar loads on
 /// sm_70+. `ld.global.nc` returns the same bytes as `ld.global`; only the cache
 /// hierarchy differs.
-fn emit_load(
+fn emit_load_with_shmem(
     b: &mut PtxBuilder,
     dst: Reg,
     col_idx: usize,
@@ -11143,6 +11227,7 @@ fn emit_load(
     input_ptrs: &[String],
     input_encodings: &[ColumnEncoding],
     input_dict_ptrs: &[Option<String>],
+    dict_shmem_regs: &[Option<String>],
     tid: &str,
 ) -> BoltResult<()> {
     if col_idx >= input_ptrs.len() {
@@ -11201,9 +11286,15 @@ fn emit_load(
             emit_fmt!(b, "add.s64 {}, {}, {};", addr, input_ptrs[col_idx], off)?;
             emit_fmt!(b, "ld.global.nc.{} {}, [{}];", idx_suffix, idx_reg, addr)?;
             emit_fmt!(b, "mul.wide.u32 {}, {}, 8;", doff, idx_reg)?;
-            emit_fmt!(b, "add.s64 {}, {}, {};", daddr, dict_ptr, doff)?;
             let dst_name = b.alloc.assign(dst, dtype)?;
-            emit_fmt!(b, "ld.global.nc.f64 {}, [{}];", dst_name, daddr)?;
+            let suffix = ld_st_suffix(dtype)?;
+            if let Some(Some(sreg)) = dict_shmem_regs.get(col_idx) {
+                emit_fmt!(b, "add.u64 {}, {}, {};", daddr, sreg, doff)?;
+                emit_fmt!(b, "ld.shared.{} {}, [{}];", suffix, dst_name, daddr)?;
+            } else {
+                emit_fmt!(b, "add.s64 {}, {}, {};", daddr, dict_ptr, doff)?;
+                emit_fmt!(b, "ld.global.nc.{} {}, [{}];", suffix, dst_name, daddr)?;
+            }
         }
     }
     Ok(())

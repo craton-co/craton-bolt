@@ -362,11 +362,13 @@ pub(crate) fn copy_column(data: &GpuColumnData, n: usize) -> BoltResult<Option<G
             indices,
             index_width,
             dict,
+            host_dict,
             validity: v,
         } => GpuColumnData::F64Dict {
             indices: copy(indices, n * usize::from(*index_width))?,
             index_width: *index_width,
             dict: copy(dict, dict.len())?,
+            host_dict: Arc::clone(host_dict),
             validity: validity(v)?,
         },
         _ => return Ok(None),
@@ -483,6 +485,7 @@ pub(crate) fn download_table(gt: &GpuTable, schema: &Schema) -> BoltResult<Recor
                 index_width,
                 dict,
                 validity,
+                ..
             } => {
                 let raw = indices.to_vec()?;
                 let dict_v = dict.to_vec()?;

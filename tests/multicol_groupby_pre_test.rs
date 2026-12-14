@@ -1571,3 +1571,99 @@ fn e2e_resident_utf8_dict_groupby_interval_bounds_and_presorted_order_by() {
         .into_record_batch();
     assert_eq!(r_rad_empty.num_rows(), 0);
 }
+
+#[test]
+#[ignore = "gpu:tier1"]
+fn e2e_f64dict_pre_evaluate_and_fixed_point_sum_avg() {
+    use craton_bolt::Engine;
+    let mut engine = Engine::new().expect("ctx");
+    let n = 10_000usize;
+    let price_dict = [9.99, 12.50, 25.25, 40.00, 100.10];
+    let disc_dict = [0.00, 0.05, 0.10, 0.15];
+    let keys: Vec<i32> = (0..n).map(|i| (i % 8) as i32).collect();
+    let qty: Vec<i32> = (0..n).map(|i| ((i % 10) + 1) as i32).collect();
+    let price: Vec<f64> = (0..n).map(|i| price_dict[i % price_dict.len()]).collect();
+    let disc: Vec<f64> = (0..n).map(|i| disc_dict[(i / 3) % disc_dict.len()]).collect();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("k", ArrowDataType::Int32, false),
+        ArrowField::new("qty", ArrowDataType::Int32, false),
+        ArrowField::new("price", ArrowDataType::Float64, false),
+        ArrowField::new("disc", ArrowDataType::Float64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(keys.clone())) as ArrayRef,
+            Arc::new(Int32Array::from(qty.clone())) as ArrayRef,
+            Arc::new(Float64Array::from(price.clone())) as ArrayRef,
+            Arc::new(Float64Array::from(disc.clone())) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    engine.register_table("fp_t", batch).unwrap();
+
+    // 1) Scalar agg exercising pre_evaluate_f64dict_subtrees
+    let scalar_out = engine
+        .sql("SELECT SUM(price * 1.07 + 2.5), AVG(price * 0.9) FROM fp_t WHERE price * 1.0 > 10.0")
+        .unwrap()
+        .into_record_batch();
+    let mut exp_scalar_sum = 0.0f64;
+    let mut exp_scalar_avg_sum = 0.0f64;
+    let mut exp_scalar_cnt = 0usize;
+    for &p in &price {
+        if p * 1.0 > 10.0 {
+            exp_scalar_sum += p * 1.07 + 2.5;
+            exp_scalar_avg_sum += p * 0.9;
+            exp_scalar_cnt += 1;
+        }
+    }
+    let got_scalar_sum = scalar_out
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0);
+    let got_scalar_avg = scalar_out
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0);
+    assert!(
+        (got_scalar_sum - exp_scalar_sum).abs() < 1e-5,
+        "scalar sum {got_scalar_sum} != {exp_scalar_sum}"
+    );
+    assert!(
+        (got_scalar_avg - (exp_scalar_avg_sum / exp_scalar_cnt as f64)).abs() < 1e-8,
+        "scalar avg {got_scalar_avg}"
+    );
+
+    // 2) Grouped agg exercising try_rewrite_fixed_point_aggs (SUM & AVG over F64Dict + I32Narrow)
+    let grp_out = engine
+        .sql("SELECT k, SUM(price * qty * (1.0 - disc)), AVG(price * qty) FROM fp_t GROUP BY k")
+        .unwrap()
+        .into_record_batch();
+    let mut expected_sum: HashMap<i32, f64> = HashMap::new();
+    let mut expected_avg_sum: HashMap<i32, f64> = HashMap::new();
+    let mut expected_cnt: HashMap<i32, usize> = HashMap::new();
+    for i in 0..n {
+        let k = keys[i];
+        let q = qty[i] as f64;
+        *expected_sum.entry(k).or_default() += price[i] * q * (1.0 - disc[i]);
+        *expected_avg_sum.entry(k).or_default() += price[i] * q;
+        *expected_cnt.entry(k).or_default() += 1;
+    }
+    let ks = grp_out.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    let sums = grp_out.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+    let avgs = grp_out.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
+    assert_eq!(grp_out.num_rows(), 8);
+    for i in 0..grp_out.num_rows() {
+        let k = ks.value(i);
+        let s = sums.value(i);
+        let a = avgs.value(i);
+        let exp_s = expected_sum[&k];
+        let exp_a = expected_avg_sum[&k] / expected_cnt[&k] as f64;
+        assert!((s - exp_s).abs() < 1e-5, "k={k} sum={s} exp={exp_s}");
+        assert!((a - exp_a).abs() < 1e-6, "k={k} avg={a} exp={exp_a}");
+    }
+}

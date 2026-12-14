@@ -91,6 +91,7 @@ pub enum GpuColumnData {
         indices: GpuVec<u8>,
         index_width: u8,
         dict: GpuVec<f64>,
+        host_dict: std::sync::Arc<[f64]>,
         validity: Option<GpuVec<u8>>,
     },
     /// Boolean column, one byte per row.
@@ -574,6 +575,7 @@ impl GpuColumn {
                         indices: GpuVec::from_slice(&indices)?,
                         index_width,
                         dict: GpuVec::from_slice(&dict)?,
+                        host_dict: std::sync::Arc::from(dict),
                         validity,
                     }
                 } else {

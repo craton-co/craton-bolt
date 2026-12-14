@@ -206,8 +206,11 @@ pub(crate) struct ResolvedFusedInputs {
     pub validity_ptrs: Vec<CUdeviceptr>,
     pub input_encodings: Vec<crate::plan::physical_plan::ColumnEncoding>,
     pub dict_ptrs: Vec<CUdeviceptr>,
+    pub dict_lens: Vec<Option<usize>>,
+    pub host_dicts: Vec<Option<std::sync::Arc<[f64]>>>,
     pub input_is_nullable: Vec<bool>,
     pub _owned_validity_bufs: Vec<GpuVec<u8>>,
+    pub _owned_dict_bufs: Vec<GpuVec<f64>>,
 }
 
 /// Returns `true` if any `Store` / `Store128` output transitively reaches a
@@ -349,8 +352,11 @@ pub(crate) fn resolve_fused_resident_inputs(
     let mut raw_vptrs: Vec<Option<CUdeviceptr>> = Vec::with_capacity(n_in);
     let mut input_encodings = Vec::with_capacity(n_in);
     let mut dict_ptrs: Vec<CUdeviceptr> = Vec::new();
+    let mut dict_lens: Vec<Option<usize>> = Vec::with_capacity(n_in);
+    let mut host_dicts: Vec<Option<std::sync::Arc<[f64]>>> = Vec::with_capacity(n_in);
     let mut proven_null_free: Vec<bool> = Vec::with_capacity(n_in);
     let mut owned_validity_bufs: Vec<GpuVec<u8>> = Vec::new();
+    let mut owned_dict_bufs: Vec<GpuVec<f64>> = Vec::new();
 
     for io in &spec.inputs {
         let Some(col) = resident.columns.iter().find(|c| c.name == io.name) else {
@@ -359,6 +365,8 @@ pub(crate) fn resolve_fused_resident_inputs(
                     input_ptrs.push(ptr);
                     raw_vptrs.push(None);
                     input_encodings.push(crate::plan::physical_plan::ColumnEncoding::Raw);
+                    dict_lens.push(None);
+                    host_dicts.push(None);
                     proven_null_free.push(false);
                     continue;
                 }
@@ -397,11 +405,29 @@ pub(crate) fn resolve_fused_resident_inputs(
         if let Some(dp) = col.data.dict_ptr() {
             dict_ptrs.push(dp);
         }
+        match &col.data {
+            GpuColumnData::F64Dict {
+                host_dict,
+                validity: None,
+                ..
+            } => {
+                dict_lens.push(Some(host_dict.len()));
+                host_dicts.push(Some(std::sync::Arc::clone(host_dict)));
+            }
+            GpuColumnData::F64Dict { host_dict, .. } => {
+                dict_lens.push(Some(host_dict.len()));
+                host_dicts.push(None);
+            }
+            _ => {
+                dict_lens.push(None);
+                host_dicts.push(None);
+            }
+        }
         proven_null_free.push(vptr.is_none());
         raw_vptrs.push(vptr);
     }
 
-    let input_is_nullable: Vec<bool> = raw_vptrs.iter().map(|v| v.is_some()).collect();
+    let mut input_is_nullable: Vec<bool> = raw_vptrs.iter().map(|v| v.is_some()).collect();
     if input_is_nullable.iter().any(|&b| b) && store_ops_have_non_strict_nulls(spec) {
         return Ok(None);
     }
@@ -431,9 +457,29 @@ pub(crate) fn resolve_fused_resident_inputs(
         }
     }
 
+    let mut inputs = spec.inputs.clone();
+    if resident.n_rows >= 4_096 && host_dicts.iter().any(Option::is_some) {
+        pre_evaluate_f64dict_subtrees(
+            &mut ops,
+            spec.predicate,
+            &mut inputs,
+            &mut input_ptrs,
+            &mut input_encodings,
+            &mut dict_ptrs,
+            &mut dict_lens,
+            &mut host_dicts,
+            &mut input_is_nullable,
+            &mut needed_validity,
+            &mut raw_vptrs,
+            &mut owned_dict_bufs,
+            stream,
+        )?;
+    }
+
     let mut rewritten = KernelSpec {
+        inputs,
         ops,
-        input_has_validity: vec![false; n_in],
+        input_has_validity: vec![false; input_ptrs.len()],
         output_has_validity: vec![false; spec.outputs.len()],
         ..spec.clone()
     };
@@ -462,9 +508,390 @@ pub(crate) fn resolve_fused_resident_inputs(
         validity_ptrs,
         input_encodings,
         dict_ptrs,
+        dict_lens,
+        host_dicts,
         input_is_nullable,
         _owned_validity_bufs: owned_validity_bufs,
+        _owned_dict_bufs: owned_dict_bufs,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pre_evaluate_f64dict_subtrees(
+    ops: &mut Vec<Op>,
+    predicate: Option<crate::plan::physical_plan::Reg>,
+    inputs: &mut Vec<crate::plan::physical_plan::ColumnIO>,
+    input_ptrs: &mut Vec<CUdeviceptr>,
+    input_encodings: &mut Vec<crate::plan::physical_plan::ColumnEncoding>,
+    dict_ptrs: &mut Vec<CUdeviceptr>,
+    dict_lens: &mut Vec<Option<usize>>,
+    host_dicts: &mut Vec<Option<std::sync::Arc<[f64]>>>,
+    input_is_nullable: &mut Vec<bool>,
+    needed_validity: &mut Vec<bool>,
+    raw_vptrs: &mut Vec<Option<CUdeviceptr>>,
+    owned_dict_bufs: &mut Vec<GpuVec<f64>>,
+    stream: &CudaStream,
+) -> BoltResult<()> {
+    use crate::plan::logical_plan::BinaryOp;
+    #[derive(Clone)]
+    enum Val {
+        Const(f64),
+        Dict {
+            col_idx: usize,
+            op_count: usize,
+            vals: Vec<f64>,
+        },
+    }
+    let eval_bin = |op: BinaryOp, a: f64, b: f64| -> Option<f64> {
+        Some(match op {
+            BinaryOp::Add => a + b,
+            BinaryOp::Sub => a - b,
+            BinaryOp::Mul => a * b,
+            BinaryOp::Div => a / b,
+            _ => return None,
+        })
+    };
+
+    let mut reg_vals: std::collections::HashMap<u32, Val> = std::collections::HashMap::new();
+    let mut dict_op_idx: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for (idx, op) in ops.iter().enumerate() {
+        match *op {
+            Op::Const {
+                dst,
+                lit: Literal::Float64(v),
+            } => {
+                reg_vals.insert(dst.id(), Val::Const(v));
+            }
+            Op::Const {
+                dst,
+                lit: Literal::Float32(v),
+            } => {
+                reg_vals.insert(dst.id(), Val::Const(f64::from(v)));
+            }
+            Op::Cast {
+                dst,
+                src,
+                from: DataType::Int32 | DataType::Int64 | DataType::Float32,
+                to: DataType::Float64,
+            } => {
+                if let Some(Val::Const(v)) = reg_vals.get(&src.id()) {
+                    reg_vals.insert(dst.id(), Val::Const(*v));
+                }
+            }
+            Op::LoadColumn {
+                dst,
+                col_idx,
+                dtype: DataType::Float64,
+            } => {
+                if let Some(Some(hd)) = host_dicts.get(col_idx) {
+                    if hd.len() <= 16_384 {
+                        reg_vals.insert(
+                            dst.id(),
+                            Val::Dict {
+                                col_idx,
+                                op_count: 0,
+                                vals: hd.to_vec(),
+                            },
+                        );
+                        dict_op_idx.insert(dst.id(), idx);
+                    }
+                }
+            }
+            Op::Binary {
+                dst,
+                op,
+                lhs,
+                rhs,
+                dtype: DataType::Float64,
+                result_dtype: DataType::Float64,
+            } => {
+                let res = match (reg_vals.get(&lhs.id()), reg_vals.get(&rhs.id())) {
+                    (Some(Val::Const(a)), Some(Val::Const(b))) => {
+                        eval_bin(op, *a, *b).map(Val::Const)
+                    }
+                    (
+                        Some(Val::Dict {
+                            col_idx,
+                            op_count,
+                            vals,
+                        }),
+                        Some(Val::Const(b)),
+                    ) => eval_bin(op, 1.0, *b).map(|_| Val::Dict {
+                        col_idx: *col_idx,
+                        op_count: op_count + 1,
+                        vals: vals
+                            .iter()
+                            .map(|&a| eval_bin(op, a, *b).unwrap())
+                            .collect(),
+                    }),
+                    (
+                        Some(Val::Const(a)),
+                        Some(Val::Dict {
+                            col_idx,
+                            op_count,
+                            vals,
+                        }),
+                    ) => eval_bin(op, *a, 1.0).map(|_| Val::Dict {
+                        col_idx: *col_idx,
+                        op_count: op_count + 1,
+                        vals: vals
+                            .iter()
+                            .map(|&b| eval_bin(op, *a, b).unwrap())
+                            .collect(),
+                    }),
+                    (
+                        Some(Val::Dict {
+                            col_idx: c1,
+                            op_count: n1,
+                            vals: v1,
+                        }),
+                        Some(Val::Dict {
+                            col_idx: c2,
+                            op_count: n2,
+                            vals: v2,
+                        }),
+                    ) if c1 == c2 => eval_bin(op, 1.0, 1.0).map(|_| Val::Dict {
+                        col_idx: *c1,
+                        op_count: n1 + n2 + 1,
+                        vals: v1
+                            .iter()
+                            .zip(v2.iter())
+                            .map(|(&a, &b)| eval_bin(op, a, b).unwrap())
+                            .collect(),
+                    }),
+                    _ => None,
+                };
+                if let Some(v) = res {
+                    reg_vals.insert(dst.id(), v);
+                    dict_op_idx.insert(dst.id(), idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Find Dict registers with op_count >= 1 that are consumed by Store or any non-Dict op.
+    let mut roots: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut mark_if_dict = |r: u32| {
+        if let Some(Val::Dict { op_count, .. }) = reg_vals.get(&r) {
+            if *op_count >= 1 {
+                roots.insert(r);
+            }
+        }
+    };
+    if let Some(p) = predicate {
+        mark_if_dict(p.id());
+    }
+    for op in ops.iter() {
+        match *op {
+            Op::Store { src, .. } => mark_if_dict(src.id()),
+            Op::Store128 { src_lo, src_hi, .. } => {
+                mark_if_dict(src_lo.id());
+                mark_if_dict(src_hi.id());
+            }
+            Op::Cast { dst, src, .. } | Op::Not { dst, src } => {
+                if !matches!(reg_vals.get(&dst.id()), Some(Val::Dict { .. })) {
+                    mark_if_dict(src.id());
+                }
+            }
+            Op::WidenToI128 { src, .. } | Op::F64ToI128 { src, .. } => {
+                mark_if_dict(src.id());
+            }
+            Op::Binary { dst, lhs, rhs, .. } => {
+                if !matches!(reg_vals.get(&dst.id()), Some(Val::Dict { .. })) {
+                    mark_if_dict(lhs.id());
+                    mark_if_dict(rhs.id());
+                }
+            }
+            Op::Select {
+                dst,
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                if !matches!(reg_vals.get(&dst.id()), Some(Val::Dict { .. })) {
+                    mark_if_dict(cond.id());
+                    mark_if_dict(then_val.id());
+                    mark_if_dict(else_val.id());
+                }
+            }
+            _ => {}
+        }
+    }
+    if roots.is_empty() {
+        return Ok(());
+    }
+
+    for dst_id in roots {
+        let Some(Val::Dict { col_idx, vals, .. }) = reg_vals.get(&dst_id) else {
+            continue;
+        };
+        let Some(&op_i) = dict_op_idx.get(&dst_id) else {
+            continue;
+        };
+        let dst_reg = match ops[op_i] {
+            Op::Binary { dst, .. } => dst,
+            _ => continue,
+        };
+        let gpu_dict = GpuVec::<f64>::from_slice_async(vals, stream.raw())?;
+        let dp = gpu_dict.device_ptr();
+        let new_len = gpu_dict.len();
+        owned_dict_bufs.push(gpu_dict);
+
+        let new_col_idx = inputs.len();
+        inputs.push(crate::plan::physical_plan::ColumnIO {
+            name: format!("__f64dict_eval_{col_idx}_{dst_id}"),
+            dtype: DataType::Float64,
+        });
+        input_ptrs.push(input_ptrs[*col_idx]);
+        input_encodings.push(input_encodings[*col_idx]);
+        dict_ptrs.push(dp);
+        dict_lens.push(Some(new_len));
+        host_dicts.push(Some(std::sync::Arc::from(vals.as_slice())));
+        input_is_nullable.push(false);
+        needed_validity.push(false);
+        raw_vptrs.push(None);
+
+        ops[op_i] = Op::LoadColumn {
+            dst: dst_reg,
+            col_idx: new_col_idx,
+            dtype: DataType::Float64,
+        };
+    }
+
+    // Prune dead ops now that roots load directly from pre-evaluated dicts.
+    let mut needed = std::collections::HashSet::<u32>::new();
+    if let Some(p) = predicate {
+        needed.insert(p.id());
+    }
+    for op in ops.iter() {
+        match *op {
+            Op::Store { src, .. } => {
+                needed.insert(src.id());
+            }
+            Op::Store128 { src_lo, src_hi, .. } => {
+                needed.insert(src_lo.id());
+                needed.insert(src_hi.id());
+            }
+            _ => {}
+        }
+    }
+    let mut keep = vec![false; ops.len()];
+    for (idx, op) in ops.iter().enumerate().rev() {
+        let is_needed = match *op {
+            Op::Store { .. } | Op::Store128 { .. } => true,
+            Op::LoadColumn { dst, .. }
+            | Op::Const { dst, .. }
+            | Op::Cast { dst, .. }
+            | Op::Binary { dst, .. }
+            | Op::IsNullCheck { dst, .. }
+            | Op::Select { dst, .. }
+            | Op::Not { dst, .. }
+            | Op::Cmp128 { dst, .. }
+            | Op::NarrowI128ToInt { dst, .. }
+            | Op::I128ToF64 { dst, .. } => needed.contains(&dst.id()),
+            Op::LoadColumn128 { dst_lo, dst_hi, .. }
+            | Op::Const128 { dst_lo, dst_hi, .. }
+            | Op::Add128 { dst_lo, dst_hi, .. }
+            | Op::Sub128 { dst_lo, dst_hi, .. }
+            | Op::Mul128 { dst_lo, dst_hi, .. }
+            | Op::Div128 { dst_lo, dst_hi, .. }
+            | Op::WidenToI128 { dst_lo, dst_hi, .. }
+            | Op::F64ToI128 { dst_lo, dst_hi, .. }
+            | Op::Select128 { dst_lo, dst_hi, .. } => {
+                needed.contains(&dst_lo.id()) || needed.contains(&dst_hi.id())
+            }
+        };
+        if !is_needed {
+            continue;
+        }
+        keep[idx] = true;
+        match *op {
+            Op::Cast { src, .. }
+            | Op::Not { src, .. }
+            | Op::WidenToI128 { src, .. }
+            | Op::F64ToI128 { src, .. } => {
+                needed.insert(src.id());
+            }
+            Op::Binary { lhs, rhs, .. } => {
+                needed.insert(lhs.id());
+                needed.insert(rhs.id());
+            }
+            Op::Select {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                needed.insert(cond.id());
+                needed.insert(then_val.id());
+                needed.insert(else_val.id());
+            }
+            Op::Add128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Sub128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Mul128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Div128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Cmp128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            } => {
+                needed.insert(a_lo.id());
+                needed.insert(a_hi.id());
+                needed.insert(b_lo.id());
+                needed.insert(b_hi.id());
+            }
+            Op::Select128 {
+                cond,
+                then_lo,
+                then_hi,
+                else_lo,
+                else_hi,
+                ..
+            } => {
+                needed.insert(cond.id());
+                needed.insert(then_lo.id());
+                needed.insert(then_hi.id());
+                needed.insert(else_lo.id());
+                needed.insert(else_hi.id());
+            }
+            Op::NarrowI128ToInt { src_lo, src_hi, .. } | Op::I128ToF64 { src_lo, src_hi, .. } => {
+                needed.insert(src_lo.id());
+                needed.insert(src_hi.id());
+            }
+            _ => {}
+        }
+    }
+    let mut k_iter = keep.into_iter();
+    ops.retain(|_| k_iter.next().unwrap_or(false));
+    Ok(())
 }
 
 #[inline]

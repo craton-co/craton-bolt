@@ -1916,6 +1916,63 @@ fn try_execute_fused_resident_inner(
     };
 
     if let Some((r_slots, span1_stride, key_bounds)) = direct_plan {
+        let count_agg_idx = fused_aggs
+            .iter()
+            .position(|a| matches!(a, FusedGroupAgg::CountRow));
+        let mut owned_fp_dicts: Vec<GpuVec<i64>> = Vec::new();
+        let mut fp_spec_opt: Option<KernelSpec> = None;
+        let mut fp_input_ptrs: Vec<CUdeviceptr> = Vec::new();
+        let mut fp_input_encodings: Vec<crate::plan::physical_plan::ColumnEncoding> = Vec::new();
+        let mut fp_dict_ptrs: Vec<CUdeviceptr> = Vec::new();
+        let mut fp_dict_lens: Vec<Option<usize>> = Vec::new();
+        let mut fp_aggs = fused_aggs.clone();
+        let mut fp_meta: Vec<Option<(f64, bool)>> = vec![None; fused_aggs.len()];
+        if validity_ptrs.is_empty() && n_rows >= 4_096 && !all_raw_inputs {
+            if let Some(rw) = try_rewrite_fixed_point_aggs(
+                pre_spec_no_val,
+                &fused_aggs,
+                &known_input_bounds,
+                input_ptrs,
+                input_encodings,
+                dict_ptrs,
+                &resolved.dict_lens,
+                &resolved.host_dicts,
+                count_agg_idx.is_some(),
+                n_rows,
+                &stream,
+            )? {
+                fp_spec_opt = Some(rw.spec);
+                fp_aggs = rw.aggs;
+                fp_input_ptrs = rw.input_ptrs;
+                fp_input_encodings = rw.input_encodings;
+                fp_dict_ptrs = rw.dict_ptrs;
+                fp_dict_lens = rw.dict_lens;
+                owned_fp_dicts = rw.owned_dicts;
+                fp_meta = rw.meta;
+            }
+        }
+        let pre_spec_no_val = fp_spec_opt.as_ref().unwrap_or(pre_spec_no_val);
+        let fused_aggs = &fp_aggs;
+        let input_ptrs = if fp_spec_opt.is_some() {
+            fp_input_ptrs.as_slice()
+        } else {
+            input_ptrs
+        };
+        let input_encodings = if fp_spec_opt.is_some() {
+            fp_input_encodings.as_slice()
+        } else {
+            input_encodings
+        };
+        let dict_ptrs = if fp_spec_opt.is_some() {
+            fp_dict_ptrs.as_slice()
+        } else {
+            dict_ptrs
+        };
+        let dict_lens = if fp_spec_opt.is_some() {
+            fp_dict_lens.as_slice()
+        } else {
+            &resolved.dict_lens
+        };
         if all_raw_inputs
             && validity_ptrs.is_empty()
             && r_slots > 65_536
@@ -2101,7 +2158,7 @@ fn try_execute_fused_resident_inner(
             let total_surv_gpu = GpuVec::<u32>::uninit(1)?;
             let tmp_slot = GpuVec::<u16>::uninit(n_rows)?;
             let mut tmp_aggs: Vec<Option<OutGpuCol>> = Vec::with_capacity(fused_aggs.len());
-            for &fa in &fused_aggs {
+            for &fa in fused_aggs {
                 let col = match fa {
                     FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => None,
                     FusedGroupAgg::Avg { .. } => {
@@ -2129,7 +2186,7 @@ fn try_execute_fused_resident_inner(
                 None
             };
             let mut acc_bufs: Vec<AccBuf> = Vec::with_capacity(fused_aggs.len());
-            for &fa in &fused_aggs {
+            for &fa in fused_aggs {
                 let ab = match fa {
                     FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => AccBuf::None,
                     FusedGroupAgg::Avg { .. } => AccBuf::F64(GpuVec::<f64>::uninit(r_slots)?),
@@ -2332,12 +2389,52 @@ fn try_execute_fused_resident_inner(
             (present_bits, count_buf, acc_bufs)
         } else {
             const DIRECT_GB_ENTRY: &str = "bolt_direct_groupby";
+            let mut shmem_budget = if let Some(s_slots) = shmem_slots {
+                let s = s_slots as usize;
+                let per_warp = s <= 64;
+                let mult = if per_warp {
+                    (FUSED_GROUPBY_BLOCK_SIZE / 32) as usize
+                } else {
+                    1
+                };
+                s.div_ceil(4) * 4
+                    + (if needs_count { s * 4 * mult } else { 0 })
+                    + fused_aggs
+                        .iter()
+                        .map(|a| match *a {
+                            FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => 0,
+                            FusedGroupAgg::Reduce {
+                                op: ReduceOp::Min | ReduceOp::Max,
+                                in_dtype: DataType::Int32 | DataType::Date32,
+                                ..
+                            } => s * 4 * mult,
+                            _ => s * 8 * mult,
+                        })
+                        .sum::<usize>()
+            } else {
+                0
+            };
+            let mut dict_shmem_lens: Vec<Option<u32>> = vec![None; input_encodings.len()];
+            if n_rows >= 4_096 {
+                for (i, &enc) in input_encodings.iter().enumerate() {
+                    if !enc.is_dict() {
+                        continue;
+                    }
+                    if let Some(len) = dict_lens.get(i).copied().flatten() {
+                        if len > 0 && len <= 512 && shmem_budget + len * 8 <= 24_576 {
+                            dict_shmem_lens[i] = Some(len as u32);
+                            shmem_budget += len * 8;
+                        }
+                    }
+                }
+            }
             let gb_mod = module_cache::get_or_build_debug_keyed(
                 module_path!(),
                 DIRECT_GB_ENTRY,
                 &(
-                    "direct_gb_v7",
+                    "direct_gb_v8",
                     shmem_slots,
+                    &dict_shmem_lens,
                     &pre_spec_no_val,
                     &fused_keys,
                     &fused_aggs,
@@ -2352,6 +2449,7 @@ fn try_execute_fused_resident_inner(
                         shmem_slots,
                         DIRECT_GB_ENTRY,
                         input_encodings,
+                        &dict_shmem_lens,
                     )
                 },
             )?;
@@ -2465,7 +2563,7 @@ fn try_execute_fused_resident_inner(
             out_key_cols.push(alloc_key_out_col(gk.dtype, r_slots)?);
         }
         let mut out_agg_cols: Vec<OutGpuCol> = Vec::with_capacity(fused_aggs.len());
-        for &fa in &fused_aggs {
+        for &fa in fused_aggs {
             out_agg_cols.push(alloc_agg_out_col(fa, r_slots)?);
         }
 
@@ -2580,10 +2678,33 @@ fn try_execute_fused_resident_inner(
         for (pk, gk) in pending_keys.into_iter().zip(fused_keys.iter()) {
             arrays.push(pinned_to_key_array(pk, gk.dtype)?);
         }
+        let fp_counts: Option<Vec<i64>> = if fp_meta.iter().any(|m| matches!(m, Some((_, true)))) {
+            count_agg_idx.and_then(|ci| match &pending_aggs[ci] {
+                PendingPinned::I64(b) => Some(b.as_slice().to_vec()),
+                _ => None,
+            })
+        } else {
+            None
+        };
         for (i, pa) in pending_aggs.into_iter().enumerate() {
             let out_dtype = aggregate.output_schema.fields[n_keys + i].dtype;
-            arrays.push(pinned_to_agg_array(pa, out_dtype)?);
+            if let (Some((scale, is_avg)), PendingPinned::I64(b)) = (fp_meta[i], &pa) {
+                let vals: Vec<f64> = if is_avg {
+                    let cnts = fp_counts.as_ref().expect("fp avg requires count");
+                    b.as_slice()
+                        .iter()
+                        .zip(cnts.iter())
+                        .map(|(&v, &c)| (v as f64) / ((c as f64) * scale))
+                        .collect()
+                } else {
+                    b.as_slice().iter().map(|&v| (v as f64) / scale).collect()
+                };
+                arrays.push(Arc::new(Float64Array::from(vals)) as ArrayRef);
+            } else {
+                arrays.push(pinned_to_agg_array(pa, out_dtype)?);
+            }
         }
+        drop(owned_fp_dicts);
         let arrow_schema = build_output_arrow_schema(&aggregate.output_schema, &arrays)?;
         if count_device_pipeline {
             crate::metrics::metrics().inc(crate::metrics::Counter::DevicePipelines);
@@ -5400,6 +5521,588 @@ fn downcast_err(role: &str, expected: &str) -> BoltError {
 
 fn arrow_dtype_to_plan(d: &ArrowDataType) -> BoltResult<DataType> {
     crate::exec::schema_convert::arrow_dtype_to_plan(d)
+}
+
+struct FixedPointRewrite {
+    spec: KernelSpec,
+    aggs: Vec<FusedGroupAgg>,
+    input_ptrs: Vec<CUdeviceptr>,
+    input_encodings: Vec<crate::plan::physical_plan::ColumnEncoding>,
+    dict_ptrs: Vec<CUdeviceptr>,
+    dict_lens: Vec<Option<usize>>,
+    owned_dicts: Vec<GpuVec<i64>>,
+    meta: Vec<Option<(f64, bool)>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_rewrite_fixed_point_aggs(
+    spec: &KernelSpec,
+    aggs: &[FusedGroupAgg],
+    known_input_bounds: &[Option<(i64, i64)>],
+    input_ptrs: &[CUdeviceptr],
+    input_encodings: &[crate::plan::physical_plan::ColumnEncoding],
+    dict_ptrs: &[CUdeviceptr],
+    dict_lens: &[Option<usize>],
+    host_dicts: &[Option<std::sync::Arc<[f64]>>],
+    has_count_agg: bool,
+    n_rows: usize,
+    stream: &CudaStream,
+) -> BoltResult<Option<FixedPointRewrite>> {
+    #[derive(Clone)]
+    enum FpNode {
+        Const(i64),
+        I32Col(usize),
+        DictI64Col(usize),
+        Bin(BinaryOp, Box<FpNode>, Box<FpNode>),
+    }
+    #[derive(Clone)]
+    struct FpVal {
+        scale: i64,
+        min: i64,
+        max: i64,
+        node: FpNode,
+    }
+
+    let find_exact_scale = |vals: &[f64]| -> Option<(i64, i64, i64, Vec<i64>)> {
+        for &s in &[1_i64, 10, 100, 1_000, 10_000] {
+            let sf = s as f64;
+            let mut ok = true;
+            let mut min_v = i64::MAX;
+            let mut max_v = i64::MIN;
+            let mut scaled = Vec::with_capacity(vals.len());
+            for &v in vals {
+                if !v.is_finite() {
+                    ok = false;
+                    break;
+                }
+                let r = (v * sf).round();
+                if r.abs() > (i32::MAX as f64) || (r / sf - v).abs() > 1e-12 * v.abs().max(1.0) {
+                    ok = false;
+                    break;
+                }
+                let ri = r as i64;
+                min_v = min_v.min(ri);
+                max_v = max_v.max(ri);
+                scaled.push(ri);
+            }
+            if ok && min_v <= max_v {
+                return Some((s, min_v, max_v, scaled));
+            }
+        }
+        None
+    };
+
+    let mut dict_scaled: Vec<Option<(i64, i64, i64, Vec<i64>)>> = vec![None; host_dicts.len()];
+    for (i, hd_opt) in host_dicts.iter().enumerate() {
+        if let Some(hd) = hd_opt {
+            dict_scaled[i] = find_exact_scale(hd);
+        }
+    }
+
+    let mut reg_fp: HashMap<u32, FpVal> = HashMap::new();
+    let mut store_src: HashMap<usize, u32> = HashMap::new();
+    for op in &spec.ops {
+        match *op {
+            Op::Const {
+                dst,
+                lit: Literal::Int32(v),
+            } => {
+                reg_fp.insert(
+                    dst.id(),
+                    FpVal {
+                        scale: 1,
+                        min: i64::from(v),
+                        max: i64::from(v),
+                        node: FpNode::Const(i64::from(v)),
+                    },
+                );
+            }
+            Op::Const {
+                dst,
+                lit: Literal::Float64(v),
+            } => {
+                if let Some((s, mn, mx, _)) = find_exact_scale(&[v]) {
+                    reg_fp.insert(
+                        dst.id(),
+                        FpVal {
+                            scale: s,
+                            min: mn,
+                            max: mx,
+                            node: FpNode::Const(mn),
+                        },
+                    );
+                }
+            }
+            Op::LoadColumn {
+                dst,
+                col_idx,
+                dtype: DataType::Int32,
+            } => {
+                if let Some(Some((lo, hi))) = known_input_bounds.get(col_idx) {
+                    if *lo >= i64::from(i32::MIN) && *hi <= i64::from(i32::MAX) {
+                        reg_fp.insert(
+                            dst.id(),
+                            FpVal {
+                                scale: 1,
+                                min: *lo,
+                                max: *hi,
+                                node: FpNode::I32Col(col_idx),
+                            },
+                        );
+                    }
+                }
+            }
+            Op::LoadColumn {
+                dst,
+                col_idx,
+                dtype: DataType::Float64,
+            } => {
+                if let Some(Some((s, mn, mx, _))) = dict_scaled.get(col_idx) {
+                    reg_fp.insert(
+                        dst.id(),
+                        FpVal {
+                            scale: *s,
+                            min: *mn,
+                            max: *mx,
+                            node: FpNode::DictI64Col(col_idx),
+                        },
+                    );
+                }
+            }
+            Op::Cast {
+                dst,
+                src,
+                from: DataType::Int32,
+                to: DataType::Float64,
+            } => {
+                if let Some(v) = reg_fp.get(&src.id()).cloned() {
+                    reg_fp.insert(dst.id(), v);
+                }
+            }
+            Op::Binary {
+                dst,
+                op: bin_op @ (BinaryOp::Mul | BinaryOp::Add | BinaryOp::Sub),
+                lhs,
+                rhs,
+                dtype: DataType::Float64,
+                result_dtype: DataType::Float64,
+            } => {
+                if let (Some(l), Some(r)) = (reg_fp.get(&lhs.id()), reg_fp.get(&rhs.id())) {
+                    let combined = match bin_op {
+                        BinaryOp::Mul => l.scale.checked_mul(r.scale).and_then(|ns| {
+                            if ns > 100_000_000 {
+                                return None;
+                            }
+                            let p = [
+                                i128::from(l.min) * i128::from(r.min),
+                                i128::from(l.min) * i128::from(r.max),
+                                i128::from(l.max) * i128::from(r.min),
+                                i128::from(l.max) * i128::from(r.max),
+                            ];
+                            let mn = *p.iter().min().unwrap();
+                            let mx = *p.iter().max().unwrap();
+                            if mn >= i128::from(i64::MIN / 2) && mx <= i128::from(i64::MAX / 2) {
+                                Some(FpVal {
+                                    scale: ns,
+                                    min: mn as i64,
+                                    max: mx as i64,
+                                    node: FpNode::Bin(
+                                        BinaryOp::Mul,
+                                        Box::new(l.node.clone()),
+                                        Box::new(r.node.clone()),
+                                    ),
+                                })
+                            } else {
+                                None
+                            }
+                        }),
+                        BinaryOp::Add | BinaryOp::Sub => {
+                            let target_s = l.scale.max(r.scale);
+                            if target_s % l.scale == 0 && target_s % r.scale == 0 {
+                                let fl = target_s / l.scale;
+                                let fr = target_s / r.scale;
+                                let scale_node = |n: &FpNode, f: i64| -> Option<FpNode> {
+                                    if f == 1 {
+                                        Some(n.clone())
+                                    } else {
+                                        Some(FpNode::Bin(
+                                            BinaryOp::Mul,
+                                            Box::new(n.clone()),
+                                            Box::new(FpNode::Const(f)),
+                                        ))
+                                    }
+                                };
+                                if let (Some(ln), Some(rn)) =
+                                    (scale_node(&l.node, fl), scale_node(&r.node, fr))
+                                {
+                                    let lmn = i128::from(l.min) * i128::from(fl);
+                                    let lmx = i128::from(l.max) * i128::from(fl);
+                                    let rmn = i128::from(r.min) * i128::from(fr);
+                                    let rmx = i128::from(r.max) * i128::from(fr);
+                                    let (mn, mx) = if bin_op == BinaryOp::Add {
+                                        (lmn + rmn, lmx + rmx)
+                                    } else {
+                                        (lmn - rmx, lmx - rmn)
+                                    };
+                                    if mn >= i128::from(i64::MIN / 2) && mx <= i128::from(i64::MAX / 2) {
+                                        Some(FpVal {
+                                            scale: target_s,
+                                            min: mn as i64,
+                                            max: mx as i64,
+                                            node: FpNode::Bin(bin_op, Box::new(ln), Box::new(rn)),
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(cv) = combined {
+                        reg_fp.insert(dst.id(), cv);
+                    }
+                }
+            }
+            Op::Store { col_idx, src, .. } => {
+                store_src.insert(col_idx, src.id());
+            }
+            _ => {}
+        }
+    }
+
+    let n_rows_128 = n_rows as i128;
+    let i64_limit = i128::from(i64::MAX / 2);
+    let mut conversions: Vec<(usize, FpVal, bool)> = Vec::new();
+    for (agg_i, agg) in aggs.iter().enumerate() {
+        let (out_col, is_avg) = match *agg {
+            FusedGroupAgg::Reduce {
+                out_col,
+                op: ReduceOp::Sum,
+                in_dtype: DataType::Float64,
+            } => (out_col, false),
+            FusedGroupAgg::Avg {
+                out_col,
+                in_dtype: DataType::Float64,
+            } if has_count_agg => (out_col, true),
+            _ => continue,
+        };
+        let Some(&src_id) = store_src.get(&out_col) else {
+            continue;
+        };
+        let Some(fv) = reg_fp.get(&src_id) else {
+            continue;
+        };
+        let max_abs = i128::from(fv.max.abs().max(fv.min.abs()));
+        if max_abs.saturating_mul(n_rows_128) <= i64_limit {
+            conversions.push((agg_i, fv.clone(), is_avg));
+        }
+    }
+    if conversions.is_empty() {
+        return Ok(None);
+    }
+
+    let mut new_spec = spec.clone();
+    let mut new_aggs = aggs.to_vec();
+    let mut new_input_ptrs = input_ptrs.to_vec();
+    let mut new_input_encodings = input_encodings.to_vec();
+    let mut new_dict_ptrs = dict_ptrs.to_vec();
+    let mut new_dict_lens = dict_lens.to_vec();
+    let mut owned_dicts: Vec<GpuVec<i64>> = Vec::new();
+    let mut meta: Vec<Option<(f64, bool)>> = vec![None; aggs.len()];
+    let mut dict_col_cache: HashMap<usize, usize> = HashMap::new();
+    let mut next_reg = new_spec.register_count.max(
+        new_spec
+            .ops
+            .iter()
+            .filter_map(|o| match *o {
+                Op::LoadColumn { dst, .. }
+                | Op::Const { dst, .. }
+                | Op::Cast { dst, .. }
+                | Op::Binary { dst, .. } => Some(dst.id() + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0),
+    );
+    let mut fresh = || {
+        let r = Reg(next_reg);
+        next_reg += 1;
+        r
+    };
+
+    fn emit_fp_node(
+        node: &FpNode,
+        ops: &mut Vec<Op>,
+        fresh: &mut dyn FnMut() -> Reg,
+        dict_col_cache: &mut HashMap<usize, usize>,
+        dict_scaled: &[Option<(i64, i64, i64, Vec<i64>)>],
+        new_spec: &mut KernelSpec,
+        new_input_ptrs: &mut Vec<CUdeviceptr>,
+        new_input_encodings: &mut Vec<crate::plan::physical_plan::ColumnEncoding>,
+        new_dict_ptrs: &mut Vec<CUdeviceptr>,
+        new_dict_lens: &mut Vec<Option<usize>>,
+        owned_dicts: &mut Vec<GpuVec<i64>>,
+        stream: &CudaStream,
+    ) -> BoltResult<Reg> {
+        match node {
+            FpNode::Const(v) => {
+                let r = fresh();
+                ops.push(Op::Const {
+                    dst: r,
+                    lit: Literal::Int64(*v),
+                });
+                Ok(r)
+            }
+            FpNode::I32Col(col_idx) => {
+                let r32 = fresh();
+                let r64 = fresh();
+                ops.push(Op::LoadColumn {
+                    dst: r32,
+                    col_idx: *col_idx,
+                    dtype: DataType::Int32,
+                });
+                ops.push(Op::Cast {
+                    dst: r64,
+                    src: r32,
+                    from: DataType::Int32,
+                    to: DataType::Int64,
+                });
+                Ok(r64)
+            }
+            FpNode::DictI64Col(orig_col) => {
+                let fp_col = if let Some(&c) = dict_col_cache.get(orig_col) {
+                    c
+                } else {
+                    let (_, _, _, ref scaled_vec) = dict_scaled[*orig_col].as_ref().unwrap();
+                    let gpu_d = GpuVec::<i64>::from_slice_async(scaled_vec, stream.raw())?;
+                    let dp = gpu_d.device_ptr();
+                    let dl = gpu_d.len();
+                    owned_dicts.push(gpu_d);
+                    let c = new_spec.inputs.len();
+                    new_spec.inputs.push(ColumnIO {
+                        name: format!("__fp_dict_{orig_col}"),
+                        dtype: DataType::Int64,
+                    });
+                    new_spec.input_has_validity.push(false);
+                    new_input_ptrs.push(new_input_ptrs[*orig_col]);
+                    new_input_encodings.push(new_input_encodings[*orig_col]);
+                    new_dict_ptrs.push(dp);
+                    new_dict_lens.push(Some(dl));
+                    dict_col_cache.insert(*orig_col, c);
+                    c
+                };
+                let r64 = fresh();
+                ops.push(Op::LoadColumn {
+                    dst: r64,
+                    col_idx: fp_col,
+                    dtype: DataType::Int64,
+                });
+                Ok(r64)
+            }
+            FpNode::Bin(op, l, r) => {
+                let lr = emit_fp_node(
+                    l,
+                    ops,
+                    fresh,
+                    dict_col_cache,
+                    dict_scaled,
+                    new_spec,
+                    new_input_ptrs,
+                    new_input_encodings,
+                    new_dict_ptrs,
+                    new_dict_lens,
+                    owned_dicts,
+                    stream,
+                )?;
+                let rr = emit_fp_node(
+                    r,
+                    ops,
+                    fresh,
+                    dict_col_cache,
+                    dict_scaled,
+                    new_spec,
+                    new_input_ptrs,
+                    new_input_encodings,
+                    new_dict_ptrs,
+                    new_dict_lens,
+                    owned_dicts,
+                    stream,
+                )?;
+                let dst = fresh();
+                ops.push(Op::Binary {
+                    dst,
+                    op: *op,
+                    lhs: lr,
+                    rhs: rr,
+                    dtype: DataType::Int64,
+                    result_dtype: DataType::Int64,
+                });
+                Ok(dst)
+            }
+        }
+    }
+
+    let mut extra_ops: Vec<Op> = Vec::new();
+    for (agg_i, fv, is_avg) in conversions {
+        let res_reg = emit_fp_node(
+            &fv.node,
+            &mut extra_ops,
+            &mut fresh,
+            &mut dict_col_cache,
+            &dict_scaled,
+            &mut new_spec,
+            &mut new_input_ptrs,
+            &mut new_input_encodings,
+            &mut new_dict_ptrs,
+            &mut new_dict_lens,
+            &mut owned_dicts,
+            stream,
+        )?;
+        let new_out_col = new_spec.outputs.len();
+        new_spec.outputs.push(ColumnIO {
+            name: format!("__fp_agg_{agg_i}"),
+            dtype: DataType::Int64,
+        });
+        new_spec.output_has_validity.push(false);
+        extra_ops.push(Op::Store {
+            src: res_reg,
+            col_idx: new_out_col,
+            dtype: DataType::Int64,
+        });
+        new_aggs[agg_i] = FusedGroupAgg::Reduce {
+            out_col: new_out_col,
+            op: ReduceOp::Sum,
+            in_dtype: DataType::Int32,
+        };
+        meta[agg_i] = Some((fv.scale as f64, is_avg));
+    }
+    new_spec.ops.extend(extra_ops);
+    new_spec.register_count = next_reg;
+
+    // Prune dead Float64 ops/stores that are no longer referenced by any key or agg.
+    let mut live_outs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for a in &new_aggs {
+        match *a {
+            FusedGroupAgg::Reduce { out_col, .. }
+            | FusedGroupAgg::Avg { out_col, .. }
+            | FusedGroupAgg::CountCol { out_col } => {
+                live_outs.insert(out_col);
+            }
+            FusedGroupAgg::CountRow => {}
+        }
+    }
+    // Keep all key outputs (any output not exclusively owned by replaced aggs).
+    for (agg_i, m) in meta.iter().enumerate() {
+        if m.is_none() {
+            if let FusedGroupAgg::Reduce { out_col, .. } | FusedGroupAgg::Avg { out_col, .. } =
+                aggs[agg_i]
+            {
+                live_outs.insert(out_col);
+            }
+        }
+    }
+    let replaced_outs: std::collections::HashSet<usize> = meta
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            m.and_then(|_| match aggs[i] {
+                FusedGroupAgg::Reduce { out_col, .. } | FusedGroupAgg::Avg { out_col, .. } => {
+                    (!live_outs.contains(&out_col)).then_some(out_col)
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    if !replaced_outs.is_empty() {
+        new_spec.ops.retain(|op| match *op {
+            Op::Store { col_idx, .. } => !replaced_outs.contains(&col_idx),
+            _ => true,
+        });
+    }
+    let mut needed = std::collections::HashSet::<u32>::new();
+    if let Some(p) = new_spec.predicate {
+        needed.insert(p.id());
+    }
+    for op in &new_spec.ops {
+        if let Op::Store { src, .. } = *op {
+            needed.insert(src.id());
+        } else if let Op::Store128 { src_lo, src_hi, .. } = *op {
+            needed.insert(src_lo.id());
+            needed.insert(src_hi.id());
+        }
+    }
+    let mut keep = vec![false; new_spec.ops.len()];
+    for (idx, op) in new_spec.ops.iter().enumerate().rev() {
+        let is_needed = match *op {
+            Op::Store { .. } | Op::Store128 { .. } => true,
+            Op::LoadColumn { dst, .. }
+            | Op::Const { dst, .. }
+            | Op::Cast { dst, .. }
+            | Op::Binary { dst, .. }
+            | Op::IsNullCheck { dst, .. }
+            | Op::Select { dst, .. }
+            | Op::Not { dst, .. }
+            | Op::Cmp128 { dst, .. }
+            | Op::NarrowI128ToInt { dst, .. }
+            | Op::I128ToF64 { dst, .. } => needed.contains(&dst.id()),
+            Op::LoadColumn128 { dst_lo, dst_hi, .. }
+            | Op::Const128 { dst_lo, dst_hi, .. }
+            | Op::Add128 { dst_lo, dst_hi, .. }
+            | Op::Sub128 { dst_lo, dst_hi, .. }
+            | Op::Mul128 { dst_lo, dst_hi, .. }
+            | Op::Div128 { dst_lo, dst_hi, .. }
+            | Op::WidenToI128 { dst_lo, dst_hi, .. }
+            | Op::F64ToI128 { dst_lo, dst_hi, .. }
+            | Op::Select128 { dst_lo, dst_hi, .. } => {
+                needed.contains(&dst_lo.id()) || needed.contains(&dst_hi.id())
+            }
+        };
+        if !is_needed {
+            continue;
+        }
+        keep[idx] = true;
+        match *op {
+            Op::Cast { src, .. }
+            | Op::Not { src, .. }
+            | Op::WidenToI128 { src, .. }
+            | Op::F64ToI128 { src, .. } => {
+                needed.insert(src.id());
+            }
+            Op::Binary { lhs, rhs, .. } => {
+                needed.insert(lhs.id());
+                needed.insert(rhs.id());
+            }
+            Op::Select {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                needed.insert(cond.id());
+                needed.insert(then_val.id());
+                needed.insert(else_val.id());
+            }
+            _ => {}
+        }
+    }
+    let mut k_iter = keep.into_iter();
+    new_spec.ops.retain(|_| k_iter.next().unwrap_or(false));
+
+    Ok(Some(FixedPointRewrite {
+        spec: new_spec,
+        aggs: new_aggs,
+        input_ptrs: new_input_ptrs,
+        input_encodings: new_input_encodings,
+        dict_ptrs: new_dict_ptrs,
+        dict_lens: new_dict_lens,
+        owned_dicts,
+        meta,
+    }))
 }
 
 #[cfg(test)]
