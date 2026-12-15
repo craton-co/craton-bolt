@@ -39,6 +39,11 @@ const QUERIES: &[(&str, &str)] = &[
          FROM sales WHERE (quantity * price) > 250.0 AND region_id < 80",
     ),
     (
+        "q4b_scalar_audit_eq",
+        "SELECT SUM(price * quantity * (1.0 - discount) + tax - shipping_cost) AS total_audit \
+         FROM sales WHERE region_id = 1 AND quantity >= 2",
+    ),
+    (
         "q5_customer_ltv",
         "SELECT customer_id, SUM(quantity * price - discount) AS lifetime_spend \
          FROM sales WHERE order_day >= 730 GROUP BY customer_id",
