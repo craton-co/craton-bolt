@@ -1155,24 +1155,93 @@ pub fn try_execute_resident(
         plans.push(fa);
     }
 
+    let mut fp_meta: Vec<Option<(f64, bool)>> = vec![None; plans.len()];
+    let mut fp_rw_opt = None;
+    let all_raw_inputs = resolved
+        .input_encodings
+        .iter()
+        .all(|e| *e == crate::plan::physical_plan::ColumnEncoding::Raw);
+    if resolved.validity_ptrs.is_empty() && n_rows >= 4_096 && !all_raw_inputs {
+        let targets: Vec<Option<(usize, bool)>> = plans
+            .iter()
+            .map(|p| match *p {
+                FusedScalarAgg::Reduce {
+                    out_col,
+                    op: ReduceOp::Sum,
+                    in_dtype: DataType::Float64,
+                    out_dtype: DataType::Float64,
+                } => Some((out_col, false)),
+                FusedScalarAgg::Avg {
+                    out_col,
+                    in_dtype: DataType::Float64,
+                } => Some((out_col, true)),
+                _ => None,
+            })
+            .collect();
+        if targets.iter().any(Option::is_some) {
+            let (known_int, known_fixed) =
+                crate::exec::groupby_with_pre::resident_known_bounds(pre_spec_rewritten, resident);
+            if let Some(rw) = crate::exec::groupby_with_pre::try_rewrite_fixed_point_exprs(
+                pre_spec_rewritten,
+                &targets,
+                &known_int,
+                &known_fixed,
+                &resolved.input_ptrs,
+                &resolved.input_encodings,
+                &resolved.dict_ptrs,
+                &resolved.dict_lens,
+                &resolved.host_dicts,
+                1,
+                &stream,
+            )? {
+                for (i, r) in rw.replaced.iter().enumerate() {
+                    if let Some((new_out_col, scale, is_avg)) = *r {
+                        plans[i] = FusedScalarAgg::Reduce {
+                            out_col: new_out_col,
+                            op: ReduceOp::Sum,
+                            in_dtype: DataType::Int64,
+                            out_dtype: DataType::Int64,
+                        };
+                        fp_meta[i] = Some((scale, is_avg));
+                    }
+                }
+                fp_rw_opt = Some(rw);
+            }
+        }
+    }
+    let pre_spec_exec = fp_rw_opt
+        .as_ref()
+        .map_or(pre_spec_rewritten, |rw| &rw.spec);
+    let exec_input_ptrs = fp_rw_opt
+        .as_ref()
+        .map_or(resolved.input_ptrs.as_slice(), |rw| rw.input_ptrs.as_slice());
+    let exec_input_encodings = fp_rw_opt
+        .as_ref()
+        .map_or(resolved.input_encodings.as_slice(), |rw| {
+            rw.input_encodings.as_slice()
+        });
+    let exec_dict_ptrs = fp_rw_opt
+        .as_ref()
+        .map_or(resolved.dict_ptrs.as_slice(), |rw| rw.dict_ptrs.as_slice());
+
     // -- (3) Single-pass fused kernel: WHERE + pre-projection + block-reduce.
     const FUSED_SCALAR_ENTRY: &str = "bolt_fused_scalar_agg";
     let module = module_cache::get_or_build_debug_keyed(
         module_path!(),
         FUSED_SCALAR_ENTRY,
         &(
-            "fused_scalar_v4",
-            pre_spec_rewritten,
+            "fused_scalar_v5",
+            pre_spec_exec,
             &plans,
-            &resolved.input_encodings,
+            exec_input_encodings,
         ),
         None,
         || {
             compile_fused_scalar_agg_kernel_encoded(
-                pre_spec_rewritten,
+                pre_spec_exec,
                 &plans,
                 FUSED_SCALAR_ENTRY,
-                &resolved.input_encodings,
+                exec_input_encodings,
             )
         },
     )?;
@@ -1282,15 +1351,15 @@ pub fn try_execute_resident(
     let base_ptr = scratch.device_ptr();
 
     let mut device_ptrs: Vec<CUdeviceptr> = Vec::with_capacity(
-        resolved.input_ptrs.len()
+        exec_input_ptrs.len()
             + resolved.validity_ptrs.len()
-            + resolved.dict_ptrs.len()
+            + exec_dict_ptrs.len()
             + 1
             + plans.len() * 2,
     );
-    device_ptrs.extend_from_slice(&resolved.input_ptrs);
+    device_ptrs.extend_from_slice(exec_input_ptrs);
     device_ptrs.extend_from_slice(&resolved.validity_ptrs);
-    device_ptrs.extend_from_slice(&resolved.dict_ptrs);
+    device_ptrs.extend_from_slice(exec_dict_ptrs);
     device_ptrs.push(base_ptr);
     for slot in &partial_slots {
         let off = match *slot {
@@ -1432,6 +1501,15 @@ pub fn try_execute_resident(
                             (((chunk[1] as u128) << 64) | (chunk[0] as u128)) as i128
                         };
                         match (op, out_dtype) {
+                            (ReduceOp::Sum, DataType::Float64) if fp_meta[i].is_some() => {
+                                let (scale, is_avg) = fp_meta[i].unwrap();
+                                let sum128 = raw.chunks_exact(2).map(unpack).sum::<i128>();
+                                let mut val = (sum128 as f64) / scale;
+                                if is_avg && eff_cnt > 0 {
+                                    val /= eff_cnt as f64;
+                                }
+                                Scalar::F64(val)
+                            }
                             (ReduceOp::Sum, DataType::Int64) => {
                                 let sum128 = raw.chunks_exact(2).map(unpack).sum::<i128>();
                                 let v = i64::try_from(sum128).map_err(|_| {

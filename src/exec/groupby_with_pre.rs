@@ -2083,6 +2083,20 @@ fn try_execute_fused_resident_inner(
         const RADIX_SCATTER_BLOCKS: u32 = 60;
         const RADIX_SCATTER_THREADS: u32 = 512;
         const RADIX_MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+        let is_i64_tmp: Vec<bool> = fused_aggs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                fp_meta[i].is_some()
+                    || matches!(
+                        a,
+                        FusedGroupAgg::Reduce {
+                            in_dtype: DataType::Int64,
+                            ..
+                        }
+                    )
+            })
+            .collect();
         let tile_shmem_bytes: usize = 256
             + if needs_count { TILE_SLOTS * 4 } else { 0 }
             + fused_aggs
@@ -2099,13 +2113,19 @@ fn try_execute_fused_resident_inner(
                 .sum::<usize>();
         let val_row_bytes: usize = fused_aggs
             .iter()
-            .map(|a| match *a {
-                FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => 0,
-                FusedGroupAgg::Reduce {
-                    in_dtype: DataType::Int32 | DataType::Date32 | DataType::Float32,
-                    ..
-                } => 4,
-                _ => 8,
+            .enumerate()
+            .map(|(i, a)| {
+                if is_i64_tmp[i] {
+                    return 8;
+                }
+                match *a {
+                    FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => 0,
+                    FusedGroupAgg::Reduce {
+                        in_dtype: DataType::Int32 | DataType::Date32 | DataType::Float32,
+                        ..
+                    } => 4,
+                    _ => 8,
+                }
             })
             .sum();
         let scratch_bytes = n_rows.saturating_mul(2 + val_row_bytes);
@@ -2136,14 +2156,27 @@ fn try_execute_fused_resident_inner(
             let count_mod = module_cache::get_or_build_debug_keyed(
                 module_path!(),
                 RADIX_COUNT_ENTRY,
-                &("radix_cnt_v1", &pre_spec_no_val, &fused_keys),
+                &("radix_cnt_v2", &pre_spec_no_val, &fused_keys, input_encodings),
                 None,
-                || compile_radix_count_kernel(pre_spec_no_val, &fused_keys, RADIX_COUNT_ENTRY),
+                || {
+                    compile_radix_count_kernel(
+                        pre_spec_no_val,
+                        &fused_keys,
+                        RADIX_COUNT_ENTRY,
+                        input_encodings,
+                    )
+                },
             )?;
             let scatter_mod = module_cache::get_or_build_debug_keyed(
                 module_path!(),
                 RADIX_SCATTER_ENTRY,
-                &("radix_scat_v1", &pre_spec_no_val, &fused_keys, &fused_aggs),
+                &(
+                    "radix_scat_v2",
+                    &pre_spec_no_val,
+                    &fused_keys,
+                    &fused_aggs,
+                    input_encodings,
+                ),
                 None,
                 || {
                     compile_radix_scatter_kernel(
@@ -2151,15 +2184,16 @@ fn try_execute_fused_resident_inner(
                         &fused_keys,
                         &fused_aggs,
                         RADIX_SCATTER_ENTRY,
+                        input_encodings,
                     )
                 },
             )?;
             let tile_mod = module_cache::get_or_build_debug_keyed(
                 module_path!(),
                 RADIX_TILE_ENTRY,
-                &("radix_tile_v1", &fused_aggs),
+                &("radix_tile_v2", &fused_aggs, &is_i64_tmp),
                 None,
-                || compile_radix_tile_agg_kernel(&fused_aggs, RADIX_TILE_ENTRY),
+                || compile_radix_tile_agg_kernel(&fused_aggs, RADIX_TILE_ENTRY, &is_i64_tmp),
             )?;
             let count_fn = count_mod.function(RADIX_COUNT_ENTRY)?;
             let scatter_fn = scatter_mod.function(RADIX_SCATTER_ENTRY)?;
@@ -2178,22 +2212,26 @@ fn try_execute_fused_resident_inner(
             let total_surv_gpu = GpuVec::<u32>::uninit(1)?;
             let tmp_slot = GpuVec::<u16>::uninit(n_rows)?;
             let mut tmp_aggs: Vec<Option<OutGpuCol>> = Vec::with_capacity(fused_aggs.len());
-            for &fa in fused_aggs {
+            for (i, &fa) in fused_aggs.iter().enumerate() {
                 let col = match fa {
                     FusedGroupAgg::CountRow | FusedGroupAgg::CountCol { .. } => None,
                     FusedGroupAgg::Avg { .. } => {
                         Some(OutGpuCol::F64(GpuVec::<f64>::uninit(n_rows)?))
                     }
-                    FusedGroupAgg::Reduce { in_dtype, .. } => Some(match in_dtype {
-                        DataType::Int32 | DataType::Date32 => {
-                            OutGpuCol::I32(GpuVec::<i32>::uninit(n_rows)?)
+                    FusedGroupAgg::Reduce { in_dtype, .. } => Some(if is_i64_tmp[i] {
+                        OutGpuCol::I64(GpuVec::<i64>::uninit(n_rows)?)
+                    } else {
+                        match in_dtype {
+                            DataType::Int32 | DataType::Date32 => {
+                                OutGpuCol::I32(GpuVec::<i32>::uninit(n_rows)?)
+                            }
+                            DataType::Float32 => OutGpuCol::F32(GpuVec::<f32>::uninit(n_rows)?),
+                            DataType::Float64 => OutGpuCol::F64(GpuVec::<f64>::uninit(n_rows)?),
+                            DataType::Int64 | DataType::Timestamp(_, _) => {
+                                OutGpuCol::I64(GpuVec::<i64>::uninit(n_rows)?)
+                            }
+                            _ => unreachable!(),
                         }
-                        DataType::Float32 => OutGpuCol::F32(GpuVec::<f32>::uninit(n_rows)?),
-                        DataType::Float64 => OutGpuCol::F64(GpuVec::<f64>::uninit(n_rows)?),
-                        DataType::Int64 | DataType::Timestamp(_, _) => {
-                            OutGpuCol::I64(GpuVec::<i64>::uninit(n_rows)?)
-                        }
-                        _ => unreachable!(),
                     }),
                 };
                 tmp_aggs.push(col);
@@ -2233,8 +2271,10 @@ fn try_execute_fused_resident_inner(
 
             // 1a. `bolt_radix_count`
             {
-                let mut cptrs: Vec<CUdeviceptr> = Vec::with_capacity(input_ptrs.len() + 1);
+                let mut cptrs: Vec<CUdeviceptr> =
+                    Vec::with_capacity(input_ptrs.len() + dict_ptrs.len() + 1);
                 cptrs.extend_from_slice(input_ptrs);
+                cptrs.extend_from_slice(dict_ptrs);
                 cptrs.push(block_hist.device_ptr());
                 let mut cparams: Vec<*mut c_void> = Vec::with_capacity(cptrs.len() + 5);
                 for p in cptrs.iter_mut() {
@@ -2305,8 +2345,9 @@ fn try_execute_fused_resident_inner(
             // 1c. `bolt_radix_scatter`
             {
                 let mut sptrs: Vec<CUdeviceptr> =
-                    Vec::with_capacity(input_ptrs.len() + 2 + tmp_aggs.len());
+                    Vec::with_capacity(input_ptrs.len() + dict_ptrs.len() + 2 + tmp_aggs.len());
                 sptrs.extend_from_slice(input_ptrs);
+                sptrs.extend_from_slice(dict_ptrs);
                 sptrs.push(block_offs.device_ptr());
                 sptrs.push(tmp_slot.device_ptr());
                 for c in tmp_aggs.iter().flatten() {
@@ -2448,13 +2489,64 @@ fn try_execute_fused_resident_inner(
                     }
                 }
             }
+            let gb_grid = if shmem_slots.is_some() {
+                grid_x.min(240)
+            } else {
+                grid_x.min(4096)
+            };
+            let max_rows_per_block = n_rows
+                .div_ceil((gb_grid.max(1) as usize) * (FUSED_GROUPBY_BLOCK_SIZE as usize))
+                .saturating_mul(FUSED_GROUPBY_BLOCK_SIZE as usize);
+            let shmem_i32_sum: Vec<bool> = fused_aggs
+                .iter()
+                .enumerate()
+                .map(|(i, agg)| {
+                    if shmem_slots.is_none() || fp_meta[i].is_some() {
+                        return false;
+                    }
+                    let FusedGroupAgg::Reduce {
+                        out_col,
+                        op: ReduceOp::Sum,
+                        in_dtype: DataType::Int32,
+                    } = *agg
+                    else {
+                        return false;
+                    };
+                    let Some(src_reg) = pre_spec_no_val.ops.iter().find_map(|op| match *op {
+                        Op::Store {
+                            col_idx,
+                            src,
+                            dtype: DataType::Int32,
+                        } if col_idx == out_col => Some(src),
+                        _ => None,
+                    }) else {
+                        return false;
+                    };
+                    let Some(in_col) = pre_spec_no_val.ops.iter().find_map(|op| match *op {
+                        Op::LoadColumn { dst, col_idx, .. } if dst == src_reg => Some(col_idx),
+                        _ => None,
+                    }) else {
+                        return false;
+                    };
+                    known_input_bounds
+                        .get(in_col)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|(lo, hi)| {
+                            i128::from(lo.abs().max(hi.abs()))
+                                .saturating_mul(max_rows_per_block as i128)
+                                <= i128::from(i32::MAX)
+                        })
+                })
+                .collect();
             let gb_mod = module_cache::get_or_build_debug_keyed(
                 module_path!(),
                 DIRECT_GB_ENTRY,
                 &(
-                    "direct_gb_v10",
+                    "direct_gb_v11",
                     shmem_slots,
                     &dict_shmem_lens,
+                    &shmem_i32_sum,
                     &pre_spec_no_val,
                     &fused_keys,
                     &fused_aggs,
@@ -2470,6 +2562,7 @@ fn try_execute_fused_resident_inner(
                         DIRECT_GB_ENTRY,
                         input_encodings,
                         &dict_shmem_lens,
+                        &shmem_i32_sum,
                     )
                 },
             )?;
@@ -5543,6 +5636,58 @@ fn arrow_dtype_to_plan(d: &ArrowDataType) -> BoltResult<DataType> {
     crate::exec::schema_convert::arrow_dtype_to_plan(d)
 }
 
+pub(crate) struct FixedPointExprRewrite {
+    pub(crate) spec: KernelSpec,
+    pub(crate) replaced: Vec<Option<(usize, f64, bool)>>,
+    pub(crate) input_ptrs: Vec<CUdeviceptr>,
+    pub(crate) input_encodings: Vec<crate::plan::physical_plan::ColumnEncoding>,
+    pub(crate) dict_ptrs: Vec<CUdeviceptr>,
+    pub(crate) dict_lens: Vec<Option<usize>>,
+    pub(crate) owned_dicts: Vec<GpuVec<i64>>,
+}
+
+pub(crate) fn resident_known_bounds(
+    spec: &KernelSpec,
+    resident: &GpuTable,
+) -> (Vec<Option<(i64, i64)>>, Vec<Option<(i64, i64, i64)>>) {
+    let int_bounds = spec
+        .inputs
+        .iter()
+        .map(|io| {
+            resident
+                .columns
+                .iter()
+                .find(|c| c.name == io.name)
+                .and_then(|col| match &col.data {
+                    crate::exec::gpu_table::GpuColumnData::I32Narrow {
+                        min_val, max_val, ..
+                    } => Some((i64::from(*min_val), i64::from(*max_val))),
+                    _ => None,
+                })
+        })
+        .collect();
+    let fixed_bounds = spec
+        .inputs
+        .iter()
+        .map(|io| {
+            resident
+                .columns
+                .iter()
+                .find(|c| c.name == io.name)
+                .and_then(|col| match &col.data {
+                    crate::exec::gpu_table::GpuColumnData::F64Fixed {
+                        scale,
+                        min_scaled,
+                        max_scaled,
+                        ..
+                    } => Some((*scale, *min_scaled, *max_scaled)),
+                    _ => None,
+                })
+        })
+        .collect();
+    (int_bounds, fixed_bounds)
+}
+
 struct FixedPointRewrite {
     spec: KernelSpec,
     aggs: Vec<FusedGroupAgg>,
@@ -5569,6 +5714,75 @@ fn try_rewrite_fixed_point_aggs(
     n_rows: usize,
     stream: &CudaStream,
 ) -> BoltResult<Option<FixedPointRewrite>> {
+    let targets: Vec<Option<(usize, bool)>> = aggs
+        .iter()
+        .map(|agg| match *agg {
+            FusedGroupAgg::Reduce {
+                out_col,
+                op: ReduceOp::Sum,
+                in_dtype: DataType::Float64,
+            } => Some((out_col, false)),
+            FusedGroupAgg::Avg {
+                out_col,
+                in_dtype: DataType::Float64,
+            } if has_count_agg => Some((out_col, true)),
+            _ => None,
+        })
+        .collect();
+    let Some(rw) = try_rewrite_fixed_point_exprs(
+        spec,
+        &targets,
+        known_input_bounds,
+        known_fixed_bounds,
+        input_ptrs,
+        input_encodings,
+        dict_ptrs,
+        dict_lens,
+        host_dicts,
+        n_rows,
+        stream,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut new_aggs = aggs.to_vec();
+    let mut meta = vec![None; aggs.len()];
+    for (i, r) in rw.replaced.iter().enumerate() {
+        if let Some((new_out_col, scale, is_avg)) = *r {
+            new_aggs[i] = FusedGroupAgg::Reduce {
+                out_col: new_out_col,
+                op: ReduceOp::Sum,
+                in_dtype: DataType::Int32,
+            };
+            meta[i] = Some((scale, is_avg));
+        }
+    }
+    Ok(Some(FixedPointRewrite {
+        spec: rw.spec,
+        aggs: new_aggs,
+        input_ptrs: rw.input_ptrs,
+        input_encodings: rw.input_encodings,
+        dict_ptrs: rw.dict_ptrs,
+        dict_lens: rw.dict_lens,
+        owned_dicts: rw.owned_dicts,
+        meta,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_rewrite_fixed_point_exprs(
+    spec: &KernelSpec,
+    targets: &[Option<(usize, bool)>],
+    known_input_bounds: &[Option<(i64, i64)>],
+    known_fixed_bounds: &[Option<(i64, i64, i64)>],
+    input_ptrs: &[CUdeviceptr],
+    input_encodings: &[crate::plan::physical_plan::ColumnEncoding],
+    dict_ptrs: &[CUdeviceptr],
+    dict_lens: &[Option<usize>],
+    host_dicts: &[Option<std::sync::Arc<[f64]>>],
+    max_rows_in_acc: usize,
+    stream: &CudaStream,
+) -> BoltResult<Option<FixedPointExprRewrite>> {
     #[derive(Clone)]
     enum FpNode {
         Const(i64),
@@ -5903,21 +6117,12 @@ fn try_rewrite_fixed_point_aggs(
         }
     }
 
-    let n_rows_128 = n_rows as i128;
+    let n_rows_128 = max_rows_in_acc as i128;
     let i64_limit = i128::from(i64::MAX / 2);
-    let mut conversions: Vec<(usize, FpVal, bool)> = Vec::new();
-    for (agg_i, agg) in aggs.iter().enumerate() {
-        let (out_col, is_avg) = match *agg {
-            FusedGroupAgg::Reduce {
-                out_col,
-                op: ReduceOp::Sum,
-                in_dtype: DataType::Float64,
-            } => (out_col, false),
-            FusedGroupAgg::Avg {
-                out_col,
-                in_dtype: DataType::Float64,
-            } if has_count_agg => (out_col, true),
-            _ => continue,
+    let mut conversions: Vec<(usize, usize, FpVal, bool)> = Vec::new();
+    for (agg_i, target) in targets.iter().enumerate() {
+        let Some((out_col, is_avg)) = *target else {
+            continue;
         };
         let Some(&src_id) = store_src.get(&out_col) else {
             continue;
@@ -5927,7 +6132,7 @@ fn try_rewrite_fixed_point_aggs(
         };
         let max_abs = i128::from(fv.max.abs().max(fv.min.abs()));
         if max_abs.saturating_mul(n_rows_128) <= i64_limit {
-            conversions.push((agg_i, fv.clone(), is_avg));
+            conversions.push((agg_i, out_col, fv.clone(), is_avg));
         }
     }
     if conversions.is_empty() {
@@ -5935,13 +6140,12 @@ fn try_rewrite_fixed_point_aggs(
     }
 
     let mut new_spec = spec.clone();
-    let mut new_aggs = aggs.to_vec();
     let mut new_input_ptrs = input_ptrs.to_vec();
     let mut new_input_encodings = input_encodings.to_vec();
     let mut new_dict_ptrs = dict_ptrs.to_vec();
     let mut new_dict_lens = dict_lens.to_vec();
     let mut owned_dicts: Vec<GpuVec<i64>> = Vec::new();
-    let mut meta: Vec<Option<(f64, bool)>> = vec![None; aggs.len()];
+    let mut replaced: Vec<Option<(usize, f64, bool)>> = vec![None; targets.len()];
     let mut dict_col_cache: HashMap<usize, usize> = HashMap::new();
     let mut next_reg = new_spec.register_count.max(
         new_spec
@@ -6116,7 +6320,8 @@ fn try_rewrite_fixed_point_aggs(
     }
 
     let mut extra_ops: Vec<Op> = Vec::new();
-    for (agg_i, fv, is_avg) in conversions {
+    let mut replaced_outs_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (agg_i, old_out_col, fv, is_avg) in conversions {
         let (mut res_reg, res_dt) = emit_fp_node(
             &fv.node,
             &mut extra_ops,
@@ -6152,12 +6357,8 @@ fn try_rewrite_fixed_point_aggs(
             col_idx: new_out_col,
             dtype: DataType::Int64,
         });
-        new_aggs[agg_i] = FusedGroupAgg::Reduce {
-            out_col: new_out_col,
-            op: ReduceOp::Sum,
-            in_dtype: DataType::Int32,
-        };
-        meta[agg_i] = Some((fv.scale as f64, is_avg));
+        replaced[agg_i] = Some((new_out_col, fv.scale as f64, is_avg));
+        replaced_outs_set.insert(old_out_col);
     }
     let old_ops = std::mem::take(&mut new_spec.ops);
     let mut new_ops: Vec<Op> = Vec::with_capacity(old_ops.len() + extra_ops.len());
@@ -6240,39 +6441,18 @@ fn try_rewrite_fixed_point_aggs(
     new_spec.ops = new_ops;
     new_spec.register_count = next_reg;
 
-    // Prune dead Float64 ops/stores that are no longer referenced by any key or agg.
+    // Prune dead Float64 ops/stores that are no longer referenced by any non-replaced target.
     let mut live_outs: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    for a in &new_aggs {
-        match *a {
-            FusedGroupAgg::Reduce { out_col, .. }
-            | FusedGroupAgg::Avg { out_col, .. }
-            | FusedGroupAgg::CountCol { out_col } => {
-                live_outs.insert(out_col);
-            }
-            FusedGroupAgg::CountRow => {}
-        }
-    }
-    // Keep all key outputs (any output not exclusively owned by replaced aggs).
-    for (agg_i, m) in meta.iter().enumerate() {
-        if m.is_none() {
-            if let FusedGroupAgg::Reduce { out_col, .. } | FusedGroupAgg::Avg { out_col, .. } =
-                aggs[agg_i]
-            {
+    for (i, t) in targets.iter().enumerate() {
+        if replaced[i].is_none() {
+            if let Some((out_col, _)) = *t {
                 live_outs.insert(out_col);
             }
         }
     }
-    let replaced_outs: std::collections::HashSet<usize> = meta
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| {
-            m.and_then(|_| match aggs[i] {
-                FusedGroupAgg::Reduce { out_col, .. } | FusedGroupAgg::Avg { out_col, .. } => {
-                    (!live_outs.contains(&out_col)).then_some(out_col)
-                }
-                _ => None,
-            })
-        })
+    let replaced_outs: std::collections::HashSet<usize> = replaced_outs_set
+        .into_iter()
+        .filter(|c| !live_outs.contains(c))
         .collect();
     if !replaced_outs.is_empty() {
         new_spec.ops.retain(|op| match *op {
@@ -6349,15 +6529,14 @@ fn try_rewrite_fixed_point_aggs(
     let mut k_iter = keep.into_iter();
     new_spec.ops.retain(|_| k_iter.next().unwrap_or(false));
 
-    Ok(Some(FixedPointRewrite {
+    Ok(Some(FixedPointExprRewrite {
         spec: new_spec,
-        aggs: new_aggs,
+        replaced,
         input_ptrs: new_input_ptrs,
         input_encodings: new_input_encodings,
         dict_ptrs: new_dict_ptrs,
         dict_lens: new_dict_lens,
         owned_dicts,
-        meta,
     }))
 }
 
