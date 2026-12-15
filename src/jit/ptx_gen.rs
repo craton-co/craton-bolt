@@ -4343,6 +4343,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
             vec_regs[c] = Some(regs);
         }
 
+        let mut lane_mask: Option<String> = None;
         let mut pred_lanes: Vec<String> = Vec::with_capacity(4);
         if let Some(pred_reg) = spec.predicate {
             for lane in 0..4 {
@@ -4368,15 +4369,21 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                 emit_fmt!(b, "mov.s32 {}, {};", pr, b.alloc.get(pred_reg)?)?;
                 pred_lanes.push(pr);
             }
-            let p_any0 = b.alloc.alloc("r");
-            let p_any1 = b.alloc.alloc("r");
-            let p_any = b.alloc.alloc("r");
+            // Early-out when no lane of the 4-row group passes. Lane liveness is carried as a
+            // 4-bit mask and every later skip tests that mask: branching on the lane values
+            // directly after the OR-reduction early-out made sm_75 drop the trailing lanes of
+            // FFTT groups (see `vec4_keeps_trailing_lanes_when_leading_lanes_fail`).
+            let m = b.alloc.alloc("r");
+            let t = b.alloc.alloc("r");
+            emit_fmt!(b, "mov.u32 {}, {};", m, pred_lanes[0])?;
+            for (lane, pl) in pred_lanes.iter().enumerate().skip(1) {
+                emit_fmt!(b, "shl.b32 {}, {}, {};", t, pl, lane)?;
+                emit_fmt!(b, "or.b32 {}, {}, {};", m, m, t)?;
+            }
             let p_none = b.alloc.alloc("p");
-            emit_fmt!(b, "or.b32 {}, {}, {};", p_any0, pred_lanes[0], pred_lanes[1])?;
-            emit_fmt!(b, "or.b32 {}, {}, {};", p_any1, pred_lanes[2], pred_lanes[3])?;
-            emit_fmt!(b, "or.b32 {}, {}, {};", p_any, p_any0, p_any1)?;
-            emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_none, p_any)?;
+            emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_none, m)?;
             emit_fmt!(b, "@{} bra VEC4_NEXT;", p_none)?;
+            lane_mask = Some(m);
         }
 
         for &c in &post_only_cols {
@@ -4386,9 +4393,11 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         }
 
         for lane in 0..4 {
-            if spec.predicate.is_some() {
+            if let Some(m) = &lane_mask {
+                let bit = b.alloc.alloc("r");
                 let p_skip = b.alloc.alloc("p");
-                emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_skip, pred_lanes[lane])?;
+                emit_fmt!(b, "and.b32 {}, {}, {};", bit, m, 1u32 << lane)?;
+                emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_skip, bit)?;
                 emit_fmt!(b, "@{} bra VEC4_LANE_DONE_{};", p_skip, lane)?;
             }
             let lane_raw: Vec<Option<String>> = vec_regs
