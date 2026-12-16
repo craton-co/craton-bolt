@@ -1363,10 +1363,23 @@ pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
         let mut vec_regs: Vec<Option<[String; 4]>> = vec![None; spec.inputs.len()];
         for &c in &pred_cols {
             let enc = input_encodings.get(c).copied().unwrap_or_default();
-            let regs = emit_load_vec4(&mut b, &input_ptrs[c], spec.inputs[c].dtype, enc, &idx4)?;
+            let regs = emit_load_vec4(
+                &mut b,
+                &input_ptrs[c],
+                spec.inputs[c].dtype,
+                enc,
+                &idx4,
+                false,
+            )?;
             vec_regs[c] = Some(regs);
         }
 
+        let shared_outs = if spec.predicate.is_some() {
+            collect_pred_shared_outputs(&pred_shared_ops, &post_ops, &store_sources)
+        } else {
+            Vec::new()
+        };
+        let mut saved_shared: [Vec<String>; 4] = Default::default();
         let mut pred_lanes: Vec<String> = Vec::with_capacity(4);
         if let Some(pred_reg) = spec.predicate {
             for lane in 0..4 {
@@ -1391,13 +1404,28 @@ pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
                 let pr = b.alloc.alloc("r");
                 emit_fmt!(b, "mov.s32 {}, {};", pr, b.alloc.get(pred_reg)?)?;
                 pred_lanes.push(pr);
+                for &sr in &shared_outs {
+                    saved_shared[lane].push(save_reg_for_lane(&mut b, sr)?);
+                }
             }
             let p_any0 = b.alloc.alloc("r");
             let p_any1 = b.alloc.alloc("r");
             let p_any = b.alloc.alloc("r");
             let p_none = b.alloc.alloc("p");
-            emit_fmt!(b, "or.b32 {}, {}, {};", p_any0, pred_lanes[0], pred_lanes[1])?;
-            emit_fmt!(b, "or.b32 {}, {}, {};", p_any1, pred_lanes[2], pred_lanes[3])?;
+            emit_fmt!(
+                b,
+                "or.b32 {}, {}, {};",
+                p_any0,
+                pred_lanes[0],
+                pred_lanes[1]
+            )?;
+            emit_fmt!(
+                b,
+                "or.b32 {}, {}, {};",
+                p_any1,
+                pred_lanes[2],
+                pred_lanes[3]
+            )?;
             emit_fmt!(b, "or.b32 {}, {}, {};", p_any, p_any0, p_any1)?;
             emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_none, p_any)?;
             emit_fmt!(b, "@{} bra SC_VEC4_NEXT;", p_none)?;
@@ -1405,7 +1433,14 @@ pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
 
         for &c in &post_only_cols {
             let enc = input_encodings.get(c).copied().unwrap_or_default();
-            let regs = emit_load_vec4(&mut b, &input_ptrs[c], spec.inputs[c].dtype, enc, &idx4)?;
+            let regs = emit_load_vec4(
+                &mut b,
+                &input_ptrs[c],
+                spec.inputs[c].dtype,
+                enc,
+                &idx4,
+                false,
+            )?;
             vec_regs[c] = Some(regs);
         }
 
@@ -1419,26 +1454,27 @@ pub(crate) fn compile_fused_scalar_agg_kernel_encoded(
                 .iter()
                 .map(|o| o.as_ref().map(|a| a[lane].clone()))
                 .collect();
-            let pred_to_run = if spec.predicate.is_none() {
-                &pred_ops
+            if spec.predicate.is_none() {
+                if !pred_ops.is_empty() {
+                    emit_ops_with_fma(
+                        &mut b,
+                        &pred_ops,
+                        &spec.inputs,
+                        &input_ptrs,
+                        &[],
+                        &input_validity_ptrs,
+                        input_encodings,
+                        &input_dict_ptrs,
+                        &[],
+                        &idx4,
+                        &store_sources,
+                        &lane_raw,
+                    )?;
+                }
             } else {
-                &pred_shared_ops
-            };
-            if !pred_to_run.is_empty() {
-                emit_ops_with_fma(
-                    &mut b,
-                    pred_to_run,
-                    &spec.inputs,
-                    &input_ptrs,
-                    &[],
-                    &input_validity_ptrs,
-                    input_encodings,
-                    &input_dict_ptrs,
-                    &[],
-                    &idx4,
-                    &store_sources,
-                    &lane_raw,
-                )?;
+                for (k, &sr) in shared_outs.iter().enumerate() {
+                    restore_reg_for_lane(&mut b, sr, &saved_shared[lane][k])?;
+                }
             }
             emit_ops_with_fma(
                 &mut b,
@@ -2022,6 +2058,106 @@ fn fused_needs_sentinel(keys: &[FusedGroupKey]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_present_bits_mark(b: &mut PtxBuilder, pptr: &str, slot: &str) -> BoltResult<()> {
+    let r_widx = b.alloc.alloc("r");
+    let r_bit = b.alloc.alloc("r");
+    let r_one = b.alloc.alloc("r");
+    let r_bmask = b.alloc.alloc("r");
+    let rd_woff = b.alloc.alloc("rd");
+    let rd_waddr = b.alloc.alloc("rd");
+    let r_curw = b.alloc.alloc("r");
+    let r_hasb = b.alloc.alloc("r");
+    let p_setb = b.alloc.alloc("p");
+    let r_ignb = b.alloc.alloc("r");
+    emit_fmt!(b, "shr.u32 {}, {}, 5;", r_widx, slot)?;
+    emit_fmt!(b, "and.b32 {}, {}, 31;", r_bit, slot)?;
+    emit_fmt!(b, "mov.u32 {}, 1;", r_one)?;
+    emit_fmt!(b, "shl.b32 {}, {}, {};", r_bmask, r_one, r_bit)?;
+    emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", rd_woff, r_widx)?;
+    emit_fmt!(b, "add.s64 {}, {}, {};", rd_waddr, pptr, rd_woff)?;
+    // `present_bits` is monotone (0 -> 1), so L1 caching (`.ca`) is exact for `1`s and
+    // at worst triggers an idempotent `atom.global.or.b32` on a stale `0`.
+    emit_fmt!(b, "ld.global.u32 {}, [{}];", r_curw, rd_waddr)?;
+    emit_fmt!(b, "and.b32 {}, {}, {};", r_hasb, r_curw, r_bmask)?;
+    emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_setb, r_hasb)?;
+    emit_fmt!(
+        b,
+        "@{} atom.global.or.b32 {}, [{}], {};",
+        p_setb,
+        r_ignb,
+        rd_waddr,
+        r_bmask
+    )?;
+    Ok(())
+}
+
+fn emit_split_u32_global_add(
+    b: &mut PtxBuilder,
+    acc_ptr: &str,
+    slot: &str,
+    acc_rl: &str,
+    r_slots_reg: &str,
+    present_bits_ptr: Option<&str>,
+) -> BoltResult<()> {
+    let lo32 = b.alloc.alloc("r");
+    let tmp_hi = b.alloc.alloc("rl");
+    let hi32 = b.alloc.alloc("r");
+    let off4 = b.alloc.alloc("rd");
+    let addr = b.alloc.alloc("rd");
+    let old_lo = b.alloc.alloc("r");
+    let new_lo = b.alloc.alloc("r");
+    let p_carry = b.alloc.alloc("p");
+    let carry = b.alloc.alloc("r");
+    let hi_add = b.alloc.alloc("r");
+    let p_nohi = b.alloc.alloc("p");
+    let hi_stride = b.alloc.alloc("rd");
+    let addr_hi = b.alloc.alloc("rd");
+    let ign = b.alloc.alloc("r");
+    emit_fmt!(b, "cvt.u32.u64 {}, {};", lo32, acc_rl)?;
+    emit_fmt!(b, "shr.s64 {}, {}, 32;", tmp_hi, acc_rl)?;
+    emit_fmt!(b, "cvt.s32.s64 {}, {};", hi32, tmp_hi)?;
+    emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", off4, slot)?;
+    emit_fmt!(b, "add.s64 {}, {}, {};", addr, acc_ptr, off4)?;
+    emit_fmt!(b, "atom.global.add.u32 {}, [{}], {};", old_lo, addr, lo32)?;
+    if let Some(pptr) = present_bits_ptr {
+        let p_first = b.alloc.alloc("p");
+        let lbl_skip = format!("PB_SKIP_{}", b.alloc.alloc("l").trim_start_matches('%'));
+        emit_fmt!(b, "setp.ne.u32 {}, {}, 0;", p_first, old_lo)?;
+        emit_fmt!(b, "@{} bra {};", p_first, lbl_skip)?;
+        emit_present_bits_mark(b, pptr, slot)?;
+        b.emit_label(&lbl_skip)?;
+    }
+    emit_fmt!(b, "add.u32 {}, {}, {};", new_lo, old_lo, lo32)?;
+    emit_fmt!(b, "setp.lt.u32 {}, {}, {};", p_carry, new_lo, old_lo)?;
+    emit_fmt!(b, "selp.u32 {}, 1, 0, {};", carry, p_carry)?;
+    emit_fmt!(b, "add.s32 {}, {}, {};", hi_add, hi32, carry)?;
+    emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_nohi, hi_add)?;
+    emit_fmt!(
+        b,
+        "@!{} mul.wide.u32 {}, {}, 4;",
+        p_nohi,
+        hi_stride,
+        r_slots_reg
+    )?;
+    emit_fmt!(
+        b,
+        "@!{} add.s64 {}, {}, {};",
+        p_nohi,
+        addr_hi,
+        addr,
+        hi_stride
+    )?;
+    emit_fmt!(
+        b,
+        "@!{} atom.global.add.u32 {}, [{}], {};",
+        p_nohi,
+        ign,
+        addr_hi,
+        hi_add
+    )?;
+    Ok(())
+}
+
 fn emit_fused_slot_accumulators(
     b: &mut PtxBuilder,
     slot: &str,
@@ -2036,6 +2172,8 @@ fn emit_fused_slot_accumulators(
     store_sources: &[Option<StoredSource>],
     bail_label: &str,
     label_suffix: &str,
+    split_u32_sum: &[bool],
+    split_u32_r_slots: Option<&str>,
 ) -> BoltResult<()> {
     enum WarpAcc {
         None,
@@ -2103,6 +2241,50 @@ fn emit_fused_slot_accumulators(
         emit_fmt!(b, "mov.b64 {{{}, {}}}, {};", lo, hi, reg64)?;
         Ok((lo, hi))
     };
+
+    // Fast path for high-cardinality split-u32 SUM: skip warp coalescing when collisions are rare.
+    if aggs.len() == 1
+        && split_u32_sum.first().copied().unwrap_or(false)
+        && count_ptr.is_none()
+        && val_cnt_ptrs.first().and_then(|o| o.as_ref()).is_none()
+        && agg_valid_deps.first().is_none_or(Vec::is_empty)
+    {
+        if let (
+            Some(r_slots_reg),
+            FusedGroupAgg::Reduce {
+                out_col,
+                op: ReduceOp::Sum,
+                in_dtype: DataType::Int32,
+            },
+            Some(acc_ptr),
+        ) = (
+            split_u32_r_slots,
+            aggs[0],
+            agg_ptrs.first().and_then(|o| o.as_ref()),
+        ) {
+            if let Some(StoredSource::Single(src_reg, src_dtype)) =
+                store_sources.get(out_col).and_then(|o| *o)
+            {
+                let src_phys = b.alloc.get(src_reg)?.to_string();
+                let acc_rl = if src_dtype == DataType::Int64 {
+                    src_phys
+                } else {
+                    let r = b.alloc.alloc("rl");
+                    emit_fmt!(b, "cvt.s64.s32 {}, {};", r, src_phys)?;
+                    r
+                };
+                emit_split_u32_global_add(
+                    b,
+                    acc_ptr,
+                    slot,
+                    &acc_rl,
+                    r_slots_reg,
+                    present_bits_ptr,
+                )?;
+                return Ok(());
+            }
+        }
+    }
 
     // 1. Discover matching-slot peers across active lanes in this warp (`sm_70`+).
     let r_act = b.alloc.alloc("r");
@@ -2321,7 +2503,10 @@ fn emit_fused_slot_accumulators(
                     op,
                 }
             }
-            (FusedGroupAgg::Reduce { op, in_dtype, .. }, StoredSource::Single(src_reg, src_dtype)) => {
+            (
+                FusedGroupAgg::Reduce { op, in_dtype, .. },
+                StoredSource::Single(src_reg, src_dtype),
+            ) => {
                 let src_phys = b.alloc.get(src_reg)?.to_string();
                 match (op, in_dtype) {
                     (ReduceOp::Sum, DataType::Int32) => {
@@ -2827,35 +3012,7 @@ fn emit_fused_slot_accumulators(
     emit_fmt!(b, "@!{} bra WCOAL_SKIP{};", p_leader, label_suffix)?;
 
     if let Some(pptr) = present_bits_ptr {
-        let r_widx = b.alloc.alloc("r");
-        let r_bit = b.alloc.alloc("r");
-        let r_one = b.alloc.alloc("r");
-        let r_bmask = b.alloc.alloc("r");
-        let rd_woff = b.alloc.alloc("rd");
-        let rd_waddr = b.alloc.alloc("rd");
-        let r_curw = b.alloc.alloc("r");
-        let r_hasb = b.alloc.alloc("r");
-        let p_setb = b.alloc.alloc("p");
-        let r_ignb = b.alloc.alloc("r");
-        emit_fmt!(b, "shr.u32 {}, {}, 5;", r_widx, slot)?;
-        emit_fmt!(b, "and.b32 {}, {}, 31;", r_bit, slot)?;
-        emit_fmt!(b, "mov.u32 {}, 1;", r_one)?;
-        emit_fmt!(b, "shl.b32 {}, {}, {};", r_bmask, r_one, r_bit)?;
-        emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", rd_woff, r_widx)?;
-        emit_fmt!(b, "add.s64 {}, {}, {};", rd_waddr, pptr, rd_woff)?;
-        // `present_bits` is monotone (0 -> 1), so L1 caching (`.ca`) is exact for `1`s and
-        // at worst triggers an idempotent `atom.global.or.b32` on a stale `0`.
-        emit_fmt!(b, "ld.global.u32 {}, [{}];", r_curw, rd_waddr)?;
-        emit_fmt!(b, "and.b32 {}, {}, {};", r_hasb, r_curw, r_bmask)?;
-        emit_fmt!(b, "setp.eq.u32 {}, {}, 0;", p_setb, r_hasb)?;
-        emit_fmt!(
-            b,
-            "@{} atom.global.or.b32 {}, [{}], {};",
-            p_setb,
-            r_ignb,
-            rd_waddr,
-            r_bmask
-        )?;
+        emit_present_bits_mark(b, pptr, slot)?;
     }
 
     let off8 = b.alloc.alloc("rd");
@@ -2899,10 +3056,21 @@ fn emit_fused_slot_accumulators(
         match wacc {
             WarpAcc::None => {}
             WarpAcc::U64Add { acc_rl, .. } => {
-                let addr = b.alloc.alloc("rd");
-                let dummy = b.alloc.alloc("rl");
-                emit_fmt!(b, "add.s64 {}, {}, {};", addr, acc_ptr, off8)?;
-                emit_fmt!(b, "atom.global.add.u64 {}, [{}], {};", dummy, addr, acc_rl)?;
+                if split_u32_sum.get(i).copied().unwrap_or(false) {
+                    if let Some(r_slots_reg) = split_u32_r_slots {
+                        emit_split_u32_global_add(b, acc_ptr, slot, acc_rl, r_slots_reg, None)?;
+                    } else {
+                        let addr = b.alloc.alloc("rd");
+                        let dummy = b.alloc.alloc("rl");
+                        emit_fmt!(b, "add.s64 {}, {}, {};", addr, acc_ptr, off8)?;
+                        emit_fmt!(b, "atom.global.add.u64 {}, [{}], {};", dummy, addr, acc_rl)?;
+                    }
+                } else {
+                    let addr = b.alloc.alloc("rd");
+                    let dummy = b.alloc.alloc("rl");
+                    emit_fmt!(b, "add.s64 {}, {}, {};", addr, acc_ptr, off8)?;
+                    emit_fmt!(b, "atom.global.add.u64 {}, [{}], {};", dummy, addr, acc_rl)?;
+                }
             }
             WarpAcc::F64Add { acc_fd, .. } => {
                 let addr = b.alloc.alloc("rd");
@@ -3636,6 +3804,8 @@ pub(crate) fn compile_fused_groupby_kernel_encoded(
         &store_sources,
         "OVERFLOW",
         "",
+        &[],
+        None,
     )?;
 
     b.emit_label("ROW_NEXT")?;
@@ -3694,7 +3864,17 @@ pub(crate) fn compile_direct_groupby_kernel(
     shmem_slots: Option<u32>,
     kernel_name: &str,
 ) -> BoltResult<String> {
-    compile_direct_groupby_kernel_encoded(spec, keys, aggs, shmem_slots, kernel_name, &[], &[], &[])
+    compile_direct_groupby_kernel_encoded(
+        spec,
+        keys,
+        aggs,
+        shmem_slots,
+        kernel_name,
+        &[],
+        &[],
+        &[],
+        &[],
+    )
 }
 
 pub(crate) fn compile_direct_groupby_kernel_encoded(
@@ -3706,6 +3886,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
     input_encodings: &[ColumnEncoding],
     dict_shmem_lens: &[Option<u32>],
     shmem_i32_sum: &[bool],
+    split_u32_sum: &[bool],
 ) -> BoltResult<String> {
     validate_kernel_name(kernel_name)?;
     if keys.is_empty() || keys.len() > 2 {
@@ -3841,8 +4022,30 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
     let slice_base = first_scalar_param_idx + if keys.len() == 2 { 4 } else { 2 };
     let slice_lo = b.alloc.alloc("r");
     let slice_hi = b.alloc.alloc("r");
-    emit_fmt!(b, "ld.param.u32 {}, [{}];", slice_lo, b.param_name(slice_base))?;
-    emit_fmt!(b, "ld.param.u32 {}, [{}];", slice_hi, b.param_name(slice_base + 1))?;
+    emit_fmt!(
+        b,
+        "ld.param.u32 {}, [{}];",
+        slice_lo,
+        b.param_name(slice_base)
+    )?;
+    emit_fmt!(
+        b,
+        "ld.param.u32 {}, [{}];",
+        slice_hi,
+        b.param_name(slice_base + 1)
+    )?;
+    let split_r_slots = if split_u32_sum.iter().any(|&x| x) {
+        let rs = b.alloc.alloc("r");
+        emit_fmt!(
+            b,
+            "ld.param.u32 {}, [{}];",
+            rs,
+            b.param_name(slice_base + 2)
+        )?;
+        Some(rs)
+    } else {
+        None
+    };
 
     let ctaid = b.alloc.alloc("r");
     let ntid = b.alloc.alloc("r");
@@ -4119,8 +4322,10 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         Ok(idx)
     };
 
-    let emit_slot_update =
-        |b: &mut PtxBuilder, row_tid: &str, label_prefix: &str| -> BoltResult<()> {
+    let emit_slot_update = |b: &mut PtxBuilder,
+                            row_tid: &str,
+                            label_prefix: &str|
+     -> BoltResult<()> {
         let idx0 = emit_idx(b, keys[0], &min0_rl)?;
         let slot = if let Some((min1_rl, span1_r)) = &min1_span1 {
             let idx1 = emit_idx(b, keys[1], min1_rl)?;
@@ -4211,49 +4416,55 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                                 )?;
                             } else {
                                 let lo32 = b.alloc.alloc("r");
-                            let hi32 = b.alloc.alloc("r");
-                            if in_dtype == DataType::Int32 && src_dtype != DataType::Int64 {
-                                emit_fmt!(b, "mov.u32 {}, {};", lo32, src_phys)?;
-                                emit_fmt!(b, "shr.s32 {}, {}, 31;", hi32, src_phys)?;
-                            } else {
-                                let tmp_hi = b.alloc.alloc("rl");
-                                emit_fmt!(b, "cvt.u32.u64 {}, {};", lo32, src_phys)?;
-                                emit_fmt!(b, "shr.s64 {}, {}, 32;", tmp_hi, src_phys)?;
-                                emit_fmt!(b, "cvt.s32.s64 {}, {};", hi32, tmp_hi)?;
-                            }
-                            let n_warps = if warp_id.is_some() { NUM_WARPS } else { 1 };
-                            let acc_slots_bytes = s_slots * n_warps * 4;
-                            let old_lo = b.alloc.alloc("r");
-                            let new_lo = b.alloc.alloc("r");
-                            let p_carry = b.alloc.alloc("p");
-                            let carry = b.alloc.alloc("r");
-                            let hi_add = b.alloc.alloc("r");
-                            let p_nohi = b.alloc.alloc("p");
-                            let aa_hi = b.alloc.alloc("rd");
-                            let ign = b.alloc.alloc("r");
-                            emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so4)?;
-                            emit_fmt!(b, "atom.shared.add.u32 {}, [{}], {};", old_lo, aa, lo32)?;
-                            emit_fmt!(b, "add.u32 {}, {}, {};", new_lo, old_lo, lo32)?;
-                            emit_fmt!(b, "setp.lt.u32 {}, {}, {};", p_carry, new_lo, old_lo)?;
-                            emit_fmt!(b, "selp.u32 {}, 1, 0, {};", carry, p_carry)?;
-                            emit_fmt!(b, "add.s32 {}, {}, {};", hi_add, hi32, carry)?;
-                            emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_nohi, hi_add)?;
-                            emit_fmt!(
-                                b,
-                                "@!{} add.u64 {}, {}, {};",
-                                p_nohi,
-                                aa_hi,
-                                aa,
-                                acc_slots_bytes
-                            )?;
-                            emit_fmt!(
-                                b,
-                                "@!{} atom.shared.add.u32 {}, [{}], {};",
-                                p_nohi,
-                                ign,
-                                aa_hi,
-                                hi_add
-                            )?;
+                                let hi32 = b.alloc.alloc("r");
+                                if in_dtype == DataType::Int32 && src_dtype != DataType::Int64 {
+                                    emit_fmt!(b, "mov.u32 {}, {};", lo32, src_phys)?;
+                                    emit_fmt!(b, "shr.s32 {}, {}, 31;", hi32, src_phys)?;
+                                } else {
+                                    let tmp_hi = b.alloc.alloc("rl");
+                                    emit_fmt!(b, "cvt.u32.u64 {}, {};", lo32, src_phys)?;
+                                    emit_fmt!(b, "shr.s64 {}, {}, 32;", tmp_hi, src_phys)?;
+                                    emit_fmt!(b, "cvt.s32.s64 {}, {};", hi32, tmp_hi)?;
+                                }
+                                let n_warps = if warp_id.is_some() { NUM_WARPS } else { 1 };
+                                let acc_slots_bytes = s_slots * n_warps * 4;
+                                let old_lo = b.alloc.alloc("r");
+                                let new_lo = b.alloc.alloc("r");
+                                let p_carry = b.alloc.alloc("p");
+                                let carry = b.alloc.alloc("r");
+                                let hi_add = b.alloc.alloc("r");
+                                let p_nohi = b.alloc.alloc("p");
+                                let aa_hi = b.alloc.alloc("rd");
+                                let ign = b.alloc.alloc("r");
+                                emit_fmt!(b, "add.u64 {}, {}, {};", aa, sa, so4)?;
+                                emit_fmt!(
+                                    b,
+                                    "atom.shared.add.u32 {}, [{}], {};",
+                                    old_lo,
+                                    aa,
+                                    lo32
+                                )?;
+                                emit_fmt!(b, "add.u32 {}, {}, {};", new_lo, old_lo, lo32)?;
+                                emit_fmt!(b, "setp.lt.u32 {}, {}, {};", p_carry, new_lo, old_lo)?;
+                                emit_fmt!(b, "selp.u32 {}, 1, 0, {};", carry, p_carry)?;
+                                emit_fmt!(b, "add.s32 {}, {}, {};", hi_add, hi32, carry)?;
+                                emit_fmt!(b, "setp.eq.s32 {}, {}, 0;", p_nohi, hi_add)?;
+                                emit_fmt!(
+                                    b,
+                                    "@!{} add.u64 {}, {}, {};",
+                                    p_nohi,
+                                    aa_hi,
+                                    aa,
+                                    acc_slots_bytes
+                                )?;
+                                emit_fmt!(
+                                    b,
+                                    "@!{} atom.shared.add.u32 {}, [{}], {};",
+                                    p_nohi,
+                                    ign,
+                                    aa_hi,
+                                    hi_add
+                                )?;
                             }
                         }
                         (ReduceOp::Sum, DataType::Float32) => {
@@ -4324,6 +4535,8 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                 &store_sources,
                 "DONE",
                 label_prefix,
+                split_u32_sum,
+                split_r_slots.as_deref(),
             )?;
             b.emit_label(&format!("SLICE_SKIP{label_prefix}"))?;
         }
@@ -4352,10 +4565,23 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         let mut vec_regs: Vec<Option<[String; 4]>> = vec![None; spec.inputs.len()];
         for &c in &pred_cols {
             let enc = input_encodings.get(c).copied().unwrap_or_default();
-            let regs = emit_load_vec4(&mut b, &input_ptrs[c], spec.inputs[c].dtype, enc, &tid4)?;
+            let regs = emit_load_vec4(
+                &mut b,
+                &input_ptrs[c],
+                spec.inputs[c].dtype,
+                enc,
+                &tid4,
+                shmem_slots.is_none(),
+            )?;
             vec_regs[c] = Some(regs);
         }
 
+        let shared_outs = if spec.predicate.is_some() {
+            collect_pred_shared_outputs(&pred_shared_ops, &post_ops, &store_sources)
+        } else {
+            Vec::new()
+        };
+        let mut saved_shared: [Vec<String>; 4] = Default::default();
         let mut lane_mask: Option<String> = None;
         let mut pred_lanes: Vec<String> = Vec::with_capacity(4);
         if let Some(pred_reg) = spec.predicate {
@@ -4381,6 +4607,9 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                 let pr = b.alloc.alloc("r");
                 emit_fmt!(b, "mov.s32 {}, {};", pr, b.alloc.get(pred_reg)?)?;
                 pred_lanes.push(pr);
+                for &sr in &shared_outs {
+                    saved_shared[lane].push(save_reg_for_lane(&mut b, sr)?);
+                }
             }
             // Early-out when no lane of the 4-row group passes. Lane liveness is carried as a
             // 4-bit mask and every later skip tests that mask: branching on the lane values
@@ -4401,7 +4630,14 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
 
         for &c in &post_only_cols {
             let enc = input_encodings.get(c).copied().unwrap_or_default();
-            let regs = emit_load_vec4(&mut b, &input_ptrs[c], spec.inputs[c].dtype, enc, &tid4)?;
+            let regs = emit_load_vec4(
+                &mut b,
+                &input_ptrs[c],
+                spec.inputs[c].dtype,
+                enc,
+                &tid4,
+                shmem_slots.is_none(),
+            )?;
             vec_regs[c] = Some(regs);
         }
 
@@ -4417,26 +4653,27 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                 .iter()
                 .map(|o| o.as_ref().map(|a| a[lane].clone()))
                 .collect();
-            let pred_to_run = if spec.predicate.is_none() {
-                &pred_ops
+            if spec.predicate.is_none() {
+                if !pred_ops.is_empty() {
+                    emit_ops_with_fma(
+                        &mut b,
+                        &pred_ops,
+                        &spec.inputs,
+                        &input_ptrs,
+                        &[],
+                        &input_validity_ptrs,
+                        input_encodings,
+                        &input_dict_ptrs,
+                        &dict_shmem_regs,
+                        &tid4,
+                        &store_sources,
+                        &lane_raw,
+                    )?;
+                }
             } else {
-                &pred_shared_ops
-            };
-            if !pred_to_run.is_empty() {
-                emit_ops_with_fma(
-                    &mut b,
-                    pred_to_run,
-                    &spec.inputs,
-                    &input_ptrs,
-                    &[],
-                    &input_validity_ptrs,
-                    input_encodings,
-                    &input_dict_ptrs,
-                    &dict_shmem_regs,
-                    &tid4,
-                    &store_sources,
-                    &lane_raw,
-                )?;
+                for (k, &sr) in shared_outs.iter().enumerate() {
+                    restore_reg_for_lane(&mut b, sr, &saved_shared[lane][k])?;
+                }
             }
             emit_ops_with_fma(
                 &mut b,
@@ -4759,7 +4996,12 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
     }
     let slice_decl_base = first_scalar_param_idx + if keys.len() == 2 { 4 } else { 2 };
     writeln!(out, "\t.param .u32 {},", b.param_name(slice_decl_base)).map_err(write_err)?;
-    writeln!(out, "\t.param .u32 {}", b.param_name(slice_decl_base + 1)).map_err(write_err)?;
+    if split_r_slots.is_some() {
+        writeln!(out, "\t.param .u32 {},", b.param_name(slice_decl_base + 1)).map_err(write_err)?;
+        writeln!(out, "\t.param .u32 {}", b.param_name(slice_decl_base + 2)).map_err(write_err)?;
+    } else {
+        writeln!(out, "\t.param .u32 {}", b.param_name(slice_decl_base + 1)).map_err(write_err)?;
+    }
     writeln!(out, ")").map_err(write_err)?;
     writeln!(out, "{{").map_err(write_err)?;
     out.push_str(&shmem_decls);
@@ -4781,6 +5023,9 @@ fn emit_unpack_agg_stores(
     out_agg_ptrs: &[String],
     out_valid_ptrs: &[Option<String>],
     aggs: &[FusedGroupAgg],
+    split_u32_sum: &[bool],
+    r_slots_reg: Option<&str>,
+    fp_scales: &[Option<f64>],
 ) -> BoltResult<()> {
     let slot8 = b.alloc.alloc("rd");
     let dst8 = b.alloc.alloc("rd");
@@ -4944,13 +5189,39 @@ fn emit_unpack_agg_stores(
                         emit_fmt!(b, "st.global.b32 [{}], {};", oaddr, v32)?;
                     }
                     _ => {
-                        let saddr = b.alloc.alloc("rd");
                         let oaddr = b.alloc.alloc("rd");
                         let v64 = b.alloc.alloc("rl");
-                        emit_fmt!(b, "add.s64 {}, {}, {};", saddr, aptr, slot8)?;
-                        emit_fmt!(b, "ld.global.nc.b64 {}, [{}];", v64, saddr)?;
+                        if split_u32_sum.get(i).copied().unwrap_or(false) {
+                            let rs = r_slots_reg.expect("split_u32_sum requires r_slots");
+                            let slot4 = b.alloc.alloc("rd");
+                            let saddr = b.alloc.alloc("rd");
+                            let hi_stride = b.alloc.alloc("rd");
+                            let saddr_hi = b.alloc.alloc("rd");
+                            let lo32 = b.alloc.alloc("r");
+                            let hi32 = b.alloc.alloc("r");
+                            emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", slot4, slot)?;
+                            emit_fmt!(b, "add.s64 {}, {}, {};", saddr, aptr, slot4)?;
+                            emit_fmt!(b, "mul.wide.u32 {}, {}, 4;", hi_stride, rs)?;
+                            emit_fmt!(b, "add.s64 {}, {}, {};", saddr_hi, saddr, hi_stride)?;
+                            emit_fmt!(b, "ld.global.nc.u32 {}, [{}];", lo32, saddr)?;
+                            emit_fmt!(b, "ld.global.nc.u32 {}, [{}];", hi32, saddr_hi)?;
+                            emit_fmt!(b, "mov.b64 {}, {{{}, {}}};", v64, lo32, hi32)?;
+                        } else {
+                            let saddr = b.alloc.alloc("rd");
+                            emit_fmt!(b, "add.s64 {}, {}, {};", saddr, aptr, slot8)?;
+                            emit_fmt!(b, "ld.global.nc.b64 {}, [{}];", v64, saddr)?;
+                        }
                         emit_fmt!(b, "add.s64 {}, {}, {};", oaddr, out_ptr, dst8)?;
-                        emit_fmt!(b, "st.global.b64 [{}], {};", oaddr, v64)?;
+                        if let Some(scale) = fp_scales.get(i).copied().flatten() {
+                            let fval = b.alloc.alloc("fd");
+                            let fscale = b.alloc.alloc("fd");
+                            emit_fmt!(b, "cvt.rn.f64.s64 {}, {};", fval, v64)?;
+                            emit_fmt!(b, "mov.f64 {}, 0d{:016x};", fscale, scale.to_bits())?;
+                            emit_fmt!(b, "div.rn.f64 {}, {}, {};", fval, fval, fscale)?;
+                            emit_fmt!(b, "st.global.f64 [{}], {};", oaddr, fval)?;
+                        } else {
+                            emit_fmt!(b, "st.global.b64 [{}], {};", oaddr, v64)?;
+                        }
                     }
                 }
             }
@@ -4967,6 +5238,8 @@ pub(crate) fn compile_direct_unpack_kernel(
     keys: &[FusedGroupKey],
     aggs: &[FusedGroupAgg],
     kernel_name: &str,
+    split_u32_sum: &[bool],
+    fp_scales: &[Option<f64>],
 ) -> BoltResult<String> {
     validate_kernel_name(kernel_name)?;
     let mut b = PtxBuilder::new(kernel_name);
@@ -5169,6 +5442,9 @@ pub(crate) fn compile_direct_unpack_kernel(
         &out_agg_ptrs,
         &empty_opt,
         aggs,
+        split_u32_sum,
+        Some(&r_slots),
+        fp_scales,
     )?;
 
     b.emit_label("DONE")?;
@@ -6898,6 +7174,9 @@ pub(crate) fn compile_hash_unpack_kernel(
         &out_agg_ptrs,
         &out_valid_ptrs,
         aggs,
+        &[],
+        None,
+        &[],
     )?;
 
     b.emit_label("DONE")?;
@@ -9710,7 +9989,12 @@ fn compile_filtered_pass(
     let block_arr_ptr = b.alloc.alloc("rd");
     let block_arr_pname = b.param_name(block_arr_param_idx);
     emit_fmt!(b, "ld.param.u64 {}, [{}];", block_arr_ptr, block_arr_pname)?;
-    emit_fmt!(b, "cvta.to.global.u64 {}, {};", block_arr_ptr, block_arr_ptr)?;
+    emit_fmt!(
+        b,
+        "cvta.to.global.u64 {}, {};",
+        block_arr_ptr,
+        block_arr_ptr
+    )?;
 
     let mut input_validity_ptrs = vec![None; n_inputs];
     let mut next_vparam = validity_param_base;
@@ -10142,6 +10426,470 @@ pub(crate) fn compile_direct_compact_512_kernel(
     Ok(out)
 }
 
+fn emit_df64_to_f64(b: &mut PtxBuilder, hi: &str, lo: Option<&str>) -> BoltResult<String> {
+    let d_hi = b.alloc.alloc("fd");
+    emit_fmt!(b, "cvt.f64.f32 {}, {};", d_hi, hi)?;
+    if let Some(lo_r) = lo {
+        let d_lo = b.alloc.alloc("fd");
+        let sum = b.alloc.alloc("fd");
+        emit_fmt!(b, "cvt.f64.f32 {}, {};", d_lo, lo_r)?;
+        emit_fmt!(b, "add.rn.f64 {}, {}, {};", sum, d_hi, d_lo)?;
+        Ok(sum)
+    } else {
+        Ok(d_hi)
+    }
+}
+
+fn emit_two_sum(b: &mut PtxBuilder, a: &str, b_reg: &str) -> BoltResult<(String, String)> {
+    let s = b.alloc.alloc("f");
+    let v = b.alloc.alloc("f");
+    let t1 = b.alloc.alloc("f");
+    let t2 = b.alloc.alloc("f");
+    let t3 = b.alloc.alloc("f");
+    let e = b.alloc.alloc("f");
+    emit_fmt!(b, "add.rn.f32 {}, {}, {};", s, a, b_reg)?;
+    emit_fmt!(b, "sub.rn.f32 {}, {}, {};", v, s, a)?;
+    emit_fmt!(b, "sub.rn.f32 {}, {}, {};", t1, s, v)?;
+    emit_fmt!(b, "sub.rn.f32 {}, {}, {};", t2, a, t1)?;
+    emit_fmt!(b, "sub.rn.f32 {}, {}, {};", t3, b_reg, v)?;
+    emit_fmt!(b, "add.rn.f32 {}, {}, {};", e, t2, t3)?;
+    Ok((s, e))
+}
+
+fn emit_quick_two_sum(b: &mut PtxBuilder, a: &str, b_reg: &str) -> BoltResult<(String, String)> {
+    let s = b.alloc.alloc("f");
+    let t = b.alloc.alloc("f");
+    let e = b.alloc.alloc("f");
+    emit_fmt!(b, "add.rn.f32 {}, {}, {};", s, a, b_reg)?;
+    emit_fmt!(b, "sub.rn.f32 {}, {}, {};", t, s, a)?;
+    emit_fmt!(b, "sub.rn.f32 {}, {}, {};", e, b_reg, t)?;
+    Ok((s, e))
+}
+
+fn emit_df64_add(
+    b: &mut PtxBuilder,
+    a: &(String, Option<String>),
+    rhs: &(String, Option<String>),
+) -> BoltResult<(String, Option<String>)> {
+    let (s, mut e) = emit_two_sum(b, &a.0, &rhs.0)?;
+    match (&a.1, &rhs.1) {
+        (Some(al), Some(bl)) => {
+            let ls = b.alloc.alloc("f");
+            let ne = b.alloc.alloc("f");
+            emit_fmt!(b, "add.rn.f32 {}, {}, {};", ls, al, bl)?;
+            emit_fmt!(b, "add.rn.f32 {}, {}, {};", ne, e, ls)?;
+            e = ne;
+        }
+        (Some(l), None) | (None, Some(l)) => {
+            let ne = b.alloc.alloc("f");
+            emit_fmt!(b, "add.rn.f32 {}, {}, {};", ne, e, l)?;
+            e = ne;
+        }
+        (None, None) => {}
+    }
+    let (c_hi, c_lo) = emit_quick_two_sum(b, &s, &e)?;
+    Ok((c_hi, Some(c_lo)))
+}
+
+fn emit_df64_mul(
+    b: &mut PtxBuilder,
+    a: &(String, Option<String>),
+    rhs: &(String, Option<String>),
+) -> BoltResult<(String, Option<String>)> {
+    let p_hi = b.alloc.alloc("f");
+    let neg_p_hi = b.alloc.alloc("f");
+    let mut p_err = b.alloc.alloc("f");
+    emit_fmt!(b, "mul.rn.f32 {}, {}, {};", p_hi, a.0, rhs.0)?;
+    emit_fmt!(b, "neg.f32 {}, {};", neg_p_hi, p_hi)?;
+    emit_fmt!(b, "fma.rn.f32 {}, {}, {}, {};", p_err, a.0, rhs.0, neg_p_hi)?;
+    if let Some(bl) = &rhs.1 {
+        let ne = b.alloc.alloc("f");
+        emit_fmt!(b, "fma.rn.f32 {}, {}, {}, {};", ne, a.0, bl, p_err)?;
+        p_err = ne;
+    }
+    if let Some(al) = &a.1 {
+        let ne = b.alloc.alloc("f");
+        emit_fmt!(b, "fma.rn.f32 {}, {}, {}, {};", ne, al, rhs.0, p_err)?;
+        p_err = ne;
+    }
+    let (c_hi, c_lo) = emit_quick_two_sum(b, &p_hi, &p_err)?;
+    Ok((c_hi, Some(c_lo)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_emit_ops_df64(
+    b: &mut PtxBuilder,
+    ops: &[&Op],
+    inputs: &[crate::plan::physical_plan::ColumnIO],
+    input_ptrs: &[String],
+    output_ptrs: &[String],
+    input_validity_ptrs: &[Option<String>],
+    input_encodings: &[ColumnEncoding],
+    input_dict_ptrs: &[Option<String>],
+    dict_shmem_regs: &[Option<String>],
+    tid: &str,
+    store_sources: &[Option<StoredSource>],
+    preloaded_raw: &[Option<String>],
+    uses: &std::collections::HashMap<u32, usize>,
+) -> BoltResult<bool> {
+    let mut df64_arith_cnt = 0usize;
+    let mut df64_regs = std::collections::HashSet::<u32>::new();
+    for &op in ops {
+        match *op {
+            Op::Const {
+                dst,
+                lit: Literal::Float64(v),
+            } => {
+                if !v.is_finite() || (v != 0.0 && (v.abs() < 1e-12 || v.abs() > 1e12)) {
+                    return Ok(false);
+                }
+                df64_regs.insert(dst.id());
+            }
+            Op::Cast {
+                dst,
+                from,
+                to: DataType::Float64,
+                ..
+            } => {
+                if !matches!(
+                    from,
+                    DataType::Float32 | DataType::Int32 | DataType::Date32 | DataType::Bool
+                ) {
+                    return Ok(false);
+                }
+                df64_regs.insert(dst.id());
+            }
+            Op::Binary {
+                dst,
+                op: bop,
+                lhs,
+                rhs,
+                dtype: DataType::Float64,
+                result_dtype,
+            } => {
+                if matches!(bop, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                    && result_dtype == DataType::Float64
+                {
+                    if !df64_regs.contains(&lhs.id()) || !df64_regs.contains(&rhs.id()) {
+                        return Ok(false);
+                    }
+                    df64_regs.insert(dst.id());
+                    df64_arith_cnt += 1;
+                } else if matches!(
+                    bop,
+                    BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                        | BinaryOp::Eq
+                        | BinaryOp::NotEq
+                ) && result_dtype == DataType::Bool
+                {
+                    if !df64_regs.contains(&lhs.id()) || !df64_regs.contains(&rhs.id()) {
+                        return Ok(false);
+                    }
+                } else {
+                    return Ok(false);
+                }
+            }
+            Op::Select {
+                dst,
+                then_val,
+                else_val,
+                dtype: DataType::Float64,
+                ..
+            } => {
+                if !df64_regs.contains(&then_val.id()) || !df64_regs.contains(&else_val.id()) {
+                    return Ok(false);
+                }
+                df64_regs.insert(dst.id());
+            }
+            Op::LoadColumn {
+                dtype: DataType::Float64,
+                ..
+            }
+            | Op::Cast {
+                from: DataType::Float64,
+                ..
+            }
+            | Op::F64ToI128 { .. } => return Ok(false),
+            _ => {}
+        }
+    }
+    if df64_arith_cnt < 2 {
+        return Ok(false);
+    }
+
+    let mut df64_map: std::collections::HashMap<u32, (String, Option<String>)> =
+        std::collections::HashMap::new();
+    let mut f64_mat: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    let mat_reg = |b: &mut PtxBuilder,
+                   r: Reg,
+                   df64_map: &std::collections::HashMap<u32, (String, Option<String>)>,
+                   f64_mat: &mut std::collections::HashMap<u32, String>|
+     -> BoltResult<String> {
+        if let Some(existing) = f64_mat.get(&r.id()) {
+            return Ok(existing.clone());
+        }
+        let (hi, lo) = &df64_map[&r.id()];
+        let f64_r = emit_df64_to_f64(b, hi, lo.as_deref())?;
+        f64_mat.insert(r.id(), f64_r.clone());
+        Ok(f64_r)
+    };
+
+    for &op in ops {
+        match *op {
+            Op::Const {
+                dst,
+                lit: Literal::Float64(v),
+            } => {
+                let hi_f = v as f32;
+                let lo_f = (v - (hi_f as f64)) as f32;
+                let hi_r = b.alloc.alloc("f");
+                emit_fmt!(b, "mov.f32 {}, 0f{:08x};", hi_r, hi_f.to_bits())?;
+                let lo_r = if lo_f != 0.0 {
+                    let lr = b.alloc.alloc("f");
+                    emit_fmt!(b, "mov.f32 {}, 0f{:08x};", lr, lo_f.to_bits())?;
+                    Some(lr)
+                } else {
+                    None
+                };
+                df64_map.insert(dst.id(), (hi_r, lo_r));
+            }
+            Op::Cast {
+                dst,
+                src,
+                from,
+                to: DataType::Float64,
+            } => {
+                let src_phys = b.alloc.get(src)?.to_string();
+                match from {
+                    DataType::Float32 => {
+                        df64_map.insert(dst.id(), (src_phys, None));
+                    }
+                    DataType::Int32 | DataType::Date32 | DataType::Bool => {
+                        let hi_r = b.alloc.alloc("f");
+                        let back = b.alloc.alloc("r");
+                        let rem = b.alloc.alloc("r");
+                        let lo_r = b.alloc.alloc("f");
+                        emit_fmt!(b, "cvt.rn.f32.s32 {}, {};", hi_r, src_phys)?;
+                        emit_fmt!(b, "cvt.rni.s32.f32 {}, {};", back, hi_r)?;
+                        emit_fmt!(b, "sub.s32 {}, {}, {};", rem, src_phys, back)?;
+                        emit_fmt!(b, "cvt.rn.f32.s32 {}, {};", lo_r, rem)?;
+                        df64_map.insert(dst.id(), (hi_r, Some(lo_r)));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Op::Binary {
+                dst,
+                op: bop @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul),
+                lhs,
+                rhs,
+                dtype: DataType::Float64,
+                result_dtype: DataType::Float64,
+            } => {
+                let a = df64_map[&lhs.id()].clone();
+                let r_pair = df64_map[&rhs.id()].clone();
+                let res = match bop {
+                    BinaryOp::Add => emit_df64_add(b, &a, &r_pair)?,
+                    BinaryOp::Sub => {
+                        let neg_hi = b.alloc.alloc("f");
+                        emit_fmt!(b, "neg.f32 {}, {};", neg_hi, r_pair.0)?;
+                        let neg_lo = if let Some(bl) = r_pair.1 {
+                            let nl = b.alloc.alloc("f");
+                            emit_fmt!(b, "neg.f32 {}, {};", nl, bl)?;
+                            Some(nl)
+                        } else {
+                            None
+                        };
+                        emit_df64_add(b, &a, &(neg_hi, neg_lo))?
+                    }
+                    BinaryOp::Mul => emit_df64_mul(b, &a, &r_pair)?,
+                    _ => unreachable!(),
+                };
+                df64_map.insert(dst.id(), res);
+            }
+            Op::Binary {
+                dst,
+                op: bop,
+                lhs,
+                rhs,
+                dtype: DataType::Float64,
+                result_dtype: DataType::Bool,
+            } => {
+                // Normalized double-float `(hi, lo)` comparison is exact via lexicographical
+                // FP32 comparison: compare `hi`, and tie-break on `lo` when `hi`s are equal.
+                let (l_hi, l_lo) = &df64_map[&lhs.id()];
+                let (r_hi, r_lo) = &df64_map[&rhs.id()];
+                let dst_name = b.alloc.assign(dst, DataType::Bool)?;
+                let p_out = b.alloc.alloc("p");
+                let has_lo = l_lo.is_some() || r_lo.is_some();
+                if !has_lo {
+                    let cmp32 = cmp_mnemonic(bop, DataType::Float32)?;
+                    emit_fmt!(b, "{} {}, {}, {};", cmp32, p_out, l_hi, r_hi)?;
+                } else {
+                    let zero_f = |b: &mut PtxBuilder| -> BoltResult<String> {
+                        let z = b.alloc.alloc("f");
+                        emit_fmt!(b, "mov.f32 {}, 0f00000000;", z)?;
+                        Ok(z)
+                    };
+                    let ll = match l_lo {
+                        Some(r) => r.clone(),
+                        None => zero_f(b)?,
+                    };
+                    let rl = match r_lo {
+                        Some(r) => r.clone(),
+                        None => zero_f(b)?,
+                    };
+                    let p_eq = b.alloc.alloc("p");
+                    let p_lo = b.alloc.alloc("p");
+                    let p_tie = b.alloc.alloc("p");
+                    emit_fmt!(b, "setp.eq.f32 {}, {}, {};", p_eq, l_hi, r_hi)?;
+                    let lo_cmp = cmp_mnemonic(bop, DataType::Float32)?;
+                    emit_fmt!(b, "{} {}, {}, {};", lo_cmp, p_lo, ll, rl)?;
+                    emit_fmt!(b, "and.pred {}, {}, {};", p_tie, p_eq, p_lo)?;
+                    match bop {
+                        BinaryOp::Eq => {
+                            emit_fmt!(b, "mov.pred {}, {};", p_out, p_tie)?;
+                        }
+                        BinaryOp::NotEq => {
+                            let p_ne = b.alloc.alloc("p");
+                            emit_fmt!(b, "setp.neu.f32 {}, {}, {};", p_ne, l_hi, r_hi)?;
+                            emit_fmt!(b, "or.pred {}, {}, {};", p_out, p_ne, p_tie)?;
+                        }
+                        BinaryOp::Lt | BinaryOp::LtEq => {
+                            let p_hi = b.alloc.alloc("p");
+                            emit_fmt!(b, "setp.lt.f32 {}, {}, {};", p_hi, l_hi, r_hi)?;
+                            emit_fmt!(b, "or.pred {}, {}, {};", p_out, p_hi, p_tie)?;
+                        }
+                        BinaryOp::Gt | BinaryOp::GtEq => {
+                            let p_hi = b.alloc.alloc("p");
+                            emit_fmt!(b, "setp.gt.f32 {}, {}, {};", p_hi, l_hi, r_hi)?;
+                            emit_fmt!(b, "or.pred {}, {}, {};", p_out, p_hi, p_tie)?;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                emit_fmt!(b, "selp.s32 {}, 1, 0, {};", dst_name, p_out)?;
+            }
+            Op::Select {
+                dst,
+                cond,
+                then_val,
+                else_val,
+                dtype: DataType::Float64,
+            } => {
+                let c_reg = b.alloc.get(cond)?.to_string();
+                let p = b.alloc.alloc("p");
+                emit_fmt!(b, "setp.ne.s32 {}, {}, 0;", p, c_reg)?;
+                let (th_hi, th_lo) = df64_map[&then_val.id()].clone();
+                let (el_hi, el_lo) = df64_map[&else_val.id()].clone();
+                let out_hi = b.alloc.alloc("f");
+                emit_fmt!(b, "selp.f32 {}, {}, {}, {};", out_hi, th_hi, el_hi, p)?;
+                let out_lo = if th_lo.is_some() || el_lo.is_some() {
+                    let tl = th_lo.unwrap_or_else(|| {
+                        let z = b.alloc.alloc("f");
+                        let _ = emit_fmt!(b, "mov.f32 {}, 0f00000000;", z);
+                        z
+                    });
+                    let el = el_lo.unwrap_or_else(|| {
+                        let z = b.alloc.alloc("f");
+                        let _ = emit_fmt!(b, "mov.f32 {}, 0f00000000;", z);
+                        z
+                    });
+                    let ol = b.alloc.alloc("f");
+                    emit_fmt!(b, "selp.f32 {}, {}, {}, {};", ol, tl, el, p)?;
+                    Some(ol)
+                } else {
+                    None
+                };
+                df64_map.insert(dst.id(), (out_hi, out_lo));
+            }
+            Op::LoadColumn {
+                dst,
+                col_idx,
+                dtype,
+            } => {
+                if let Some(raw_reg) = preloaded_raw.get(col_idx).and_then(|o| o.as_deref()) {
+                    let enc = input_encodings.get(col_idx).copied().unwrap_or_default();
+                    let dict_ptr = input_dict_ptrs.get(col_idx).and_then(|o| o.as_deref());
+                    let dict_shmem = dict_shmem_regs.get(col_idx).and_then(|o| o.as_deref());
+                    emit_load_from_reg(b, dst, dtype, enc, raw_reg, dict_ptr, dict_shmem)?;
+                } else {
+                    emit_load_with_shmem(
+                        b,
+                        dst,
+                        col_idx,
+                        dtype,
+                        input_ptrs,
+                        input_encodings,
+                        input_dict_ptrs,
+                        dict_shmem_regs,
+                        tid,
+                        false,
+                    )?;
+                }
+            }
+            _ => {
+                emit_op_with_shmem(
+                    b,
+                    op,
+                    inputs,
+                    input_ptrs,
+                    output_ptrs,
+                    input_validity_ptrs,
+                    input_encodings,
+                    input_dict_ptrs,
+                    dict_shmem_regs,
+                    tid,
+                    false,
+                )?;
+            }
+        }
+    }
+
+    // Materialize any df64 register that is a live output of `ops` (in `store_sources` or unused inside `ops`).
+    for &op in ops {
+        let dst_opt = match *op {
+            Op::Const {
+                dst,
+                lit: Literal::Float64(_),
+            }
+            | Op::Cast {
+                dst,
+                to: DataType::Float64,
+                ..
+            }
+            | Op::Binary {
+                dst,
+                dtype: DataType::Float64,
+                result_dtype: DataType::Float64,
+                ..
+            }
+            | Op::Select {
+                dst,
+                dtype: DataType::Float64,
+                ..
+            } => Some(dst),
+            _ => None,
+        };
+        if let Some(d) = dst_opt {
+            let is_store_src = store_sources.iter().flatten().any(|ss| match *ss {
+                StoredSource::Single(r, _) => r == d,
+                StoredSource::Pair128(lo, hi, _) => lo == d || hi == d,
+            });
+            let internal_uses = uses.get(&d.id()).copied().unwrap_or(0);
+            if is_store_src || internal_uses == 0 {
+                let f64_r = mat_reg(b, d, &df64_map, &mut f64_mat)?;
+                b.alloc.mapping.insert(d, f64_r);
+            }
+        }
+    }
+
+    Ok(true)
+}
+
 /// Emit a slice of ops, fusing adjacent `Mul` + `Add`/`Sub` on `Float64`
 /// into a single `fma.rn.f64` when the intermediate product is single-use.
 #[allow(clippy::too_many_arguments)]
@@ -10174,44 +10922,114 @@ fn emit_ops_with_fma(
     }
     for op in ops {
         match *op {
-            Op::Cast { src, .. } | Op::Not { src, .. } | Op::WidenToI128 { src, .. } | Op::F64ToI128 { src, .. } | Op::Store { src, .. } => bump(*src),
+            Op::Cast { src, .. }
+            | Op::Not { src, .. }
+            | Op::WidenToI128 { src, .. }
+            | Op::F64ToI128 { src, .. }
+            | Op::Store { src, .. } => bump(*src),
             Op::Binary { lhs, rhs, .. } => {
                 bump(*lhs);
                 bump(*rhs);
             }
-            Op::Cmp128 { a_lo, a_hi, b_lo, b_hi, .. } => {
+            Op::Cmp128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            } => {
                 bump(*a_lo);
                 bump(*a_hi);
                 bump(*b_lo);
                 bump(*b_hi);
             }
-            Op::Select { cond, then_val, else_val, .. } => {
+            Op::Select {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
                 bump(*cond);
                 bump(*then_val);
                 bump(*else_val);
             }
-            Op::Add128 { a_lo, a_hi, b_lo, b_hi, .. }
-            | Op::Sub128 { a_lo, a_hi, b_lo, b_hi, .. }
-            | Op::Mul128 { a_lo, a_hi, b_lo, b_hi, .. }
-            | Op::Div128 { a_lo, a_hi, b_lo, b_hi, .. } => {
+            Op::Add128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Sub128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Mul128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            }
+            | Op::Div128 {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                ..
+            } => {
                 bump(*a_lo);
                 bump(*a_hi);
                 bump(*b_lo);
                 bump(*b_hi);
             }
-            Op::Select128 { cond, then_lo, then_hi, else_lo, else_hi, .. } => {
+            Op::Select128 {
+                cond,
+                then_lo,
+                then_hi,
+                else_lo,
+                else_hi,
+                ..
+            } => {
                 bump(*cond);
                 bump(*then_lo);
                 bump(*then_hi);
                 bump(*else_lo);
                 bump(*else_hi);
             }
-            Op::NarrowI128ToInt { src_lo, src_hi, .. } | Op::I128ToF64 { src_lo, src_hi, .. } | Op::Store128 { src_lo, src_hi, .. } => {
+            Op::NarrowI128ToInt { src_lo, src_hi, .. }
+            | Op::I128ToF64 { src_lo, src_hi, .. }
+            | Op::Store128 { src_lo, src_hi, .. } => {
                 bump(*src_lo);
                 bump(*src_hi);
             }
-            Op::LoadColumn { .. } | Op::Const { .. } | Op::IsNullCheck { .. } | Op::LoadColumn128 { .. } | Op::Const128 { .. } => {}
+            Op::LoadColumn { .. }
+            | Op::Const { .. }
+            | Op::IsNullCheck { .. }
+            | Op::LoadColumn128 { .. }
+            | Op::Const128 { .. } => {}
         }
+    }
+
+    if try_emit_ops_df64(
+        b,
+        ops,
+        inputs,
+        input_ptrs,
+        output_ptrs,
+        input_validity_ptrs,
+        input_encodings,
+        input_dict_ptrs,
+        dict_shmem_regs,
+        tid,
+        store_sources,
+        preloaded_raw,
+        &uses,
+    )? {
+        return Ok(());
     }
 
     let mut const_f64: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
@@ -11719,7 +12537,11 @@ fn emit_load_with_shmem(
         }
         ColumnEncoding::U8 | ColumnEncoding::U16 => {
             let width = if enc == ColumnEncoding::U8 { 1 } else { 2 };
-            let suffix = if enc == ColumnEncoding::U8 { "u8" } else { "u16" };
+            let suffix = if enc == ColumnEncoding::U8 {
+                "u8"
+            } else {
+                "u16"
+            };
             let off = b.alloc.alloc("rd");
             let addr = b.alloc.alloc("rd");
             emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, width)?;
@@ -11790,7 +12612,12 @@ fn emit_load_with_shmem(
                     emit_fmt!(b, "mov.u32 {}, {};", dst_name, raw)?;
                 } else {
                     let min_r = b.alloc.alloc("r");
-                    emit_fmt!(b, "mov.s32 {}, 0x{:08X};", min_r, (min_scaled as i32) as u32)?;
+                    emit_fmt!(
+                        b,
+                        "mov.s32 {}, 0x{:08X};",
+                        min_r,
+                        (min_scaled as i32) as u32
+                    )?;
                     emit_fmt!(b, "add.s32 {}, {}, {};", dst_name, raw, min_r)?;
                 }
             } else {
@@ -11799,12 +12626,15 @@ fn emit_load_with_shmem(
                 } else {
                     b.alloc.alloc("fd")
                 };
-                if min_scaled >= i64::from(i32::MIN)
-                    && min_scaled + 65_535 <= i64::from(i32::MAX)
-                {
+                if min_scaled >= i64::from(i32::MIN) && min_scaled + 65_535 <= i64::from(i32::MAX) {
                     if min_scaled != 0 {
                         let min_r = b.alloc.alloc("r");
-                        emit_fmt!(b, "mov.s32 {}, 0x{:08X};", min_r, (min_scaled as i32) as u32)?;
+                        emit_fmt!(
+                            b,
+                            "mov.s32 {}, 0x{:08X};",
+                            min_r,
+                            (min_scaled as i32) as u32
+                        )?;
                         emit_fmt!(b, "add.s32 {}, {}, {};", raw, raw, min_r)?;
                     }
                     emit_fmt!(b, "cvt.rn.f64.s32 {}, {};", f_raw, raw)?;
@@ -11880,7 +12710,12 @@ fn emit_load_from_reg(
                     emit_fmt!(b, "mov.u32 {}, {};", dst_name, raw_reg)?;
                 } else {
                     let min_r = b.alloc.alloc("r");
-                    emit_fmt!(b, "mov.s32 {}, 0x{:08X};", min_r, (min_scaled as i32) as u32)?;
+                    emit_fmt!(
+                        b,
+                        "mov.s32 {}, 0x{:08X};",
+                        min_r,
+                        (min_scaled as i32) as u32
+                    )?;
                     emit_fmt!(b, "add.s32 {}, {}, {};", dst_name, raw_reg, min_r)?;
                 }
             } else {
@@ -11889,13 +12724,16 @@ fn emit_load_from_reg(
                 } else {
                     b.alloc.alloc("fd")
                 };
-                if min_scaled >= i64::from(i32::MIN)
-                    && min_scaled + 65_535 <= i64::from(i32::MAX)
-                {
+                if min_scaled >= i64::from(i32::MIN) && min_scaled + 65_535 <= i64::from(i32::MAX) {
                     let val_r = if min_scaled != 0 {
                         let tmp = b.alloc.alloc("r");
                         let min_r = b.alloc.alloc("r");
-                        emit_fmt!(b, "mov.s32 {}, 0x{:08X};", min_r, (min_scaled as i32) as u32)?;
+                        emit_fmt!(
+                            b,
+                            "mov.s32 {}, 0x{:08X};",
+                            min_r,
+                            (min_scaled as i32) as u32
+                        )?;
                         emit_fmt!(b, "add.s32 {}, {}, {};", tmp, raw_reg, min_r)?;
                         tmp
                     } else {
@@ -11973,11 +12811,10 @@ fn collect_vec4_io_cols(pred_ops: &[&Op], post_ops: &[&Op]) -> (Vec<usize>, Vec<
     (pred_cols, post_only_cols)
 }
 
-fn filter_pred_ops_shared<'a>(
-    pred_ops: &[&'a Op],
-    post_ops: &[&'a Op],
+fn collect_consumed_regs(
+    post_ops: &[&Op],
     store_sources: &[Option<StoredSource>],
-) -> Vec<&'a Op> {
+) -> std::collections::HashSet<u32> {
     let mut needed = std::collections::HashSet::<u32>::new();
     for ss in store_sources.iter().flatten() {
         match *ss {
@@ -12012,6 +12849,72 @@ fn filter_pred_ops_shared<'a>(
             _ => {}
         }
     }
+    needed
+}
+
+fn collect_pred_shared_outputs(
+    pred_shared_ops: &[&Op],
+    post_ops: &[&Op],
+    store_sources: &[Option<StoredSource>],
+) -> Vec<Reg> {
+    if pred_shared_ops.is_empty() {
+        return Vec::new();
+    }
+    let needed = collect_consumed_regs(post_ops, store_sources);
+    let mut outs = Vec::new();
+    for op in pred_shared_ops {
+        let dst = match *op {
+            Op::LoadColumn { dst, .. }
+            | Op::Const { dst, .. }
+            | Op::Cast { dst, .. }
+            | Op::Binary { dst, .. }
+            | Op::Select { dst, .. }
+            | Op::Not { dst, .. }
+            | Op::IsNullCheck { dst, .. } => Some(*dst),
+            _ => None,
+        };
+        if let Some(d) = dst {
+            if needed.contains(&d.id()) && !outs.contains(&d) {
+                outs.push(d);
+            }
+        }
+    }
+    outs
+}
+
+fn save_reg_for_lane(b: &mut PtxBuilder, reg: Reg) -> BoltResult<String> {
+    let src = b.alloc.get(reg)?.to_string();
+    let (cls, mov_op) = if src.starts_with("%fd") {
+        ("fd", "mov.b64")
+    } else if src.starts_with("%rl") {
+        ("rl", "mov.b64")
+    } else if src.starts_with("%f") {
+        ("f", "mov.b32")
+    } else {
+        ("r", "mov.b32")
+    };
+    let saved = b.alloc.alloc(cls);
+    emit_fmt!(b, "{} {}, {};", mov_op, saved, src)?;
+    Ok(saved)
+}
+
+fn restore_reg_for_lane(b: &mut PtxBuilder, reg: Reg, saved: &str) -> BoltResult<()> {
+    let dst = b.alloc.get(reg)?.to_string();
+    let mov_op = if dst.starts_with("%fd") || dst.starts_with("%rl") {
+        "mov.b64"
+    } else {
+        "mov.b32"
+    };
+    emit_fmt!(b, "{} {}, {};", mov_op, dst, saved)?;
+    Ok(())
+}
+
+fn filter_pred_ops_shared<'a>(
+    pred_ops: &[&'a Op],
+    post_ops: &[&'a Op],
+    store_sources: &[Option<StoredSource>],
+) -> Vec<&'a Op> {
+    let mut needed = collect_consumed_regs(post_ops, store_sources);
     let mut keep = vec![false; pred_ops.len()];
     for (i, op) in pred_ops.iter().enumerate().rev() {
         let defs = match *op {
@@ -12062,7 +12965,13 @@ fn emit_load_vec4(
     dtype: DataType,
     enc: ColumnEncoding,
     tid4: &str,
+    cache_streaming: bool,
 ) -> BoltResult<[String; 4]> {
+    let ld_op = if cache_streaming {
+        "ld.global.cs"
+    } else {
+        "ld.global.nc"
+    };
     let addr = b.alloc.alloc("rd");
     let off = b.alloc.alloc("rd");
     match enc {
@@ -12070,7 +12979,7 @@ fn emit_load_vec4(
             emit_fmt!(b, "cvt.u64.u32 {}, {};", off, tid4)?;
             emit_fmt!(b, "add.s64 {}, {}, {};", addr, ptr, off)?;
             let pkt = b.alloc.alloc("r");
-            emit_fmt!(b, "ld.global.nc.u32 {}, [{}];", pkt, addr)?;
+            emit_fmt!(b, "{}.u32 {}, [{}];", ld_op, pkt, addr)?;
             let r0 = b.alloc.alloc("r");
             let r1 = b.alloc.alloc("r");
             let r2 = b.alloc.alloc("r");
@@ -12086,7 +12995,7 @@ fn emit_load_vec4(
             emit_fmt!(b, "add.s64 {}, {}, {};", addr, ptr, off)?;
             let p0 = b.alloc.alloc("r");
             let p1 = b.alloc.alloc("r");
-            emit_fmt!(b, "ld.global.nc.v2.u32 {{{}, {}}}, [{}];", p0, p1, addr)?;
+            emit_fmt!(b, "{}.v2.u32 {{{}, {}}}, [{}];", ld_op, p0, p1, addr)?;
             let r0 = b.alloc.alloc("r");
             let r1 = b.alloc.alloc("r");
             let r2 = b.alloc.alloc("r");
@@ -12102,7 +13011,7 @@ fn emit_load_vec4(
                 emit_fmt!(b, "cvt.u64.u32 {}, {};", off, tid4)?;
                 emit_fmt!(b, "add.s64 {}, {}, {};", addr, ptr, off)?;
                 let pkt = b.alloc.alloc("r");
-                emit_fmt!(b, "ld.global.nc.u32 {}, [{}];", pkt, addr)?;
+                emit_fmt!(b, "{}.u32 {}, [{}];", ld_op, pkt, addr)?;
                 let r0 = b.alloc.alloc("r");
                 let r1 = b.alloc.alloc("r");
                 let r2 = b.alloc.alloc("r");
@@ -12122,7 +13031,8 @@ fn emit_load_vec4(
                 let r3 = b.alloc.alloc("r");
                 emit_fmt!(
                     b,
-                    "ld.global.nc.v4.s32 {{{}, {}, {}, {}}}, [{}];",
+                    "{}.v4.s32 {{{}, {}, {}, {}}}, [{}];",
+                    ld_op,
                     r0,
                     r1,
                     r2,
@@ -12140,7 +13050,8 @@ fn emit_load_vec4(
                 let r3 = b.alloc.alloc("f");
                 emit_fmt!(
                     b,
-                    "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{}];",
+                    "{}.v4.f32 {{{}, {}, {}, {}}}, [{}];",
+                    ld_op,
                     r0,
                     r1,
                     r2,
@@ -12156,8 +13067,8 @@ fn emit_load_vec4(
                 let r1 = b.alloc.alloc("rl");
                 let r2 = b.alloc.alloc("rl");
                 let r3 = b.alloc.alloc("rl");
-                emit_fmt!(b, "ld.global.nc.v2.s64 {{{}, {}}}, [{}];", r0, r1, addr)?;
-                emit_fmt!(b, "ld.global.nc.v2.s64 {{{}, {}}}, [{}+16];", r2, r3, addr)?;
+                emit_fmt!(b, "{}.v2.s64 {{{}, {}}}, [{}];", ld_op, r0, r1, addr)?;
+                emit_fmt!(b, "{}.v2.s64 {{{}, {}}}, [{}+16];", ld_op, r2, r3, addr)?;
                 Ok([r0, r1, r2, r3])
             }
             DataType::Float64 => {
@@ -12167,8 +13078,8 @@ fn emit_load_vec4(
                 let r1 = b.alloc.alloc("fd");
                 let r2 = b.alloc.alloc("fd");
                 let r3 = b.alloc.alloc("fd");
-                emit_fmt!(b, "ld.global.nc.v2.f64 {{{}, {}}}, [{}];", r0, r1, addr)?;
-                emit_fmt!(b, "ld.global.nc.v2.f64 {{{}, {}}}, [{}+16];", r2, r3, addr)?;
+                emit_fmt!(b, "{}.v2.f64 {{{}, {}}}, [{}];", ld_op, r0, r1, addr)?;
+                emit_fmt!(b, "{}.v2.f64 {{{}, {}}}, [{}+16];", ld_op, r2, r3, addr)?;
                 Ok([r0, r1, r2, r3])
             }
             other => Err(BoltError::Other(format!(

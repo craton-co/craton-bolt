@@ -58,15 +58,16 @@ use crate::jit::hash_kernels::{packed_validity_word_count, I64_EMPTY_SENTINEL};
 use crate::jit::ptx_gen::{
     compile_direct_compact_512_kernel, compile_direct_groupby_kernel_encoded,
     compile_direct_reduce_512_kernel, compile_direct_unpack_kernel,
-    compile_fused_groupby_kernel_encoded, compile_fused_groupby_part_count_kernel, compile_fused_groupby_part_reduce_compact_kernel,
-    compile_fused_groupby_part_scatter_kernel, compile_gather_sorted_acc_kernel,
-    compile_hash_unpack_kernel, compile_minmax_i32_kernel, compile_prefix_sum_kernel,
-    compile_radix256_hist_kernel, compile_radix256_scan16k_kernel, compile_radix256_scatter_kernel,
-    compile_radix_count_kernel, compile_radix_scatter_kernel, compile_radix_tile_agg_kernel,
-    output_input_dependencies, output_nullable_input_deps, supports_fused_partitioned_aggs,
-    FusedGroupAgg, FusedGroupKey, FusedPartMode, DIRECT_PART_BUCKET_SIZE, DIRECT_PART_NUM_BUCKETS,
-    FUSED_GROUPBY_BLOCK_SIZE, FUSED_PART_BLOCK_GROUPS, FUSED_PART_BLOCK_THREADS,
-    FUSED_PART_NUM_PARTITIONS, RADIX256_BLOCKS, RADIX256_THREADS,
+    compile_fused_groupby_kernel_encoded, compile_fused_groupby_part_count_kernel,
+    compile_fused_groupby_part_reduce_compact_kernel, compile_fused_groupby_part_scatter_kernel,
+    compile_gather_sorted_acc_kernel, compile_hash_unpack_kernel, compile_minmax_i32_kernel,
+    compile_prefix_sum_kernel, compile_radix256_hist_kernel, compile_radix256_scan16k_kernel,
+    compile_radix256_scatter_kernel, compile_radix_count_kernel, compile_radix_scatter_kernel,
+    compile_radix_tile_agg_kernel, output_input_dependencies, output_nullable_input_deps,
+    supports_fused_partitioned_aggs, FusedGroupAgg, FusedGroupKey, FusedPartMode,
+    DIRECT_PART_BUCKET_SIZE, DIRECT_PART_NUM_BUCKETS, FUSED_GROUPBY_BLOCK_SIZE,
+    FUSED_PART_BLOCK_GROUPS, FUSED_PART_BLOCK_THREADS, FUSED_PART_NUM_PARTITIONS, RADIX256_BLOCKS,
+    RADIX256_THREADS,
 };
 use crate::plan::logical_plan::{AggregateExpr, BinaryOp, DataType, Expr, Literal, TimeUnit};
 use crate::plan::physical_plan::{AggregateSpec, ColumnIO, KernelSpec, Op, PhysicalPlan, Reg};
@@ -2148,7 +2149,7 @@ fn try_execute_fused_resident_inner(
         let mut min1_u64 = key_bounds.get(1).map_or(0, |x| x.0 as u64);
         let mut span1_u32 = span1_stride;
 
-        let (present_bits, count_buf, acc_bufs) = if use_radix_tiles {
+        let (present_bits, count_buf, acc_bufs, split_u32_sum) = if use_radix_tiles {
             const RADIX_COUNT_ENTRY: &str = "bolt_radix_count";
             const RADIX_SCATTER_ENTRY: &str = "bolt_radix_scatter";
             const RADIX_TILE_ENTRY: &str = "bolt_radix_tile_agg";
@@ -2156,7 +2157,12 @@ fn try_execute_fused_resident_inner(
             let count_mod = module_cache::get_or_build_debug_keyed(
                 module_path!(),
                 RADIX_COUNT_ENTRY,
-                &("radix_cnt_v2", &pre_spec_no_val, &fused_keys, input_encodings),
+                &(
+                    "radix_cnt_v2",
+                    &pre_spec_no_val,
+                    &fused_keys,
+                    input_encodings,
+                ),
                 None,
                 || {
                     compile_radix_count_kernel(
@@ -2447,7 +2453,12 @@ fn try_execute_fused_resident_inner(
                     }
                 }
             }
-            (present_bits, count_buf, acc_bufs)
+            (
+                present_bits,
+                count_buf,
+                acc_bufs,
+                vec![false; fused_aggs.len()],
+            )
         } else {
             const DIRECT_GB_ENTRY: &str = "bolt_direct_groupby";
             let mut shmem_budget = if let Some(s_slots) = shmem_slots {
@@ -2539,14 +2550,34 @@ fn try_execute_fused_resident_inner(
                         })
                 })
                 .collect();
+            let l2_bytes = crate::cuda::cuda_sys::l2_cache_bytes();
+            let raw_table_bytes =
+                r_slots * (fused_aggs.len() * 8 + if needs_count { 4 } else { 0 });
+            let split_u32_sum: Vec<bool> = fused_aggs
+                .iter()
+                .map(|agg| {
+                    shmem_slots.is_none()
+                        && l2_bytes > 0
+                        && raw_table_bytes > l2_bytes
+                        && matches!(
+                            *agg,
+                            FusedGroupAgg::Reduce {
+                                op: ReduceOp::Sum,
+                                in_dtype: DataType::Int32,
+                                ..
+                            }
+                        )
+                })
+                .collect();
             let gb_mod = module_cache::get_or_build_debug_keyed(
                 module_path!(),
                 DIRECT_GB_ENTRY,
                 &(
-                    "direct_gb_v12",
+                    "direct_gb_v13",
                     shmem_slots,
                     &dict_shmem_lens,
                     &shmem_i32_sum,
+                    &split_u32_sum,
                     &pre_spec_no_val,
                     &fused_keys,
                     &fused_aggs,
@@ -2557,12 +2588,13 @@ fn try_execute_fused_resident_inner(
                     compile_direct_groupby_kernel_encoded(
                         pre_spec_no_val,
                         &fused_keys,
-                        &fused_aggs,
+                        fused_aggs,
                         shmem_slots,
                         DIRECT_GB_ENTRY,
                         input_encodings,
                         &dict_shmem_lens,
                         &shmem_i32_sum,
+                        &split_u32_sum,
                     )
                 },
             )?;
@@ -2607,16 +2639,17 @@ fn try_execute_fused_resident_inner(
             // Key-range slices: with many groups the accumulator table exceeds L2, so atomics
             // go to DRAM. Each pass only touches `[lo, hi)` slots, trading extra streaming reads
             // of the (cheap, coalesced) inputs for L2-resident atomics.
-            let table_bytes = r_slots * (fused_aggs.len() * 8 + if needs_count { 4 } else { 0 });
-            let n_slices = direct_gb_slices(
-                table_bytes,
-                n_rows,
-                r_slots,
-                crate::cuda::cuda_sys::l2_cache_bytes(),
-            );
+            let active_acc_bytes: usize =
+                split_u32_sum.iter().map(|&s| if s { 4 } else { 8 }).sum();
+            let table_bytes = r_slots * (active_acc_bytes + if needs_count { 4 } else { 0 });
+            let n_slices = direct_gb_slices(table_bytes, n_rows, r_slots, l2_bytes);
             let mut slice_args = [0u32, r_slots as u32];
             params.push(&mut slice_args[0] as *mut u32 as *mut c_void);
             params.push(&mut slice_args[1] as *mut u32 as *mut c_void);
+            let mut r_slots_gb_u32 = n_rows_to_u32(r_slots)?;
+            if split_u32_sum.iter().any(|&x| x) {
+                params.push(&mut r_slots_gb_u32 as *mut u32 as *mut c_void);
+            }
 
             let gb_grid = if shmem_slots.is_some() {
                 grid_x.min(240)
@@ -2646,7 +2679,7 @@ fn try_execute_fused_resident_inner(
             }
             drop(params);
             drop(ptrs);
-            (present_bits, count_buf, acc_bufs)
+            (present_bits, count_buf, acc_bufs, split_u32_sum)
         };
 
         // Prefix-count `present_bits` across `n_words` u32 words (`<= 131_072` words), scan
@@ -2689,21 +2722,48 @@ fn try_execute_fused_resident_inner(
             total_groups_gpu.mark_stream_use(stream.raw());
         }
 
+        let fp_scales: Vec<Option<f64>> = fp_meta
+            .iter()
+            .map(|m| match *m {
+                Some((scale, false)) => Some(scale),
+                _ => None,
+            })
+            .collect();
+        let fp_scale_bits: Vec<Option<u64>> =
+            fp_scales.iter().map(|o| o.map(f64::to_bits)).collect();
         let mut out_key_cols: Vec<OutGpuCol> = Vec::with_capacity(n_keys);
         for gk in &fused_keys {
             out_key_cols.push(alloc_key_out_col(gk.dtype, r_slots)?);
         }
         let mut out_agg_cols: Vec<OutGpuCol> = Vec::with_capacity(fused_aggs.len());
-        for &fa in fused_aggs {
-            out_agg_cols.push(alloc_agg_out_col(fa, r_slots)?);
+        for (i, &fa) in fused_aggs.iter().enumerate() {
+            if fp_scales[i].is_some() {
+                out_agg_cols.push(OutGpuCol::F64(GpuVec::<f64>::uninit(r_slots)?));
+            } else {
+                out_agg_cols.push(alloc_agg_out_col(fa, r_slots)?);
+            }
         }
 
         let unpack_mod = module_cache::get_or_build_debug_keyed(
             module_path!(),
             DIRECT_UNPACK_ENTRY,
-            &("direct_unpack_v2", &fused_keys, &fused_aggs),
+            &(
+                "direct_unpack_v3",
+                &fused_keys,
+                &fused_aggs,
+                &split_u32_sum,
+                &fp_scale_bits,
+            ),
             None,
-            || compile_direct_unpack_kernel(&fused_keys, &fused_aggs, DIRECT_UNPACK_ENTRY),
+            || {
+                compile_direct_unpack_kernel(
+                    &fused_keys,
+                    fused_aggs,
+                    DIRECT_UNPACK_ENTRY,
+                    &split_u32_sum,
+                    &fp_scales,
+                )
+            },
         )?;
         let unpack_fn = unpack_mod.function(DIRECT_UNPACK_ENTRY)?;
 
@@ -6023,25 +6083,30 @@ pub(crate) fn try_rewrite_fixed_point_exprs(
                             if target_s % l.scale == 0 && target_s % r.scale == 0 {
                                 let fl = target_s / l.scale;
                                 let fr = target_s / r.scale;
-                                let scale_node = |n: &FpNode, v_min: i64, v_max: i64, f: i64| -> Option<FpNode> {
-                                    if f == 1 {
-                                        Some(n.clone())
-                                    } else {
-                                        let pmin = i128::from(v_min) * i128::from(f);
-                                        let pmax = i128::from(v_max) * i128::from(f);
-                                        let fits_i32 = pmin >= i128::from(i32::MIN)
-                                            && pmax <= i128::from(i32::MAX)
-                                            && v_min >= i64::from(i32::MIN)
-                                            && v_max <= i64::from(i32::MAX)
-                                            && i32::try_from(f).is_ok();
-                                        Some(FpNode::Bin(
-                                            BinaryOp::Mul,
-                                            Box::new(n.clone()),
-                                            Box::new(FpNode::Const(f)),
-                                            fits_i32,
-                                        ))
-                                    }
-                                };
+                                let scale_node =
+                                    |n: &FpNode,
+                                     v_min: i64,
+                                     v_max: i64,
+                                     f: i64|
+                                     -> Option<FpNode> {
+                                        if f == 1 {
+                                            Some(n.clone())
+                                        } else {
+                                            let pmin = i128::from(v_min) * i128::from(f);
+                                            let pmax = i128::from(v_max) * i128::from(f);
+                                            let fits_i32 = pmin >= i128::from(i32::MIN)
+                                                && pmax <= i128::from(i32::MAX)
+                                                && v_min >= i64::from(i32::MIN)
+                                                && v_max <= i64::from(i32::MAX)
+                                                && i32::try_from(f).is_ok();
+                                            Some(FpNode::Bin(
+                                                BinaryOp::Mul,
+                                                Box::new(n.clone()),
+                                                Box::new(FpNode::Const(f)),
+                                                fits_i32,
+                                            ))
+                                        }
+                                    };
                                 if let (Some(ln), Some(rn)) = (
                                     scale_node(&l.node, l.min, l.max, fl),
                                     scale_node(&r.node, r.min, r.max, fr),
@@ -6055,7 +6120,9 @@ pub(crate) fn try_rewrite_fixed_point_exprs(
                                     } else {
                                         (lmn - rmx, lmx - rmn)
                                     };
-                                    if mn >= i128::from(i64::MIN / 2) && mx <= i128::from(i64::MAX / 2) {
+                                    if mn >= i128::from(i64::MIN / 2)
+                                        && mx <= i128::from(i64::MAX / 2)
+                                    {
                                         let fits_i32 = mn >= i128::from(i32::MIN)
                                             && mx <= i128::from(i32::MAX)
                                             && lmn >= i128::from(i32::MIN)
@@ -6095,12 +6162,13 @@ pub(crate) fn try_rewrite_fixed_point_exprs(
             }
             Op::Binary {
                 dst,
-                op: cmp_op @ (BinaryOp::Eq
-                | BinaryOp::NotEq
-                | BinaryOp::Lt
-                | BinaryOp::LtEq
-                | BinaryOp::Gt
-                | BinaryOp::GtEq),
+                op:
+                    cmp_op @ (BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq),
                 lhs,
                 rhs,
                 dtype: DataType::Float64,
@@ -6670,7 +6738,7 @@ mod null_propagation_tests {
     #[test]
     fn direct_gb_slices_targets_l2_resident_slices() {
         const L2: usize = 3 << 20; // RTX 2060
-        // 500K groups x one 8-byte accumulator = 4 MB > L2 -> 3 slices at 10M+ rows.
+                                   // 500K groups x one 8-byte accumulator = 4 MB > L2 -> 3 slices at 10M+ rows.
         assert_eq!(direct_gb_slices(500_000 * 8, 10_000_000, 500_000, L2), 3);
         // table fits in L2, too few rows, few groups, or unknown L2 -> single pass.
         assert_eq!(direct_gb_slices(1 << 20, 10_000_000, 100_000, L2), 1);

@@ -141,3 +141,41 @@ fn vec4_keeps_trailing_lanes_when_leading_lanes_fail() {
         .unwrap();
     assert_eq!(total, (n / 2) as i64, "scalar sum");
 }
+
+#[test]
+#[ignore = "gpu: split-u32 global SUM carry-propagates accurately past 2^32"]
+fn split_u32_carry_propagates_across_2pow32() {
+    let n = 600_000usize;
+    let mut cust: Vec<i32> = Vec::with_capacity(n);
+    let mut val: Vec<i32> = Vec::with_capacity(n);
+    for i in 0..n {
+        // Put 100k rows on key 0 with value 100_000 (sum = 10_000_000_000 > u32::MAX),
+        // and spread the remaining rows up to key 499_999 so `raw_table_bytes > L2`.
+        if i < 100_000 {
+            cust.push(0);
+            val.push(100_000);
+        } else {
+            cust.push((i % 500_000) as i32);
+            val.push(1);
+        }
+    }
+    let engine = engine_with(
+        vec![
+            Field::new("customer_id", DataType::Int32, false),
+            Field::new("v", DataType::Int32, false),
+        ],
+        vec![
+            Arc::new(Int32Array::from(cust)),
+            Arc::new(Int32Array::from(val)),
+        ],
+    );
+    let res = engine
+        .sql("SELECT customer_id, SUM(v) AS s FROM sales GROUP BY customer_id")
+        .unwrap()
+        .into_record_batch();
+    let keys = res.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    let sums = res.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    let pos0 = (0..keys.len()).find(|&i| keys.value(i) == 0).unwrap();
+    // `i < 100_000` contributes 100_000 each, plus `i = 500_000` (`500_000 % 500_000 == 0`) contributes 1.
+    assert_eq!(sums.value(pos0), 100_000_i64 * 100_000_i64 + 1);
+}
