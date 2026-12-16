@@ -292,7 +292,7 @@ enum KeySource {
 /// salt automatically on any codegen change, so a forgotten bump of this
 /// constant no longer silently serves stale PTX. Until that env var is
 /// wired up, this constant remains the load-bearing in-release guard.
-pub(crate) const CODEGEN_VERSION: u32 = 7;
+pub(crate) const CODEGEN_VERSION: u32 = 8;
 
 /// Optional build-time codegen fingerprint env var.
 ///
