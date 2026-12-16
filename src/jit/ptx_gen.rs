@@ -16818,7 +16818,7 @@ pub fn output_input_dependencies(spec: &crate::plan::physical_plan::KernelSpec) 
 #[cfg(test)]
 mod dataflow_tests {
     use super::*;
-    use crate::plan::logical_plan::{BinaryOp, Literal};
+    use crate::plan::logical_plan::BinaryOp;
     use crate::plan::physical_plan::{ColumnIO, KernelSpec, Op, Reg};
 
     /// `KernelSpec::ops = [Load(0), Load(1), Add(0,1) -> r2, Store(r2 -> 0)]`:
@@ -18070,5 +18070,343 @@ mod temporal_plan_tests {
             ptx.contains("fma.rn.f64"),
             "expected fma.rn.f64 in PTX, got:\n{ptx}"
         );
+    }
+}
+
+#[cfg(test)]
+mod ptx_codegen_coverage_tests {
+    use super::*;
+    use crate::plan::logical_plan::{BinaryOp, Literal};
+    use crate::plan::physical_plan::{ColumnEncoding, ColumnIO, KernelSpec, Op, Reg};
+
+    fn make_spec(with_pred: bool) -> KernelSpec {
+        let mut ops = vec![
+            Op::LoadColumn {
+                dst: Reg(0),
+                col_idx: 0,
+                dtype: DataType::Int32,
+            },
+            Op::LoadColumn {
+                dst: Reg(1),
+                col_idx: 1,
+                dtype: DataType::Int32,
+            },
+            Op::LoadColumn {
+                dst: Reg(2),
+                col_idx: 2,
+                dtype: DataType::Int64,
+            },
+            Op::LoadColumn {
+                dst: Reg(3),
+                col_idx: 3,
+                dtype: DataType::Float64,
+            },
+            Op::Store {
+                src: Reg(0),
+                col_idx: 0,
+                dtype: DataType::Int32,
+            },
+            Op::Store {
+                src: Reg(1),
+                col_idx: 1,
+                dtype: DataType::Int32,
+            },
+            Op::Store {
+                src: Reg(2),
+                col_idx: 2,
+                dtype: DataType::Int64,
+            },
+            Op::Store {
+                src: Reg(3),
+                col_idx: 3,
+                dtype: DataType::Float64,
+            },
+        ];
+        let predicate = if with_pred {
+            ops.push(Op::Const {
+                dst: Reg(4),
+                lit: Literal::Int32(0),
+            });
+            ops.push(Op::Binary {
+                dst: Reg(5),
+                op: BinaryOp::Gt,
+                lhs: Reg(0),
+                rhs: Reg(4),
+                dtype: DataType::Int32,
+                result_dtype: DataType::Bool,
+            });
+            Some(Reg(5))
+        } else {
+            None
+        };
+        KernelSpec {
+            inputs: vec![
+                ColumnIO {
+                    name: "k0".into(),
+                    dtype: DataType::Int32,
+                },
+                ColumnIO {
+                    name: "k1".into(),
+                    dtype: DataType::Int32,
+                },
+                ColumnIO {
+                    name: "v_i64".into(),
+                    dtype: DataType::Int64,
+                },
+                ColumnIO {
+                    name: "v_f64".into(),
+                    dtype: DataType::Float64,
+                },
+            ],
+            outputs: vec![
+                ColumnIO {
+                    name: "o0".into(),
+                    dtype: DataType::Int32,
+                },
+                ColumnIO {
+                    name: "o1".into(),
+                    dtype: DataType::Int32,
+                },
+                ColumnIO {
+                    name: "o2".into(),
+                    dtype: DataType::Int64,
+                },
+                ColumnIO {
+                    name: "o3".into(),
+                    dtype: DataType::Float64,
+                },
+            ],
+            ops,
+            predicate,
+            register_count: 6,
+            input_has_validity: vec![false; 4],
+            output_has_validity: vec![false; 4],
+        }
+    }
+
+    fn all_aggs() -> Vec<FusedGroupAgg> {
+        vec![
+            FusedGroupAgg::CountRow,
+            FusedGroupAgg::Reduce {
+                out_col: 1,
+                op: ReduceOp::Sum,
+                in_dtype: DataType::Int32,
+            },
+            FusedGroupAgg::Reduce {
+                out_col: 2,
+                op: ReduceOp::Min,
+                in_dtype: DataType::Int64,
+            },
+            FusedGroupAgg::Reduce {
+                out_col: 2,
+                op: ReduceOp::Max,
+                in_dtype: DataType::Int64,
+            },
+            FusedGroupAgg::Reduce {
+                out_col: 3,
+                op: ReduceOp::Sum,
+                in_dtype: DataType::Float64,
+            },
+            FusedGroupAgg::Avg {
+                out_col: 3,
+                in_dtype: DataType::Float64,
+            },
+        ]
+    }
+
+    #[test]
+    fn fused_and_direct_groupby_ptx_variants_compile() {
+        let aggs = all_aggs();
+        let k1 = [FusedGroupKey {
+            out_col: 0,
+            dtype: DataType::Int32,
+        }];
+        let k2 = [
+            FusedGroupKey {
+                out_col: 0,
+                dtype: DataType::Int32,
+            },
+            FusedGroupKey {
+                out_col: 1,
+                dtype: DataType::Int32,
+            },
+        ];
+
+        for with_pred in [false, true] {
+            let spec = make_spec(with_pred);
+            for keys in [&k1[..], &k2[..]] {
+                let ptx = compile_fused_groupby_kernel(&spec, keys, &aggs, "k_fgb")
+                    .expect("fused_groupby");
+                assert!(ptx.contains(".entry k_fgb"));
+
+                let ptx = compile_direct_groupby_kernel(&spec, keys, &aggs, None, "k_dgb")
+                    .expect("direct_groupby");
+                assert!(ptx.contains(".entry k_dgb"));
+
+                let encs = vec![
+                    ColumnEncoding::U8,
+                    ColumnEncoding::U16,
+                    ColumnEncoding::Raw,
+                    ColumnEncoding::FixedU16 {
+                        scale: 100,
+                        min_scaled: 0,
+                    },
+                ];
+                let shmem_i32 = vec![false, true, false, false, false, false];
+                let split_u32 = vec![false, false, false, false, true, false];
+                let ptx = compile_direct_groupby_kernel_encoded(
+                    &spec,
+                    keys,
+                    &aggs,
+                    Some(256),
+                    "k_dgb_enc",
+                    &encs,
+                    &[None; 4],
+                    &shmem_i32,
+                    &split_u32,
+                )
+                .expect("direct_groupby_encoded");
+                assert!(ptx.contains(".entry k_dgb_enc"));
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_and_radix_groupby_ptx_variants_compile() {
+        let aggs = all_aggs();
+        let spec = make_spec(true);
+        let k1 = [FusedGroupKey {
+            out_col: 0,
+            dtype: DataType::Int32,
+        }];
+        let k2 = [
+            FusedGroupKey {
+                out_col: 0,
+                dtype: DataType::Int32,
+            },
+            FusedGroupKey {
+                out_col: 1,
+                dtype: DataType::Int32,
+            },
+        ];
+        let split_u32 = vec![false; aggs.len()];
+        let fp_scales = vec![None; aggs.len()];
+        let is_i64_tmp = vec![false; aggs.len()];
+        let has_val_cnt = vec![false; aggs.len()];
+
+        for keys in [&k1[..], &k2[..]] {
+            assert!(
+                compile_direct_unpack_kernel(keys, &aggs, "k_dunp", &split_u32, &fp_scales)
+                    .unwrap()
+                    .contains(".entry k_dunp")
+            );
+            assert!(compile_radix_count_kernel(&spec, keys, "k_rc", &[])
+                .unwrap()
+                .contains(".entry k_rc"));
+            assert!(
+                compile_radix_scatter_kernel(&spec, keys, &aggs, "k_rs", &[])
+                    .unwrap()
+                    .contains(".entry k_rs")
+            );
+            assert!(
+                compile_hash_unpack_kernel(keys, &aggs, &has_val_cnt, true, "k_hunp")
+                    .unwrap()
+                    .contains(".entry k_hunp")
+            );
+            assert!(
+                compile_hash_unpack_kernel(keys, &aggs, &has_val_cnt, false, "k_hunp2")
+                    .unwrap()
+                    .contains(".entry k_hunp2")
+            );
+        }
+        assert!(compile_radix_tile_agg_kernel(&aggs, "k_rta", &is_i64_tmp)
+            .unwrap()
+            .contains(".entry k_rta"));
+    }
+
+    #[test]
+    fn partitioned_and_filtered_ptx_variants_compile() {
+        let aggs = vec![
+            FusedGroupAgg::CountRow,
+            FusedGroupAgg::Reduce {
+                out_col: 3,
+                op: ReduceOp::Sum,
+                in_dtype: DataType::Float64,
+            },
+        ];
+        assert!(supports_fused_partitioned_aggs(&aggs));
+        let spec = make_spec(true);
+        let k1 = [FusedGroupKey {
+            out_col: 0,
+            dtype: DataType::Int32,
+        }];
+        let k2 = [
+            FusedGroupKey {
+                out_col: 0,
+                dtype: DataType::Int32,
+            },
+            FusedGroupKey {
+                out_col: 1,
+                dtype: DataType::Int32,
+            },
+        ];
+
+        for (keys, mode) in [
+            (&k1[..], FusedPartMode::Hash),
+            (&k1[..], FusedPartMode::Direct1Key),
+            (&k2[..], FusedPartMode::Direct2Key),
+        ] {
+            assert!(
+                compile_fused_groupby_part_count_kernel(&spec, keys, mode, "k_pc")
+                    .unwrap()
+                    .contains(".entry k_pc")
+            );
+            assert!(
+                compile_fused_groupby_part_scatter_kernel(&spec, keys, &aggs, mode, "k_ps")
+                    .unwrap()
+                    .contains(".entry k_ps")
+            );
+        }
+        for n_part in [2048, 4096] {
+            assert!(compile_prefix_sum_kernel(n_part, "k_psum")
+                .unwrap()
+                .contains(".entry k_psum"));
+        }
+        for single_i32 in [true, false] {
+            assert!(
+                compile_fused_groupby_part_reduce_compact_kernel(&aggs, single_i32, "k_prc")
+                    .unwrap()
+                    .contains(".entry k_prc")
+            );
+        }
+        assert!(compile_radix256_hist_kernel("k_r256h")
+            .unwrap()
+            .contains(".entry k_r256h"));
+        assert!(compile_radix256_scan16k_kernel("k_r256s")
+            .unwrap()
+            .contains(".entry k_r256s"));
+        assert!(compile_radix256_scatter_kernel("k_r256sc")
+            .unwrap()
+            .contains(".entry k_r256sc"));
+        assert!(compile_gather_sorted_acc_kernel(&aggs, "k_gsa")
+            .unwrap()
+            .contains(".entry k_gsa"));
+        assert!(compile_minmax_i32_kernel("k_mm")
+            .unwrap()
+            .contains(".entry k_mm"));
+        assert!(compile_direct_reduce_512_kernel(&aggs, "k_dr512")
+            .unwrap()
+            .contains(".entry k_dr512"));
+        for d2k in [false, true] {
+            assert!(compile_direct_compact_512_kernel(&aggs, d2k, "k_dc512")
+                .unwrap()
+                .contains(".entry k_dc512"));
+        }
+        assert!(compile_filtered_count(&spec, "k_fc")
+            .unwrap()
+            .contains(".entry k_fc"));
+        assert!(compile_filtered_compact(&spec, "k_fcmp")
+            .unwrap()
+            .contains(".entry k_fcmp"));
     }
 }

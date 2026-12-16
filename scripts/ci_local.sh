@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Change to the script's directory so it runs correctly regardless of where it's called
-cd "$(dirname "$0")"
+# Change to the repository root so it runs correctly regardless of where it's called
+cd "$(dirname "$0")/.."
 
 echo "========================================"
 echo " Preparing Docker Environments..."

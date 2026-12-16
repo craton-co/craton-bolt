@@ -67,7 +67,7 @@ BOLT_BENCH_GPU=1 cargo test -- --ignored --test-threads=1
 ## Continuous integration
 
 The blocking workflow is `.github/workflows/ci.yml`, with one faithful local
-rehearsal, `../ci_local.sh`. `dco.yml` checks sign-offs on pull requests, and
+rehearsal, `../scripts/ci_local.sh`. `dco.yml` checks sign-offs on pull requests, and
 `bench-history.yml` records scheduled GPU benchmark history (informational,
 never blocking — see [`BENCHMARKS.md`](BENCHMARKS.md#scheduled-benchmark-history)).
 
@@ -97,7 +97,7 @@ Generated from `.github/workflows/*.yml` by `tests/doc_consistency_test.rs`
 
 ### CI truth table
 
-| Gate | Hosted CI | `../ci_local.sh` | Blocking |
+| Gate | Hosted CI | `../scripts/ci_local.sh` | Blocking |
 |------|-----------|---------------|----------|
 | fmt, strict clippy, host tests, doctests | Linux/Windows; stable + MSRV where applicable | same `cuda-stub` flags | yes |
 | default `cudarc`, `flight`, `substrait` | compile plus executable feature smokes | same | yes |

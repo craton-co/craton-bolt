@@ -5173,9 +5173,10 @@ impl Engine {
                             arrays,
                             &arrow_schema,
                         )?;
-                        let batch_out = RecordBatch::try_new(arrow_schema, arrays).map_err(|e| {
-                            BoltError::Other(format!("failed to build output RecordBatch: {e}"))
-                        })?;
+                        let batch_out =
+                            RecordBatch::try_new(arrow_schema, arrays).map_err(|e| {
+                                BoltError::Other(format!("failed to build output RecordBatch: {e}"))
+                            })?;
                         crate::metrics::metrics().observe_duration(
                             crate::metrics::Phase::Materialize,
                             materialize_start.elapsed(),

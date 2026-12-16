@@ -422,7 +422,7 @@ fn sql_reference_has_execution_tier_contract() {
 fn local_and_hosted_ci_commands_stay_in_sync() {
     let root = repo_root();
     let workflow = read_to_string(&root.join(".github").join("workflows").join("ci.yml"));
-    let local = read_to_string(&root.join("ci_local.sh"));
+    let local = read_to_string(&root.join("scripts").join("ci_local.sh"));
     for command in [
         "cargo clippy --lib --tests --features cuda-stub,storage --no-default-features -- -D warnings",
         "cargo clippy --lib --features cuda-stub --no-default-features -- -D warnings",
@@ -520,7 +520,7 @@ fn msrv_is_consistent_across_repo() {
 
     // The local rehearsal must exercise the same toolchain. `rustup` needs a
     // fully-qualified patch version, so accept `X.Y` extended with `.0`.
-    let local = read_to_string(&root.join("ci_local.sh"));
+    let local = read_to_string(&root.join("scripts").join("ci_local.sh"));
     let pinned = format!("{msrv}.0");
     assert!(
         local.contains(&format!("cargo +{pinned} check"))

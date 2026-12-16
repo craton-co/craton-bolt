@@ -35,6 +35,7 @@ impl<T: bytemuck::pod::Pod> craton_bolt::cuda::buffer::GpuBuffer<T>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::byte_len(&self) -> usize
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::capacity(&self) -> usize
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_from_async(&mut self, &[T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
+pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_prefix_to_async(&self, &mut [T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_to_async(&self, &mut [T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_to_slice(&self, &mut [T]) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_to_slice_async(&self, &mut [T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
@@ -322,6 +323,7 @@ pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::is_empty(&self) -> bool
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::len(&self) -> usize
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::mark_stream_use(&self, craton_bolt::cuda::cuda_sys::CUstream)
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::to_pinned_async(&self, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<craton_bolt::cuda::buffer::PinnedHostBuffer<T>>
+pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::to_pinned_prefix_async(&self, usize, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<craton_bolt::cuda::buffer::PinnedHostBuffer<T>>
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::to_vec(&self) -> craton_bolt::BoltResult<alloc::vec::Vec<T>>
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::view(&self) -> craton_bolt::cuda::smart_ptrs::GpuView<'_, T>
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::view_mut(&mut self) -> craton_bolt::cuda::smart_ptrs::GpuViewMut<'_, T>
@@ -391,6 +393,7 @@ impl<T: bytemuck::pod::Pod> craton_bolt::cuda::buffer::GpuBuffer<T>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::byte_len(&self) -> usize
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::capacity(&self) -> usize
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_from_async(&mut self, &[T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
+pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_prefix_to_async(&self, &mut [T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_to_async(&self, &mut [T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_to_slice(&self, &mut [T]) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_to_slice_async(&self, &mut [T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
@@ -423,6 +426,7 @@ pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::is_empty(&self) -> bool
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::len(&self) -> usize
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::mark_stream_use(&self, craton_bolt::cuda::cuda_sys::CUstream)
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::to_pinned_async(&self, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<craton_bolt::cuda::buffer::PinnedHostBuffer<T>>
+pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::to_pinned_prefix_async(&self, usize, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<craton_bolt::cuda::buffer::PinnedHostBuffer<T>>
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::to_vec(&self) -> craton_bolt::BoltResult<alloc::vec::Vec<T>>
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::view(&self) -> craton_bolt::cuda::smart_ptrs::GpuView<'_, T>
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::view_mut(&mut self) -> craton_bolt::cuda::smart_ptrs::GpuViewMut<'_, T>
@@ -778,9 +782,28 @@ pub craton_bolt::exec::gpu_table::GpuColumnData::F32::values: craton_bolt::cuda:
 pub craton_bolt::exec::gpu_table::GpuColumnData::F64
 pub craton_bolt::exec::gpu_table::GpuColumnData::F64::validity: core::option::Option<craton_bolt::cuda::smart_ptrs::GpuVec<u8>>
 pub craton_bolt::exec::gpu_table::GpuColumnData::F64::values: craton_bolt::cuda::smart_ptrs::GpuVec<f64>
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Dict
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Dict::dict: craton_bolt::cuda::smart_ptrs::GpuVec<f64>
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Dict::host_dict: alloc::sync::Arc<[f64]>
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Dict::index_width: u8
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Dict::indices: craton_bolt::cuda::smart_ptrs::GpuVec<u8>
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Dict::validity: core::option::Option<craton_bolt::cuda::smart_ptrs::GpuVec<u8>>
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Fixed
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Fixed::max_scaled: i64
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Fixed::min_scaled: i64
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Fixed::scale: i64
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Fixed::validity: core::option::Option<craton_bolt::cuda::smart_ptrs::GpuVec<u8>>
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Fixed::values: craton_bolt::cuda::smart_ptrs::GpuVec<u8>
+pub craton_bolt::exec::gpu_table::GpuColumnData::F64Fixed::width: u8
 pub craton_bolt::exec::gpu_table::GpuColumnData::I32
 pub craton_bolt::exec::gpu_table::GpuColumnData::I32::validity: core::option::Option<craton_bolt::cuda::smart_ptrs::GpuVec<u8>>
 pub craton_bolt::exec::gpu_table::GpuColumnData::I32::values: craton_bolt::cuda::smart_ptrs::GpuVec<i32>
+pub craton_bolt::exec::gpu_table::GpuColumnData::I32Narrow
+pub craton_bolt::exec::gpu_table::GpuColumnData::I32Narrow::max_val: i32
+pub craton_bolt::exec::gpu_table::GpuColumnData::I32Narrow::min_val: i32
+pub craton_bolt::exec::gpu_table::GpuColumnData::I32Narrow::validity: core::option::Option<craton_bolt::cuda::smart_ptrs::GpuVec<u8>>
+pub craton_bolt::exec::gpu_table::GpuColumnData::I32Narrow::values: craton_bolt::cuda::smart_ptrs::GpuVec<u8>
+pub craton_bolt::exec::gpu_table::GpuColumnData::I32Narrow::width: u8
 pub craton_bolt::exec::gpu_table::GpuColumnData::I64
 pub craton_bolt::exec::gpu_table::GpuColumnData::I64::validity: core::option::Option<craton_bolt::cuda::smart_ptrs::GpuVec<u8>>
 pub craton_bolt::exec::gpu_table::GpuColumnData::I64::values: craton_bolt::cuda::smart_ptrs::GpuVec<i64>
@@ -1689,6 +1712,8 @@ pub fn craton_bolt::jit::prefix_scan_multipass::compile_prefix_scan_kernel() -> 
 pub fn craton_bolt::jit::prefix_scan_multipass::compile_prefix_scan_u32_kernel() -> craton_bolt::BoltResult<alloc::string::String>
 pub mod craton_bolt::jit::ptx_gen
 pub fn craton_bolt::jit::ptx_gen::compile(&crate::plan::physical_plan::KernelSpec, &str) -> craton_bolt::BoltResult<alloc::string::String>
+pub fn craton_bolt::jit::ptx_gen::compile_filtered_compact(&crate::plan::physical_plan::KernelSpec, &str) -> craton_bolt::BoltResult<alloc::string::String>
+pub fn craton_bolt::jit::ptx_gen::compile_filtered_count(&crate::plan::physical_plan::KernelSpec, &str) -> craton_bolt::BoltResult<alloc::string::String>
 pub fn craton_bolt::jit::ptx_gen::output_input_dependencies(&crate::plan::physical_plan::KernelSpec) -> alloc::vec::Vec<alloc::vec::Vec<usize>>
 pub mod craton_bolt::jit::scan_kernel
 pub fn craton_bolt::jit::scan_kernel::compile_predicate_kernel(&crate::plan::physical_plan::KernelSpec, &str) -> craton_bolt::BoltResult<alloc::string::String>
@@ -3850,6 +3875,7 @@ impl<T: bytemuck::pod::Pod> craton_bolt::cuda::buffer::GpuBuffer<T>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::byte_len(&self) -> usize
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::capacity(&self) -> usize
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_from_async(&mut self, &[T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
+pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_prefix_to_async(&self, &mut [T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_to_async(&self, &mut [T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_to_slice(&self, &mut [T]) -> craton_bolt::BoltResult<()>
 pub fn craton_bolt::cuda::buffer::GpuBuffer<T>::copy_to_slice_async(&self, &mut [T], craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<()>
@@ -3882,6 +3908,7 @@ pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::is_empty(&self) -> bool
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::len(&self) -> usize
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::mark_stream_use(&self, craton_bolt::cuda::cuda_sys::CUstream)
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::to_pinned_async(&self, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<craton_bolt::cuda::buffer::PinnedHostBuffer<T>>
+pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::to_pinned_prefix_async(&self, usize, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<craton_bolt::cuda::buffer::PinnedHostBuffer<T>>
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::to_vec(&self) -> craton_bolt::BoltResult<alloc::vec::Vec<T>>
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::view(&self) -> craton_bolt::cuda::smart_ptrs::GpuView<'_, T>
 pub fn craton_bolt::cuda::smart_ptrs::GpuVec<T>::view_mut(&mut self) -> craton_bolt::cuda::smart_ptrs::GpuViewMut<'_, T>

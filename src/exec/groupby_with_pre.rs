@@ -1999,8 +1999,8 @@ fn try_execute_fused_resident_inner(
             && r_slots > 65_536
             && r_slots <= 1_048_576
             && n_rows >= 200_000
-            && supports_fused_partitioned_aggs(&fused_aggs)
-            && PartScatterBuf::within_vram_budget(&fused_aggs, 4, n_rows)
+            && supports_fused_partitioned_aggs(fused_aggs)
+            && PartScatterBuf::within_vram_budget(fused_aggs, 4, n_rows)
             && ((fused_keys.len() == 1
                 && fused_keys[0].dtype == DataType::Int32
                 && i32::try_from(key_bounds[0].0).is_ok())
@@ -2029,7 +2029,7 @@ fn try_execute_fused_resident_inner(
                 input_ptrs,
                 0,
                 &fused_keys,
-                &fused_aggs,
+                fused_aggs,
                 n_rows_u32,
                 Some(bounds),
                 count_device_pipeline,
@@ -2188,7 +2188,7 @@ fn try_execute_fused_resident_inner(
                     compile_radix_scatter_kernel(
                         pre_spec_no_val,
                         &fused_keys,
-                        &fused_aggs,
+                        fused_aggs,
                         RADIX_SCATTER_ENTRY,
                         input_encodings,
                     )
@@ -2199,7 +2199,7 @@ fn try_execute_fused_resident_inner(
                 RADIX_TILE_ENTRY,
                 &("radix_tile_v2", &fused_aggs, &is_i64_tmp),
                 None,
-                || compile_radix_tile_agg_kernel(&fused_aggs, RADIX_TILE_ENTRY, &is_i64_tmp),
+                || compile_radix_tile_agg_kernel(fused_aggs, RADIX_TILE_ENTRY, &is_i64_tmp),
             )?;
             let count_fn = count_mod.function(RADIX_COUNT_ENTRY)?;
             let scatter_fn = scatter_mod.function(RADIX_SCATTER_ENTRY)?;
@@ -5734,10 +5734,9 @@ pub(crate) struct FixedPointExprRewrite {
     pub(crate) owned_dicts: Vec<GpuVec<i64>>,
 }
 
-pub(crate) fn resident_known_bounds(
-    spec: &KernelSpec,
-    resident: &GpuTable,
-) -> (Vec<Option<(i64, i64)>>, Vec<Option<(i64, i64, i64)>>) {
+pub(crate) type KnownBounds = (Vec<Option<(i64, i64)>>, Vec<Option<(i64, i64, i64)>>);
+
+pub(crate) fn resident_known_bounds(spec: &KernelSpec, resident: &GpuTable) -> KnownBounds {
     let int_bounds = spec
         .inputs
         .iter()
@@ -5916,7 +5915,8 @@ pub(crate) fn try_rewrite_fixed_point_exprs(
         None
     };
 
-    let mut dict_scaled: Vec<Option<(i64, i64, i64, Vec<i64>)>> = vec![None; host_dicts.len()];
+    type ScaledDictEntry = Option<(i64, i64, i64, Vec<i64>)>;
+    let mut dict_scaled: Vec<ScaledDictEntry> = vec![None; host_dicts.len()];
     for (i, hd_opt) in host_dicts.iter().enumerate() {
         if let Some(hd) = hd_opt {
             dict_scaled[i] = find_exact_scale(hd);
@@ -6268,7 +6268,7 @@ pub(crate) fn try_rewrite_fixed_point_exprs(
         ops: &mut Vec<Op>,
         fresh: &mut dyn FnMut() -> Reg,
         dict_col_cache: &mut HashMap<usize, usize>,
-        dict_scaled: &[Option<(i64, i64, i64, Vec<i64>)>],
+        dict_scaled: &[ScaledDictEntry],
         new_spec: &mut KernelSpec,
         new_input_ptrs: &mut Vec<CUdeviceptr>,
         new_input_encodings: &mut Vec<crate::plan::physical_plan::ColumnEncoding>,

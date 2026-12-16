@@ -335,19 +335,34 @@ impl DeviceCol {
         let mut pending = Vec::with_capacity(cols.len());
         for (col, dtype) in cols {
             let p = match (col, dtype) {
-                (GpuColumnData::I32 { values, validity: None }, DataType::Int32 | DataType::Date32) => {
-                    Pending::I32(StagedDownload::<i32>::from_gpu(values, raw)?)
-                }
                 (
-                    GpuColumnData::I64 { values, validity: None },
+                    GpuColumnData::I32 {
+                        values,
+                        validity: None,
+                    },
+                    DataType::Int32 | DataType::Date32,
+                ) => Pending::I32(StagedDownload::<i32>::from_gpu(values, raw)?),
+                (
+                    GpuColumnData::I64 {
+                        values,
+                        validity: None,
+                    },
                     DataType::Int64 | DataType::Timestamp(_, _),
                 ) => Pending::I64(StagedDownload::<i64>::from_gpu(values, raw)?),
-                (GpuColumnData::F32 { values, validity: None }, DataType::Float32) => {
-                    Pending::F32(StagedDownload::<f32>::from_gpu(values, raw)?)
-                }
-                (GpuColumnData::F64 { values, validity: None }, DataType::Float64) => {
-                    Pending::F64(StagedDownload::<f64>::from_gpu(values, raw)?)
-                }
+                (
+                    GpuColumnData::F32 {
+                        values,
+                        validity: None,
+                    },
+                    DataType::Float32,
+                ) => Pending::F32(StagedDownload::<f32>::from_gpu(values, raw)?),
+                (
+                    GpuColumnData::F64 {
+                        values,
+                        validity: None,
+                    },
+                    DataType::Float64,
+                ) => Pending::F64(StagedDownload::<f64>::from_gpu(values, raw)?),
                 _ => return Ok(None),
             };
             pending.push(p);

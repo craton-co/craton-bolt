@@ -35,7 +35,7 @@ fn check(n: usize, groups: u32, min_day: i32) {
         .collect();
     let disc: Vec<f64> = (0..n).map(|_| (next() % 30) as f64 / 100.0).collect();
 
-    let mut engine = engine_with(
+    let engine = engine_with(
         vec![
             Field::new("customer_id", DataType::Int32, false),
             Field::new("order_day", DataType::Int32, false),
@@ -104,7 +104,7 @@ fn groupby_over_encoded_columns_matches_host() {
 #[ignore = "gpu: VEC4 kernels keep rows when the first two lanes of every 4-row group fail the predicate"]
 fn vec4_keeps_trailing_lanes_when_leading_lanes_fail() {
     let n = 400_000usize;
-    let mut engine = engine_with(
+    let engine = engine_with(
         vec![
             Field::new("lane", DataType::Int32, false),
             Field::new("k", DataType::Int32, false),

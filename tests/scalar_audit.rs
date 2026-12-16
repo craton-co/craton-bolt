@@ -14,7 +14,9 @@ use craton_bolt::Engine;
 fn resident_filtered_scalar_audit_matches_host() {
     let n = 300_000usize;
     // Two-decimal values, as in the sales data, so the fixed-point path is exercised.
-    let price: Vec<f64> = (0..n).map(|i| ((i * 37) % 9_999 + 1) as f64 / 100.0).collect();
+    let price: Vec<f64> = (0..n)
+        .map(|i| ((i * 37) % 9_999 + 1) as f64 / 100.0)
+        .collect();
     let qty: Vec<i32> = (0..n).map(|i| (i % 7) as i32).collect();
     let disc: Vec<f64> = (0..n).map(|i| (i % 30) as f64 / 100.0).collect();
     let tax: Vec<f64> = (0..n).map(|i| (i % 11) as f64 / 100.0).collect();

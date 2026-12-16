@@ -4,6 +4,24 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-16
+
+### Added
+
+- **Narrow & dictionary VRAM column encodings**: `I32Narrow` (`u8`/`u16`), `F64Dict` (`u8`/`u16`, L1-sized with parallel encoding and shared-memory cache), `F64Fixed`, and 8-byte `i64` storage for `Decimal128(p <= 18)` (`src/exec/gpu_table.rs`).
+- **Two-pass partitioned & radix-tiled GPU `GROUP BY`**: high-cardinality direct-radix, key-range sliced L2-resident split-u32 atomics, 512-bucket 2-key, and 128-bit/`Decimal128` partitioned aggregations.
+- **Resident dictionary `Utf8` keys & presorted `ORDER BY`**, plus expression interval bounds and `WHERE` bound propagation.
+- **Native validity bitmaps, `df64` evaluator & `Decimal128` fusion**: fused resident scalar and `GROUP BY` kernels with wait-free 192-bit `Decimal128` sum, seqlock `MIN`/`MAX`, `IsNullCheck` folding, and auto-coercion of `Decimal128`/temporal literals.
+
+### Changed
+
+- **JIT & execution throughput**: 128-bit `VEC4_LOOP` loads, shared-memory `VEC4` reuse, warp-local atomic coalescing, 2-pass warp-ballot filtered projection, pipelined D2H overlap, pooled page-locked host buffers, zero-copy passthrough/Arrow D2H, and zero-alloc `module_cache`/`execute_sql` plan-cache fast paths.
+- **Float & fixed-point optimizations**: strength-reduced float division by constant, fused FP64 FMA, and exact `i64` fixed-point aggregation fast paths.
+
+### Fixed
+
+- **JIT `VEC4` direct `GROUP BY`**: fixed dropped trailing lanes of `FFTT` groups.
+
 ## [0.14.0] - 2026-12-07
 
 ### Added
@@ -583,7 +601,7 @@ tier policies.
   build the committed `Cargo.lock` at all — a locked dependency declares
   `edition = "2024"`, which older Cargo cannot parse — so the 1.74 CI matrix leg
   was dead. 1.85 is verified by its own matrix leg and pinned by a
-  document-consistency test against the CI matrix, `ci_local.sh`, and every doc
+  document-consistency test against the CI matrix, `scripts/ci_local.sh`, and every doc
   that quotes it.
 - **`cudarc` is the supported CUDA adapter**, not a partial spike alongside a
   hand-rolled FFI backend; `cuda-stub` remains the host-only validation adapter.

@@ -189,7 +189,13 @@ pub(crate) unsafe fn free(ptr: *mut c_void, pooled_size_class: usize) {
     let to_free = if pooled_size_class == 0 || ctx == 0 || cap == 0 {
         vec![ptr as usize]
     } else {
-        insert_or_evict(&mut PINNED_POOL.lock(), ptr as usize, pooled_size_class, ctx, cap)
+        insert_or_evict(
+            &mut PINNED_POOL.lock(),
+            ptr as usize,
+            pooled_size_class,
+            ctx,
+            cap,
+        )
     };
     for p in to_free {
         if let Err(e) = unsafe { cuda_sys::mem_free_host(p as *mut c_void) } {
@@ -237,10 +243,7 @@ mod tests {
         assert_eq!(size_class_for(16 * 1024 * 1024), Some(16 * 1024 * 1024));
         // Above 16 MiB, step linearly in 16 MiB increments so 400 MB (50M f64)
         // rounds to 384 MiB (24 * 16 MiB) instead of 512 MiB and stays pooled.
-        assert_eq!(
-            size_class_for(400_000_000),
-            Some(24 * 16 * 1024 * 1024)
-        );
+        assert_eq!(size_class_for(400_000_000), Some(24 * 16 * 1024 * 1024));
     }
 
     #[test]

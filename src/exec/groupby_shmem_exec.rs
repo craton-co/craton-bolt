@@ -32,10 +32,10 @@ use crate::cuda::cuda_sys::{self, CUdeviceptr};
 use crate::cuda::GpuVec;
 use crate::error::{BoltError, BoltResult};
 use crate::exec::gpu_table::{GpuColumnData, GpuTable};
+use crate::exec::groupby_common::{device_bounds_i32_ptr, device_bounds_i64_ptr};
 use crate::exec::groupby_shmem_dispatch::{dispatch, AggOp, DispatchInputs, GroupByStrategy};
 use crate::exec::groupby_shmem_launch::{tune, TuneInputs};
 use crate::exec::launch::{launch_with_geometry, CudaStream, KernelArgs};
-use crate::exec::groupby_common::{device_bounds_i32_ptr, device_bounds_i64_ptr};
 use crate::exec::module_cache;
 use crate::jit::shmem_sum_kernel::{
     compile_shmem_sum_kernel, BLOCK_GROUPS, BLOCK_THREADS, KERNEL_ENTRY,

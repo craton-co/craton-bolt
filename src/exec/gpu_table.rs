@@ -613,7 +613,14 @@ fn try_dict_encode_f64(vals: &[f64], no_nulls: bool) -> Option<(Vec<u8>, u8, Vec
                     }
                 }
             }
-        } else if !insert_seq(vals, sample_len, vals.len(), &mut ht, &mut dict, &mut indices) {
+        } else if !insert_seq(
+            vals,
+            sample_len,
+            vals.len(),
+            &mut ht,
+            &mut dict,
+            &mut indices,
+        ) {
             return None;
         }
     }

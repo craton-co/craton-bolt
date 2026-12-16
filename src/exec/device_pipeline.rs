@@ -599,32 +599,25 @@ pub(crate) fn column_has_validity(data: &GpuColumnData) -> bool {
         GpuColumnData::I32 {
             validity: Some(_),
             ..
-        }
-        | GpuColumnData::I32Narrow {
+        } | GpuColumnData::I32Narrow {
             validity: Some(_),
             ..
-        }
-        | GpuColumnData::I64 {
+        } | GpuColumnData::I64 {
             validity: Some(_),
             ..
-        }
-        | GpuColumnData::F32 {
+        } | GpuColumnData::F32 {
             validity: Some(_),
             ..
-        }
-        | GpuColumnData::F64 {
+        } | GpuColumnData::F64 {
             validity: Some(_),
             ..
-        }
-        | GpuColumnData::F64Dict {
+        } | GpuColumnData::F64Dict {
             validity: Some(_),
             ..
-        }
-        | GpuColumnData::F64Fixed {
+        } | GpuColumnData::F64Fixed {
             validity: Some(_),
             ..
-        }
-        | GpuColumnData::BoolNullable { .. }
+        } | GpuColumnData::BoolNullable { .. }
     )
 }
 

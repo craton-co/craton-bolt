@@ -117,8 +117,9 @@ pub(crate) fn download_pinned_f64(v: &GpuVec<f64>, stream: &CudaStream) -> BoltR
 // can never observe stale bounds.
 // ---------------------------------------------------------------------------
 
+type DeviceBoundsMap = parking_lot::Mutex<HashMap<CUdeviceptr, (usize, i64, i64)>>;
 static BOUNDS_COUNT: AtomicUsize = AtomicUsize::new(0);
-static DEVICE_COL_BOUNDS: once_cell::sync::Lazy<parking_lot::Mutex<HashMap<CUdeviceptr, (usize, i64, i64)>>> =
+static DEVICE_COL_BOUNDS: once_cell::sync::Lazy<DeviceBoundsMap> =
     once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 #[inline]
@@ -1363,9 +1364,7 @@ where
         match buf {
             ColBuf::I32(v) => v.push(((u >> bit_offset) & 0xFFFF_FFFFu64) as u32 as i32),
             ColBuf::I64(v) => v.push(u as i64),
-            ColBuf::F32(v) => {
-                v.push(f32::from_bits(((u >> bit_offset) & 0xFFFF_FFFFu64) as u32))
-            }
+            ColBuf::F32(v) => v.push(f32::from_bits(((u >> bit_offset) & 0xFFFF_FFFFu64) as u32)),
             ColBuf::F64(v) => v.push(f64::from_bits(u)),
             ColBuf::Bool(v) => v.push(((u >> bit_offset) & 0xFFFF_FFFFu64) != 0),
             ColBuf::Date32(v) => v.push(((u >> bit_offset) & 0xFFFF_FFFFu64) as u32 as i32),

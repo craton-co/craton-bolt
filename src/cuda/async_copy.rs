@@ -172,7 +172,10 @@ impl<T: Pod> PinnedBuffer<T> {
                 crate::cuda::pinned_pool::alloc(byte_len)?
             } else {
                 // SAFETY: `byte_len > 0` (`len > 0` and `size_of::<T>() >= 1`).
-                (unsafe { cuda_sys::mem_host_alloc(byte_len, flags as libc::c_uint)? }, 0)
+                (
+                    unsafe { cuda_sys::mem_host_alloc(byte_len, flags as libc::c_uint)? },
+                    0,
+                )
             };
             Ok(Self {
                 ptr: raw as *mut T,
