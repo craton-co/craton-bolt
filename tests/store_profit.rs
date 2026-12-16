@@ -11,7 +11,9 @@ use craton_bolt::Engine;
 
 fn build_sales_batch(n_rows: usize) -> RecordBatch {
     let store_id: Vec<i32> = (0..n_rows).map(|i| (i % 1000) as i32).collect();
-    let quantity: Vec<i32> = (0..n_rows).map(|i| (((i / 1000 + i) % 10) + 1) as i32).collect();
+    let quantity: Vec<i32> = (0..n_rows)
+        .map(|i| (((i / 1000 + i) % 10) + 1) as i32)
+        .collect();
     // 19,501 distinct prices (5.00..200.00) -> F64Fixed u16 (scale=100)
     let price: Vec<f64> = (0..n_rows)
         .map(|i| ((i % 19_501) + 500) as f64 / 100.0)
@@ -21,9 +23,7 @@ fn build_sales_batch(n_rows: usize) -> RecordBatch {
         .map(|i| ((i % 201) + 50) as f64 / 1000.0)
         .collect();
     // 1,501 distinct discounts (0.00..15.00) -> F64Fixed u16 (scale=100)
-    let discount: Vec<f64> = (0..n_rows)
-        .map(|i| (i % 1501) as f64 / 100.0)
-        .collect();
+    let discount: Vec<f64> = (0..n_rows).map(|i| (i % 1501) as f64 / 100.0).collect();
     // 2,301 distinct shipping costs (2.00..25.00) -> F64Fixed u16 (scale=100)
     let shipping_cost: Vec<f64> = (0..n_rows)
         .map(|i| ((i % 2301) + 200) as f64 / 100.0)
@@ -52,6 +52,7 @@ fn build_sales_batch(n_rows: usize) -> RecordBatch {
 }
 
 #[test]
+#[ignore = "gpu: store profit kernel requires CUDA"]
 fn q3_store_profit_sql_and_execute_sql_match_cpu_with_tail() {
     // Non-multiple of 4 (20_003) exercises both `VEC4_LOOP` and `ROW_LOOP` tail.
     let n_rows = 20_003;
@@ -88,11 +89,31 @@ fn q3_store_profit_sql_and_execute_sql_match_cpu_with_tail() {
     assert_eq!(r_sql.num_rows(), 1000);
     assert_eq!(r_exec.num_rows(), 1000);
 
-    let stores = r_sql.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-    let profits = r_sql.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
-    let units = r_sql.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
-    let exec_profits = r_exec.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
-    let exec_units = r_exec.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+    let stores = r_sql
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let profits = r_sql
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let units = r_sql
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let exec_profits = r_exec
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let exec_units = r_exec
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
 
     for s in 0..1000 {
         assert_eq!(stores.value(s), s as i32);
@@ -108,11 +129,19 @@ fn q3_store_profit_sql_and_execute_sql_match_cpu_with_tail() {
     }
 
     // Also verify the exact query from PERF-008 doc.
-    let q3_doc = "SELECT store_id, SUM(price * quantity * (1.0 - discount) - shipping_cost) AS profit \
+    let q3_doc =
+        "SELECT store_id, SUM(price * quantity * (1.0 - discount) - shipping_cost) AS profit \
                   FROM sales GROUP BY store_id ORDER BY store_id";
-    let r_doc = engine.execute_sql(q3_doc).expect("q3 doc").into_record_batch();
+    let r_doc = engine
+        .execute_sql(q3_doc)
+        .expect("q3 doc")
+        .into_record_batch();
     assert_eq!(r_doc.num_rows(), 1000);
-    let doc_profits = r_doc.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+    let doc_profits = r_doc
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
     for s in 0..10 {
         let mut exp = 0.0_f64;
         for i in (s..n_rows).step_by(1000) {
@@ -135,8 +164,16 @@ fn q3_store_profit_sql_and_execute_sql_match_cpu_with_tail() {
         .sql("SELECT store_id, price, tax FROM sales WHERE store_id = 7")
         .expect("proj")
         .into_record_batch();
-    let p_price = proj.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
-    let p_tax = proj.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
+    let p_price = proj
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let p_tax = proj
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
     for row in 0..proj.num_rows() {
         let orig = row * 1000 + 7;
         let exp_p = ((orig % 19_501) + 500) as f64 / 100.0;

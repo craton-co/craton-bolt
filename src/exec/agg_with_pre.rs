@@ -63,8 +63,8 @@ use crate::jit::agg_kernels::{
 };
 use crate::jit::compile_ptx;
 use crate::jit::ptx_gen::{
-    compile_fused_scalar_agg_kernel_encoded, output_input_dependencies,
-    output_nullable_input_deps, FusedScalarAgg, FUSED_SCALAR_BLOCK_SIZE,
+    compile_fused_scalar_agg_kernel_encoded, output_input_dependencies, output_nullable_input_deps,
+    FusedScalarAgg, FUSED_SCALAR_BLOCK_SIZE,
 };
 use crate::plan::logical_plan::{
     AggregateExpr, BinaryOp, DataType, Expr, Field, Literal, Schema, TimeUnit,
@@ -377,8 +377,9 @@ pub(crate) fn resolve_fused_resident_inputs(
             return Ok(None);
         }
         let vptr = match &col.data {
-            GpuColumnData::I32 { validity, .. }
-            | GpuColumnData::I32Narrow { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
+            GpuColumnData::I32 { validity, .. } | GpuColumnData::I32Narrow { validity, .. } => {
+                validity.as_ref().map(|v| v.device_ptr())
+            }
             GpuColumnData::I64 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::F32 { validity, .. } => validity.as_ref().map(|v| v.device_ptr()),
             GpuColumnData::F64 { validity, .. }
@@ -620,10 +621,7 @@ fn pre_evaluate_f64dict_subtrees(
                     ) => eval_bin(op, 1.0, *b).map(|_| Val::Dict {
                         col_idx: *col_idx,
                         op_count: op_count + 1,
-                        vals: vals
-                            .iter()
-                            .map(|&a| eval_bin(op, a, *b).unwrap())
-                            .collect(),
+                        vals: vals.iter().map(|&a| eval_bin(op, a, *b).unwrap()).collect(),
                     }),
                     (
                         Some(Val::Const(a)),
@@ -635,10 +633,7 @@ fn pre_evaluate_f64dict_subtrees(
                     ) => eval_bin(op, *a, 1.0).map(|_| Val::Dict {
                         col_idx: *col_idx,
                         op_count: op_count + 1,
-                        vals: vals
-                            .iter()
-                            .map(|&b| eval_bin(op, *a, b).unwrap())
-                            .collect(),
+                        vals: vals.iter().map(|&b| eval_bin(op, *a, b).unwrap()).collect(),
                     }),
                     (
                         Some(Val::Dict {
@@ -710,12 +705,10 @@ fn pre_evaluate_f64dict_subtrees(
                 then_val,
                 else_val,
                 ..
-            } => {
-                if !matches!(reg_vals.get(&dst.id()), Some(Val::Dict { .. })) {
-                    mark_if_dict(cond.id());
-                    mark_if_dict(then_val.id());
-                    mark_if_dict(else_val.id());
-                }
+            } if !matches!(reg_vals.get(&dst.id()), Some(Val::Dict { .. })) => {
+                mark_if_dict(cond.id());
+                mark_if_dict(then_val.id());
+                mark_if_dict(else_val.id());
             }
             _ => {}
         }
@@ -1209,12 +1202,12 @@ pub fn try_execute_resident(
             }
         }
     }
-    let pre_spec_exec = fp_rw_opt
-        .as_ref()
-        .map_or(pre_spec_rewritten, |rw| &rw.spec);
+    let pre_spec_exec = fp_rw_opt.as_ref().map_or(pre_spec_rewritten, |rw| &rw.spec);
     let exec_input_ptrs = fp_rw_opt
         .as_ref()
-        .map_or(resolved.input_ptrs.as_slice(), |rw| rw.input_ptrs.as_slice());
+        .map_or(resolved.input_ptrs.as_slice(), |rw| {
+            rw.input_ptrs.as_slice()
+        });
     let exec_input_encodings = fp_rw_opt
         .as_ref()
         .map_or(resolved.input_encodings.as_slice(), |rw| {

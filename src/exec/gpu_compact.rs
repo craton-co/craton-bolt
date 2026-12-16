@@ -1150,18 +1150,22 @@ pub fn download_columns(
     let mut out: Vec<arrow_array::ArrayRef> = Vec::with_capacity(staged.len());
     for p in staged {
         let arr: arrow_array::ArrayRef = match p {
-            Pinned::I32(b) => {
-                Arc::new(arrow_array::Int32Array::new(b.into_arrow_scalar_buffer(), None))
-            }
-            Pinned::I64(b) => {
-                Arc::new(arrow_array::Int64Array::new(b.into_arrow_scalar_buffer(), None))
-            }
-            Pinned::F32(b) => {
-                Arc::new(arrow_array::Float32Array::new(b.into_arrow_scalar_buffer(), None))
-            }
-            Pinned::F64(b) => {
-                Arc::new(arrow_array::Float64Array::new(b.into_arrow_scalar_buffer(), None))
-            }
+            Pinned::I32(b) => Arc::new(arrow_array::Int32Array::new(
+                b.into_arrow_scalar_buffer(),
+                None,
+            )),
+            Pinned::I64(b) => Arc::new(arrow_array::Int64Array::new(
+                b.into_arrow_scalar_buffer(),
+                None,
+            )),
+            Pinned::F32(b) => Arc::new(arrow_array::Float32Array::new(
+                b.into_arrow_scalar_buffer(),
+                None,
+            )),
+            Pinned::F64(b) => Arc::new(arrow_array::Float64Array::new(
+                b.into_arrow_scalar_buffer(),
+                None,
+            )),
             Pinned::Bool(b) => {
                 let bools: Vec<bool> = b.as_slice().iter().map(|&x| x != 0).collect();
                 Arc::new(arrow_array::BooleanArray::from(bools))
@@ -1184,9 +1188,10 @@ pub fn download_columns(
                     .collect();
                 Arc::new(a)
             }
-            Pinned::Date32(b) => {
-                Arc::new(arrow_array::Date32Array::new(b.into_arrow_scalar_buffer(), None))
-            }
+            Pinned::Date32(b) => Arc::new(arrow_array::Date32Array::new(
+                b.into_arrow_scalar_buffer(),
+                None,
+            )),
             Pinned::Timestamp { values, unit, tz } => {
                 crate::exec::groupby_common::timestamp_array_from_scalar_i64(
                     values.into_arrow_scalar_buffer(),
@@ -1328,6 +1333,7 @@ fn alloc_gathered(dtype: DataType, len: usize) -> BoltResult<GatheredCol> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::groupby_common::timestamp_array_from_i64;
     // `Array` is the trait that supplies `.as_any()`, `.len()`,
     // `.null_count()`, `.is_null()` on every concrete Arrow array. The
     // BoolNullable download tests below need it; importing here keeps the

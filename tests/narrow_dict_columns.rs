@@ -16,12 +16,8 @@ fn build_sales_batch(n_rows: usize, price_mod: usize) -> RecordBatch {
     let price: Vec<f64> = (0..n_rows)
         .map(|i| ((i % price_mod) + 100) as f64 / 100.0)
         .collect();
-    let tax: Vec<f64> = (0..n_rows)
-        .map(|i| ((i % 200) as f64) / 1000.0)
-        .collect();
-    let discount: Vec<f64> = (0..n_rows)
-        .map(|i| ((i % 150) as f64) / 100.0)
-        .collect();
+    let tax: Vec<f64> = (0..n_rows).map(|i| ((i % 200) as f64) / 1000.0).collect();
+    let discount: Vec<f64> = (0..n_rows).map(|i| ((i % 150) as f64) / 100.0).collect();
 
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("region_id", ArrowDataType::Int32, false),
@@ -46,12 +42,15 @@ fn build_sales_batch(n_rows: usize, price_mod: usize) -> RecordBatch {
 }
 
 #[test]
+#[ignore = "gpu: compressed columns require CUDA"]
 fn compressed_columns_q1_groupby_scalar_and_projection() {
     let n_rows = 20_000;
     let batch = build_sales_batch(n_rows, 500);
 
     let mut engine = Engine::new().expect("Engine::new");
-    engine.register_table("sales", batch.clone()).expect("register");
+    engine
+        .register_table("sales", batch.clone())
+        .expect("register");
 
     // 1. Q1 (`bolt_sales_bench/q1_article_region_net`) via both `sql` and `execute_sql`.
     let q1_sql = "SELECT region_id, SUM((price * (1.0 + tax)) - discount) AS net_total \
@@ -65,7 +64,11 @@ fn compressed_columns_q1_groupby_scalar_and_projection() {
     assert_eq!(r1_exec.num_rows(), 50);
 
     let r1_regions = r1.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-    let r1_nets = r1.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+    let r1_nets = r1
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
     let r1e_nets = r1_exec
         .column(1)
         .as_any()
@@ -82,21 +85,23 @@ fn compressed_columns_q1_groupby_scalar_and_projection() {
             expected[reg] += (p * (1.0 + t)) - d;
         }
     }
-    for reg in 0..50 {
+    for (reg, &exp) in expected.iter().enumerate() {
         assert_eq!(r1_regions.value(reg), reg as i32);
         assert!(
-            (r1_nets.value(reg) - expected[reg]).abs() < 1e-6,
-            "reg {reg}: got {}, expected {}",
+            (r1_nets.value(reg) - exp).abs() < 1e-6,
+            "reg {reg}: got {}, expected {exp}",
             r1_nets.value(reg),
-            expected[reg]
         );
-        assert!((r1e_nets.value(reg) - expected[reg]).abs() < 1e-6);
+        assert!((r1e_nets.value(reg) - exp).abs() < 1e-6);
     }
 
     // 2. Scalar aggregate (`U8` + `DictU8` + `DictU16`).
     let q_scalar =
         "SELECT SUM((price * (1.0 + tax)) - discount) AS total FROM sales WHERE region_id < 50";
-    let rs = engine.sql(q_scalar).expect("scalar sql").into_record_batch();
+    let rs = engine
+        .sql(q_scalar)
+        .expect("scalar sql")
+        .into_record_batch();
     let rs_val = rs
         .column(0)
         .as_any()
@@ -113,12 +118,18 @@ fn compressed_columns_q1_groupby_scalar_and_projection() {
     assert_eq!(rst.num_rows(), 10);
 
     // 4. Filtered projection over `I32Narrow` + `F64Dict`.
-    let q_proj =
-        "SELECT region_id, store_id, price, tax, discount FROM sales WHERE region_id = 7";
-    let rp = engine.sql(q_proj).expect("filtered projection").into_record_batch();
+    let q_proj = "SELECT region_id, store_id, price, tax, discount FROM sales WHERE region_id = 7";
+    let rp = engine
+        .sql(q_proj)
+        .expect("filtered projection")
+        .into_record_batch();
     assert_eq!(rp.num_rows(), n_rows / 100);
     let rp_reg = rp.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-    let rp_price = rp.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
+    let rp_price = rp
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
     for row in 0..rp.num_rows() {
         assert_eq!(rp_reg.value(row), 7);
         let orig_i = row * 100 + 7;
@@ -128,6 +139,7 @@ fn compressed_columns_q1_groupby_scalar_and_projection() {
 }
 
 #[test]
+#[ignore = "gpu: compressed columns require CUDA"]
 fn compressed_columns_fallback_and_incremental_append() {
     // 70_000 distinct prices -> exceeds MAX_DICT=65_536 -> raw `F64` fallback.
     let batch1 = build_sales_batch(70_000, 70_000);
@@ -148,7 +160,9 @@ fn compressed_columns_fallback_and_incremental_append() {
     assert!(v1 > 0.0);
 
     // Append batch2 -> incremental_rebuild must cleanly re-upload `I32Narrow`/`F64`.
-    engine.register_batch("sales", batch2).expect("register_batch");
+    engine
+        .register_batch("sales", batch2)
+        .expect("register_batch");
     let r2 = engine
         .sql("SELECT COUNT(*) FROM sales WHERE region_id = 0")
         .expect("after append")
@@ -163,9 +177,11 @@ fn compressed_columns_fallback_and_incremental_append() {
 
     // 300_000 rows exercises the `std::thread::scope` parallel `try_dict_encode_f64`
     // path (>= 262_144 rows), including late unseen values in the tail.
-    let mut big_prices: Vec<f64> = (0..300_000).map(|i| ((i % 300) + 1) as f64 * 0.25).collect();
+    let mut big_prices: Vec<f64> = (0..300_000)
+        .map(|i| ((i % 300) + 1) as f64 * 0.25)
+        .collect();
     big_prices[280_000] = 9999.125; // unseen in the first 65_536 sample -> sequential fallback
-    let big_region: Vec<i32> = (0..300_000).map(|i| (i % 60) as i32).collect();
+    let big_region: Vec<i32> = (0..300_000).map(|i| i % 60).collect();
     let big_schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("region_id", ArrowDataType::Int32, false),
         ArrowField::new("price", ArrowDataType::Float64, false),
@@ -178,7 +194,9 @@ fn compressed_columns_fallback_and_incremental_append() {
         ],
     )
     .unwrap();
-    engine.register_table("big_sales", big_batch).expect("register big_sales");
+    engine
+        .register_table("big_sales", big_batch)
+        .expect("register big_sales");
     let rb = engine
         .sql("SELECT SUM(price) FROM big_sales WHERE region_id < 50")
         .expect("big_sales sum")

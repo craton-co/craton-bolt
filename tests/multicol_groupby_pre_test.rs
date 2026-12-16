@@ -1583,7 +1583,9 @@ fn e2e_f64dict_pre_evaluate_and_fixed_point_sum_avg() {
     let keys: Vec<i32> = (0..n).map(|i| (i % 8) as i32).collect();
     let qty: Vec<i32> = (0..n).map(|i| ((i % 10) + 1) as i32).collect();
     let price: Vec<f64> = (0..n).map(|i| price_dict[i % price_dict.len()]).collect();
-    let disc: Vec<f64> = (0..n).map(|i| disc_dict[(i / 3) % disc_dict.len()]).collect();
+    let disc: Vec<f64> = (0..n)
+        .map(|i| disc_dict[(i / 3) % disc_dict.len()])
+        .collect();
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("k", ArrowDataType::Int32, false),
         ArrowField::new("qty", ArrowDataType::Int32, false),
@@ -1653,9 +1655,21 @@ fn e2e_f64dict_pre_evaluate_and_fixed_point_sum_avg() {
         *expected_avg_sum.entry(k).or_default() += price[i] * q;
         *expected_cnt.entry(k).or_default() += 1;
     }
-    let ks = grp_out.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
-    let sums = grp_out.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
-    let avgs = grp_out.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
+    let ks = grp_out
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let sums = grp_out
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let avgs = grp_out
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
     assert_eq!(grp_out.num_rows(), 8);
     for i in 0..grp_out.num_rows() {
         let k = ks.value(i);

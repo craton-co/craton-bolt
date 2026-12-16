@@ -930,7 +930,11 @@ fn emit_load(
         }
         ColumnEncoding::U8 | ColumnEncoding::U16 => {
             let width = if enc == ColumnEncoding::U8 { 1 } else { 2 };
-            let suffix = if enc == ColumnEncoding::U8 { "u8" } else { "u16" };
+            let suffix = if enc == ColumnEncoding::U8 {
+                "u8"
+            } else {
+                "u16"
+            };
             let off = b.alloc.alloc("rd");
             let addr = b.alloc.alloc("rd");
             emit_fmt!(b, "mul.wide.u32 {}, {}, {};", off, tid, width)?;
@@ -988,7 +992,12 @@ fn emit_load(
             if min_scaled >= i64::from(i32::MIN) && min_scaled + 65_535 <= i64::from(i32::MAX) {
                 if min_scaled != 0 {
                     let min_r = b.alloc.alloc("r");
-                    emit_fmt!(b, "mov.s32 {}, 0x{:08X};", min_r, (min_scaled as i32) as u32)?;
+                    emit_fmt!(
+                        b,
+                        "mov.s32 {}, 0x{:08X};",
+                        min_r,
+                        (min_scaled as i32) as u32
+                    )?;
                     emit_fmt!(b, "add.s32 {}, {}, {};", raw, raw, min_r)?;
                 }
                 emit_fmt!(b, "cvt.rn.f64.s32 {}, {};", f_raw, raw)?;
