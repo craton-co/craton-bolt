@@ -674,6 +674,13 @@ pub fn device_compute_capability(dev: CUdevice) -> BoltResult<(i32, i32)> {
     Ok((major, minor))
 }
 
+/// `CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE` (38) of the current device in bytes; `0` when unknown.
+pub(crate) fn l2_cache_bytes() -> usize {
+    current_device()
+        .and_then(|d| device_attribute(d, 38))
+        .map_or(0, |v| usize::try_from(v).unwrap_or(0))
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_PAGE_SIZE_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
