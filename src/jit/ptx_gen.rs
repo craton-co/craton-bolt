@@ -3838,6 +3838,12 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         None
     };
 
+    let slice_base = first_scalar_param_idx + if keys.len() == 2 { 4 } else { 2 };
+    let slice_lo = b.alloc.alloc("r");
+    let slice_hi = b.alloc.alloc("r");
+    emit_fmt!(b, "ld.param.u32 {}, [{}];", slice_lo, b.param_name(slice_base))?;
+    emit_fmt!(b, "ld.param.u32 {}, [{}];", slice_hi, b.param_name(slice_base + 1))?;
+
     let ctaid = b.alloc.alloc("r");
     let ntid = b.alloc.alloc("r");
     let tid_x = b.alloc.alloc("r");
@@ -4296,6 +4302,12 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                 }
             }
         } else {
+            let p_slice_lo = b.alloc.alloc("p");
+            let p_slice_hi = b.alloc.alloc("p");
+            emit_fmt!(b, "setp.lt.u32 {}, {}, {};", p_slice_lo, slot, slice_lo)?;
+            emit_fmt!(b, "setp.ge.u32 {}, {}, {};", p_slice_hi, slot, slice_hi)?;
+            emit_fmt!(b, "or.pred {}, {}, {};", p_slice_lo, p_slice_lo, p_slice_hi)?;
+            emit_fmt!(b, "@{} bra SLICE_SKIP{};", p_slice_lo, label_prefix)?;
             let empty_deps: Vec<Vec<usize>> = vec![Vec::new(); aggs.len()];
             let empty_vc: Vec<Option<String>> = vec![None; aggs.len()];
             emit_fused_slot_accumulators(
@@ -4313,6 +4325,7 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
                 "DONE",
                 label_prefix,
             )?;
+            b.emit_label(&format!("SLICE_SKIP{label_prefix}"))?;
         }
         Ok(())
     };
@@ -4732,18 +4745,21 @@ pub(crate) fn compile_direct_groupby_kernel_encoded(
         .map_err(write_err)?;
         writeln!(
             out,
-            "\t.param .u32 {}",
+            "\t.param .u32 {},",
             b.param_name(first_scalar_param_idx + 3)
         )
         .map_err(write_err)?;
     } else {
         writeln!(
             out,
-            "\t.param .u64 {}",
+            "\t.param .u64 {},",
             b.param_name(first_scalar_param_idx + 1)
         )
         .map_err(write_err)?;
     }
+    let slice_decl_base = first_scalar_param_idx + if keys.len() == 2 { 4 } else { 2 };
+    writeln!(out, "\t.param .u32 {},", b.param_name(slice_decl_base)).map_err(write_err)?;
+    writeln!(out, "\t.param .u32 {}", b.param_name(slice_decl_base + 1)).map_err(write_err)?;
     writeln!(out, ")").map_err(write_err)?;
     writeln!(out, "{{").map_err(write_err)?;
     out.push_str(&shmem_decls);

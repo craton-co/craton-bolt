@@ -2543,7 +2543,7 @@ fn try_execute_fused_resident_inner(
                 module_path!(),
                 DIRECT_GB_ENTRY,
                 &(
-                    "direct_gb_v11",
+                    "direct_gb_v12",
                     shmem_slots,
                     &dict_shmem_lens,
                     &shmem_i32_sum,
@@ -2604,6 +2604,19 @@ fn try_execute_fused_resident_inner(
                 params.push(&mut min1_u64 as *mut u64 as *mut c_void);
                 params.push(&mut span1_u32 as *mut u32 as *mut c_void);
             }
+            // Key-range slices: with many groups the accumulator table exceeds L2, so atomics
+            // go to DRAM. Each pass only touches `[lo, hi)` slots, trading extra streaming reads
+            // of the (cheap, coalesced) inputs for L2-resident atomics.
+            let table_bytes = r_slots * (fused_aggs.len() * 8 + if needs_count { 4 } else { 0 });
+            let n_slices = direct_gb_slices(
+                table_bytes,
+                n_rows,
+                r_slots,
+                crate::cuda::cuda_sys::l2_cache_bytes(),
+            );
+            let mut slice_args = [0u32, r_slots as u32];
+            params.push(&mut slice_args[0] as *mut u32 as *mut c_void);
+            params.push(&mut slice_args[1] as *mut u32 as *mut c_void);
 
             let gb_grid = if shmem_slots.is_some() {
                 grid_x.min(240)
@@ -2611,20 +2624,25 @@ fn try_execute_fused_resident_inner(
                 grid_x.min(4096)
             };
             cuda_sys::ensure_ctx_current()?;
-            unsafe {
-                cuda_sys::check(cuda_sys::cuLaunchKernel(
-                    gb_fn.raw(),
-                    gb_grid,
-                    1,
-                    1,
-                    FUSED_GROUPBY_BLOCK_SIZE,
-                    1,
-                    1,
-                    0,
-                    stream.raw(),
-                    params.as_mut_ptr(),
-                    ptr::null_mut(),
-                ))?;
+            let slice_step = r_slots.div_ceil(n_slices) as u32;
+            for s in 0..n_slices as u32 {
+                slice_args[0] = s * slice_step;
+                slice_args[1] = ((s + 1) * slice_step).min(r_slots as u32);
+                unsafe {
+                    cuda_sys::check(cuda_sys::cuLaunchKernel(
+                        gb_fn.raw(),
+                        gb_grid,
+                        1,
+                        1,
+                        FUSED_GROUPBY_BLOCK_SIZE,
+                        1,
+                        1,
+                        0,
+                        stream.raw(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ))?;
+                }
             }
             drop(params);
             drop(ptrs);
@@ -5001,6 +5019,16 @@ fn build_pre_output_index(pre_spec: &KernelSpec) -> BoltResult<HashMap<String, u
 ///
 /// Consumed by [`crate::exec::groupby`] and [`crate::exec::groupby_valid`] on
 /// their native-validity kernel paths.
+/// Number of key-range passes for the direct GROUP BY kernel: one when the accumulator table
+/// fits in L2 (or there are too few rows per slot to amortize re-streaming the inputs),
+/// otherwise enough passes that each slice is ~0.45 of L2 (measured best on RTX 2060).
+fn direct_gb_slices(table_bytes: usize, n_rows: usize, r_slots: usize, l2_bytes: usize) -> usize {
+    if l2_bytes == 0 || table_bytes <= l2_bytes || r_slots < 65_536 || n_rows < 4 * r_slots {
+        return 1;
+    }
+    table_bytes.div_ceil((l2_bytes * 9 / 20).max(1)).min(8)
+}
+
 pub(crate) fn pack_validity_bits(bytes: &[u8]) -> Vec<u32> {
     let n_words = packed_validity_word_count(bytes.len());
     let mut out: Vec<u32> = vec![0u32; n_words];
@@ -6637,6 +6665,20 @@ mod null_propagation_tests {
             .map(|i| if arr.is_null(i) { 0 } else { 1 })
             .collect();
         assert_eq!(bytes, vec![1, 0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn direct_gb_slices_targets_l2_resident_slices() {
+        const L2: usize = 3 << 20; // RTX 2060
+        // 500K groups x one 8-byte accumulator = 4 MB > L2 -> 3 slices at 10M+ rows.
+        assert_eq!(direct_gb_slices(500_000 * 8, 10_000_000, 500_000, L2), 3);
+        // table fits in L2, too few rows, few groups, or unknown L2 -> single pass.
+        assert_eq!(direct_gb_slices(1 << 20, 10_000_000, 100_000, L2), 1);
+        assert_eq!(direct_gb_slices(500_000 * 8, 1_000_000, 500_000, L2), 1);
+        assert_eq!(direct_gb_slices(500_000 * 8, 10_000_000, 500_000, 0), 1);
+        assert_eq!(direct_gb_slices(8 << 20, 100_000_000, 60_000, L2), 1);
+        // huge tables are capped.
+        assert_eq!(direct_gb_slices(1 << 30, 1 << 31, 1 << 20, L2), 8);
     }
 
     #[test]
