@@ -104,7 +104,7 @@ pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
 /// (currently < 1000) so it cannot collide with a legitimate `CUresult`.
 pub const CUDA_ERROR_STUB: CUresult = 100_000;
 
-#[cfg(not(feature = "cuda-stub"))]
+#[cfg(not(any(feature = "cuda-stub", feature = "hip")))]
 // On Windows the CUDA toolkit ships `cuda.lib` as a *static stub* (CUDA 12+):
 // it exports plain `cu*` symbols backed by `pfn_cu*` function pointers that
 // lazily `LoadLibrary("nvcuda.dll")` on first call — there are no `__imp_`
@@ -508,6 +508,11 @@ mod stubs {
 
 #[cfg(feature = "cuda-stub")]
 pub use stubs::*;
+
+// `hip` feature: the same entry points, served by the HIP runtime (AMD GPUs).
+// See `crate::cuda::hip_sys`.
+#[cfg(all(feature = "hip", not(feature = "cuda-stub")))]
+pub use super::hip_sys::shims::*;
 
 /// Convert a `CUresult` into a `BoltResult`, attaching the driver's message.
 ///

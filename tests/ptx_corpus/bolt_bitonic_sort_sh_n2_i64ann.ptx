@@ -1,0 +1,212 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.shared .align 8 .b8 sh_k0[16];
+.shared .align 4 .b8 sh_idx[8];
+.shared .align 4 .b8 sh_pad[4];
+
+.visible .entry bolt_bitonic_sort_sh_n2_i64ann(
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_0,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_1,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_2,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_3,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_4,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_5,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_6,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_7,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_8,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_9,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_10,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_11,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_12,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_13,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_14,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_15,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_16,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_17,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_18,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_19,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_20,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_21,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_22,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_23,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_24,
+	.param .u64 bolt_bitonic_sort_sh_n2_i64ann_param_25,
+	.param .u32 bolt_bitonic_sort_sh_n2_i64ann_param_26
+)
+{
+	.reg .pred %p<8>;
+	.reg .pred %p_in;
+	.reg .pred %p_skip;
+	.reg .pred %p_pgt;
+	.reg .pred %p_eq;
+	.reg .pred %p_gt;
+	.reg .pred %p_lt;
+	.reg .pred %p_bn;
+	.reg .pred %p_sn;
+	.reg .pred %p_pn;
+	.reg .pred %p_sn2;
+	.reg .pred %p_pn2;
+	.reg .pred %p_selfn;
+	.reg .pred %p_partn;
+	.reg .pred %p_self_pad;
+	.reg .pred %p_partner_pad;
+	.reg .pred %p_sp1;
+	.reg .pred %p_sp2;
+	.reg .pred %p_pp1;
+	.reg .pred %p_pp2;
+	.reg .b32 %r<40>;
+	.reg .b64 %rd<40>;
+	.reg .b32 %ki<24>;
+	.reg .b64 %kl<24>;
+	.reg .f32 %kf<24>;
+	.reg .f64 %kd<24>;
+	mov.u32 %r6, %tid.x;
+	mov.b32 %r3, %r6;
+	ld.param.u32 %r2, [bolt_bitonic_sort_sh_n2_i64ann_param_26];
+	setp.lt.s32 %p_in, %r3, %r2;
+	setp.lt.s32 %p_skip, %r3, 1;
+	mov.u64 %rd0, sh_pad;
+	mul.wide.u32 %rd1, %r3, 4;
+	add.s64 %rd2, %rd0, %rd1;
+	@%p_skip st.shared.u32 [%rd2], 0;
+	bar.sync 0;
+	ld.param.u64 %rd0, [bolt_bitonic_sort_sh_n2_i64ann_param_0];
+	cvta.to.global.u64 %rd0, %rd0;
+	mul.wide.u32 %rd1, %r3, 8;
+	add.s64 %rd2, %rd0, %rd1;
+	@%p_in ld.global.s64 %kl0, [%rd2];
+	mov.u64 %rd3, sh_k0;
+	add.s64 %rd4, %rd3, %rd1;
+	@%p_in st.shared.s64 [%rd4], %kl0;
+	ld.param.u64 %rd5, [bolt_bitonic_sort_sh_n2_i64ann_param_25];
+	cvta.to.global.u64 %rd5, %rd5;
+	shr.u32 %r10, %r3, 3;
+	and.b32 %r11, %r3, 7;
+	mul.wide.u32 %rd6, %r10, 1;
+	add.s64 %rd6, %rd5, %rd6;
+	ld.global.u8 %r12, [%rd6];
+	shr.u32 %r12, %r12, %r11;
+	and.b32 %r12, %r12, 1;
+	shr.u32 %r13, %r3, 5;
+	and.b32 %r14, %r3, 31;
+	mov.u64 %rd7, sh_pad;
+	mul.wide.u32 %rd8, %r13, 4;
+	add.s64 %rd8, %rd7, %rd8;
+	shl.b32 %r12, %r12, %r14;
+	atom.shared.or.b32 %r15, [%rd8], %r12;
+	mov.u64 %rd9, sh_idx;
+	mul.wide.u32 %rd10, %r3, 4;
+	add.s64 %rd11, %rd9, %rd10;
+	@%p_in st.shared.u32 [%rd11], %r3;
+	bar.sync 0;
+	xor.b32 %r7, %r3, 1;
+	setp.ge.u32 %p1, %r3, %r7;
+	setp.ge.u32 %p0, %r3, %r2;
+	or.pred %p_skip, %p0, %p1;
+	setp.ge.u32 %p_pgt, %r7, %r2;
+	or.pred %p_skip, %p_skip, %p_pgt;
+	shr.u32 %r8, %r3, 1;
+	and.b32 %r8, %r8, 1;
+	setp.eq.s32 %p2, %r8, 0;
+	mov.b32 %r10, 0;
+	@%p_skip bra SH_S1_T1_AFTER;
+// ---- stage3 shmem: padded-row pre-routing ----
+	mov.u64 %rd33, sh_idx;
+	mul.wide.u32 %rd34, %r3, 4;
+	add.s64 %rd34, %rd33, %rd34;
+	ld.shared.u32 %r25, [%rd34];
+	mul.wide.u32 %rd35, %r7, 4;
+	add.s64 %rd35, %rd33, %rd35;
+	ld.shared.u32 %r26, [%rd35];
+	mov.u64 %rd36, sh_pad;
+	shr.u32 %r27, %r25, 5;
+	and.b32 %r28, %r25, 31;
+	mul.wide.u32 %rd37, %r27, 4;
+	add.s64 %rd37, %rd36, %rd37;
+	ld.shared.u32 %r29, [%rd37];
+	shr.u32 %r29, %r29, %r28;
+	and.b32 %r29, %r29, 1;
+	shr.u32 %r30, %r26, 5;
+	and.b32 %r31, %r26, 31;
+	mul.wide.u32 %rd38, %r30, 4;
+	add.s64 %rd38, %rd36, %rd38;
+	ld.shared.u32 %r32, [%rd38];
+	shr.u32 %r32, %r32, %r31;
+	and.b32 %r32, %r32, 1;
+	setp.ne.s32 %p_sp1, %r29, 0;
+	setp.eq.s32 %p_sp2, %r32, 0;
+	and.pred %p_self_pad, %p_sp1, %p_sp2;
+	@%p_self_pad selp.b32 %r33, 1, 0, %p2;
+	@%p_self_pad mov.b32 %r10, %r33;
+	@%p_self_pad bra SH_S1_T1_DECIDED;
+	setp.ne.s32 %p_pp1, %r32, 0;
+	setp.eq.s32 %p_pp2, %r29, 0;
+	and.pred %p_partner_pad, %p_pp1, %p_pp2;
+	@%p_partner_pad selp.b32 %r34, 0, 1, %p2;
+	@%p_partner_pad mov.b32 %r10, %r34;
+	@%p_partner_pad bra SH_S1_T1_DECIDED;
+	mov.u64 %rd18, sh_k0;
+	mul.wide.u32 %rd19, %r3, 8;
+	add.s64 %rd19, %rd18, %rd19;
+	ld.shared.s64 %kl0, [%rd19];
+	mul.wide.u32 %rd20, %r7, 8;
+	add.s64 %rd20, %rd18, %rd20;
+	ld.shared.s64 %kl1, [%rd20];
+	setp.eq.s64 %p_eq, %kl0, %kl1;
+	@%p_eq bra SH_S1_T1_K0_NEXT;
+	setp.gt.s64 %p_gt, %kl0, %kl1;
+	setp.lt.s64 %p_lt, %kl0, %kl1;
+	selp.b32 %r29, 1, 0, %p_gt;
+	selp.b32 %r30, 1, 0, %p_lt;
+	selp.b32 %r10, %r29, %r30, %p2;
+	bra SH_S1_T1_DECIDED;
+SH_S1_T1_K0_NEXT:
+// ---- EXEC-H1 shmem: stability tiebreak on original row index ----
+	mov.u64 %rd28, sh_idx;
+	mul.wide.u32 %rd29, %r3, 4;
+	add.s64 %rd29, %rd28, %rd29;
+	ld.shared.u32 %r35, [%rd29];
+	mul.wide.u32 %rd30, %r7, 4;
+	add.s64 %rd30, %rd28, %rd30;
+	ld.shared.u32 %r36, [%rd30];
+	setp.gt.u32 %p_gt, %r35, %r36;
+	setp.lt.u32 %p_lt, %r35, %r36;
+	selp.b32 %r29, 1, 0, %p_gt;
+	selp.b32 %r30, 1, 0, %p_lt;
+	selp.b32 %r10, %r29, %r30, %p2;
+	bra SH_S1_T1_DECIDED;
+SH_S1_T1_DECIDED:
+	setp.ne.s32 %p3, %r10, 0;
+	@!%p3 bra SH_S1_T1_AFTER;
+	mov.u64 %rd25, sh_k0;
+	mul.wide.u32 %rd26, %r3, 8;
+	add.s64 %rd26, %rd25, %rd26;
+	mul.wide.u32 %rd27, %r7, 8;
+	add.s64 %rd27, %rd25, %rd27;
+	ld.shared.s64 %kl0, [%rd26];
+	ld.shared.s64 %kl1, [%rd27];
+	st.shared.s64 [%rd26], %kl1;
+	st.shared.s64 [%rd27], %kl0;
+	mov.u64 %rd9, sh_idx;
+	mul.wide.u32 %rd10, %r3, 4;
+	add.s64 %rd11, %rd9, %rd10;
+	mul.wide.u32 %rd12, %r7, 4;
+	add.s64 %rd13, %rd9, %rd12;
+	ld.shared.u32 %r13, [%rd11];
+	ld.shared.u32 %r14, [%rd13];
+	st.shared.u32 [%rd11], %r14;
+	st.shared.u32 [%rd13], %r13;
+SH_S1_T1_AFTER:
+	bar.sync 0;
+	ld.param.u64 %rd20, [bolt_bitonic_sort_sh_n2_i64ann_param_24];
+	cvta.to.global.u64 %rd20, %rd20;
+	mul.wide.u32 %rd21, %r3, 4;
+	add.s64 %rd22, %rd20, %rd21;
+	mov.u64 %rd23, sh_idx;
+	add.s64 %rd24, %rd23, %rd21;
+	@%p_in ld.shared.u32 %r15, [%rd24];
+	@%p_in st.global.u32 [%rd22], %r15;
+	ret;
+}

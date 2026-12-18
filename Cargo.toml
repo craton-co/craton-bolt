@@ -77,6 +77,12 @@ getrandom = "0.3"
 # surface and routes remaining unsupported calls through raw FFI on the same
 # cudarc-owned primary context.
 cudarc = { version = "0.13", optional = true, default-features = false, features = ["driver", "cuda-12060"] }
+# `libloading` opens the AMD ROCm runtime (`libamdhip64`, `libhiprtc`) for the
+# `hip` backend, and NVRTC for the `nvrtc-oracle` translator check, at first
+# use. Neither library is needed to *build*: no headers, no link step, so the
+# AMD backend compiles on any host and fails with a clean error at runtime when
+# ROCm is absent. Already in the graph via cudarc's own dynamic loading.
+libloading = { version = "0.8", optional = true }
 
 # --- Optional subsystem deps (off by default) -------------------------------
 # Arrow Flight SQL server frontend (feature `flight`, src/flight/). tonic/prost
@@ -151,6 +157,19 @@ reference-benches = ["dep:duckdb", "dep:polars"]
 # context were freed against the other at teardown. See
 # `CudaContext::new` in `src/cuda/cuda_sys.rs`.
 cudarc = ["dep:cudarc"]
+# AMD GPU backend (ROCm / HIP). Mutually exclusive with `cudarc` and
+# `cuda-stub`: build with `--no-default-features --features hip,storage`.
+# The CUDA Driver API surface in `cuda_sys` is served by `hip_sys` shims over a
+# lazily-loaded `libamdhip64`; every PTX module is translated to HIP C++
+# (`jit::ptx_hip`) and compiled for the device's gfx target by hiprtc. Needs a
+# ROCm 6.x/7.x runtime at run time only. See docs/AMD_GPU.md.
+hip = ["dep:libloading"]
+# Hardware oracle for the PTX -> HIP C++ translator on NVIDIA machines: with
+# `BOLT_KERNEL_DIALECT=hip-cpp`, every PTX module is translated to C++ and
+# compiled by NVRTC instead of being handed to ptxas directly, so the whole
+# GPU test suite exercises the AMD code path's kernel text on CUDA hardware.
+# Use with the default `cudarc` backend.
+nvrtc-oracle = ["dep:libloading"]
 # `pool-sharded` (Stage-3 escape hatch): swaps the `DeviceMemPool::buckets`
 # field from a `DashMap<usize, Mutex<BucketEntry>>` to a fixed-size
 # `[Mutex<HashMap<usize, BucketEntry>>; 32]` array keyed by

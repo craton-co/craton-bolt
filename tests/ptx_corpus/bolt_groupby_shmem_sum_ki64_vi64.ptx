@@ -1,0 +1,170 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.shared .align 8 .b8 block_acc_buf[8192];
+.shared .align 1 .b8 block_set_buf[1024];
+
+.visible .entry bolt_groupby_shmem_sum_ki64_vi64(
+	.param .u64 bolt_groupby_shmem_sum_ki64_vi64_param_0,
+	.param .u64 bolt_groupby_shmem_sum_ki64_vi64_param_1,
+	.param .u64 bolt_groupby_shmem_sum_ki64_vi64_param_2,
+	.param .u32 bolt_groupby_shmem_sum_ki64_vi64_param_3,
+	.param .u32 bolt_groupby_shmem_sum_ki64_vi64_param_4
+)
+{
+	.reg .pred  %p<16>;
+	.reg .b32   %r<32>;
+	.reg .b64   %rd<32>;
+	.reg .f64   %fd<8>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.s32 %r3, %r0, %r1, %r2;
+	mov.u32 %r4, %nctaid.x;
+	mul.lo.s32 %r5, %r4, %r1;
+	ld.param.u32 %r6, [bolt_groupby_shmem_sum_ki64_vi64_param_3];
+	mov.u64 %rd0, block_acc_buf;
+	mov.u64 %rd1, block_set_buf;
+	ld.param.u64 %rd2, [bolt_groupby_shmem_sum_ki64_vi64_param_0];
+	cvta.to.global.u64 %rd2, %rd2;
+	ld.param.u64 %rd3, [bolt_groupby_shmem_sum_ki64_vi64_param_1];
+	cvta.to.global.u64 %rd3, %rd3;
+	ld.param.u64 %rd4, [bolt_groupby_shmem_sum_ki64_vi64_param_2];
+	cvta.to.global.u64 %rd4, %rd4;
+
+	mov.u32 %r10, %r2;
+ZERO_TOP:
+	setp.ge.u32 %p0, %r10, 1024;
+	@%p0 bra ZERO_DONE;
+	mul.wide.u32 %rd10, %r10, 8;
+	add.s64 %rd11, %rd0, %rd10;
+	st.shared.u64 [%rd11], 0;
+	cvt.u64.u32 %rd12, %r10;
+	add.s64 %rd13, %rd1, %rd12;
+	st.shared.u8 [%rd13], 0;
+	add.u32 %r10, %r10, 256;
+	bra ZERO_TOP;
+ZERO_DONE:
+	bar.sync 0;
+
+	mov.u32 %r14, -1;
+	mov.u64 %rd8, 0;
+LOOP_TOP:
+	setp.ge.u32 %p1, %r3, %r6;
+	@%p1 bra LOOP_DONE;
+	mul.wide.u32 %rd14, %r3, 8;
+	add.s64 %rd15, %rd2, %rd14;
+	ld.global.u64 %rd6, [%rd15];
+	min.u64 %rd6, %rd6, 4294967295;
+	cvt.u32.u64 %r12, %rd6;
+	mul.wide.u32 %rd16, %r3, 8;
+	add.s64 %rd17, %rd3, %rd16;
+	ld.global.s64 %rd7, [%rd17];
+	setp.ge.u32 %p2, %r12, 1024;
+	@%p2 bra OVERFLOW;
+	setp.eq.s32 %p6, %r12, %r14;
+	@%p6 bra RUN_ADD;
+	setp.lt.s32 %p7, %r14, 0;
+	@%p7 bra RUN_START;
+	mul.wide.s32 %rd18, %r14, 8;
+	add.s64 %rd19, %rd0, %rd18;
+	atom.shared.add.u64 %rd9, [%rd19], %rd8;
+	cvt.s64.s32 %rd20, %r14;
+	add.s64 %rd21, %rd1, %rd20;
+	mov.u32 %r13, 1;
+	st.shared.u8 [%rd21], %r13;
+RUN_START:
+	mov.u32 %r14, %r12;
+	mov.u64 %rd8, %rd7;
+	bra LOOP_NEXT;
+RUN_ADD:
+	add.s64 %rd8, %rd8, %rd7;
+	bra LOOP_NEXT;
+OVERFLOW:
+	setp.lt.s32 %p5, %r12, 0;
+	@%p5 bra OVERFLOW_SKIP;
+	mul.wide.u32 %rd22, %r12, 8;
+	add.s64 %rd23, %rd4, %rd22;
+	atom.global.add.u64 %rd9, [%rd23], %rd7;
+OVERFLOW_SKIP:
+LOOP_NEXT:
+	add.u32 %r3, %r3, %r5;
+	bra LOOP_TOP;
+LOOP_DONE:
+	shfl.sync.idx.b32 %r15, %r14, 0, 31, -1;
+	setp.eq.s32 %p8, %r14, %r15;
+	vote.sync.all.pred %p9, %p8, -1;
+	setp.ge.s32 %p10, %r15, 0;
+	and.pred %p9, %p9, %p10;
+	@!%p9 bra FINAL_PER_LANE;
+	mov.b64 {%r16, %r17}, %rd8;
+	shfl.sync.down.b32 %r18, %r16, 16, 31, -1;
+	shfl.sync.down.b32 %r19, %r17, 16, 31, -1;
+	mov.b64 %rd9, {%r18, %r19};
+	add.s64 %rd8, %rd8, %rd9;
+	mov.b64 {%r16, %r17}, %rd8;
+	shfl.sync.down.b32 %r18, %r16, 8, 31, -1;
+	shfl.sync.down.b32 %r19, %r17, 8, 31, -1;
+	mov.b64 %rd9, {%r18, %r19};
+	add.s64 %rd8, %rd8, %rd9;
+	mov.b64 {%r16, %r17}, %rd8;
+	shfl.sync.down.b32 %r18, %r16, 4, 31, -1;
+	shfl.sync.down.b32 %r19, %r17, 4, 31, -1;
+	mov.b64 %rd9, {%r18, %r19};
+	add.s64 %rd8, %rd8, %rd9;
+	mov.b64 {%r16, %r17}, %rd8;
+	shfl.sync.down.b32 %r18, %r16, 2, 31, -1;
+	shfl.sync.down.b32 %r19, %r17, 2, 31, -1;
+	mov.b64 %rd9, {%r18, %r19};
+	add.s64 %rd8, %rd8, %rd9;
+	mov.b64 {%r16, %r17}, %rd8;
+	shfl.sync.down.b32 %r18, %r16, 1, 31, -1;
+	shfl.sync.down.b32 %r19, %r17, 1, 31, -1;
+	mov.b64 %rd9, {%r18, %r19};
+	add.s64 %rd8, %rd8, %rd9;
+	mov.u32 %r16, %laneid;
+	setp.ne.u32 %p11, %r16, 0;
+	@%p11 bra FINAL_FLUSH_DONE;
+	mul.wide.s32 %rd18, %r14, 8;
+	add.s64 %rd19, %rd0, %rd18;
+	atom.shared.add.u64 %rd9, [%rd19], %rd8;
+	cvt.s64.s32 %rd20, %r14;
+	add.s64 %rd21, %rd1, %rd20;
+	mov.u32 %r13, 1;
+	st.shared.u8 [%rd21], %r13;
+	bra FINAL_FLUSH_DONE;
+FINAL_PER_LANE:
+	setp.lt.s32 %p7, %r14, 0;
+	@%p7 bra FINAL_FLUSH_DONE;
+	mul.wide.s32 %rd18, %r14, 8;
+	add.s64 %rd19, %rd0, %rd18;
+	atom.shared.add.u64 %rd9, [%rd19], %rd8;
+	cvt.s64.s32 %rd20, %r14;
+	add.s64 %rd21, %rd1, %rd20;
+	mov.u32 %r13, 1;
+	st.shared.u8 [%rd21], %r13;
+FINAL_FLUSH_DONE:
+	bar.sync 0;
+
+	mov.u32 %r20, %r2;
+MERGE_TOP:
+	setp.ge.u32 %p3, %r20, 1024;
+	@%p3 bra MERGE_DONE;
+	cvt.u64.u32 %rd24, %r20;
+	add.s64 %rd25, %rd1, %rd24;
+	ld.shared.u8 %r21, [%rd25];
+	setp.eq.s32 %p4, %r21, 0;
+	@%p4 bra MERGE_NEXT;
+	mul.wide.u32 %rd26, %r20, 8;
+	add.s64 %rd27, %rd0, %rd26;
+	ld.shared.u64 %rd9, [%rd27];
+	add.s64 %rd28, %rd4, %rd26;
+	atom.global.add.u64 %rd5, [%rd28], %rd9;
+MERGE_NEXT:
+	add.u32 %r20, %r20, 256;
+	bra MERGE_TOP;
+MERGE_DONE:
+	ret;
+}

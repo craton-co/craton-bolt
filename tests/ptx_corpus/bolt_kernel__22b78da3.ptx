@@ -1,0 +1,55 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.visible .entry bolt_kernel(
+	.param .u64 .ptr .global .align 16 bolt_kernel_param_0,
+	.param .u64 .ptr .global .align 16 bolt_kernel_param_1,
+	.param .u64 .ptr .global .align 16 bolt_kernel_param_2,
+	.param .u32 bolt_kernel_param_3_n_rows
+)
+{
+	.reg .pred %p<7>;
+	.reg .b32 %r<12>;
+	.reg .b64 %rl<2>;
+	.reg .b64 %rd<9>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.s32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [bolt_kernel_param_3_n_rows];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE;
+	ld.param.u64 %rd0, [bolt_kernel_param_0];
+	cvta.to.global.u64 %rd0, %rd0;
+	ld.param.u64 %rd1, [bolt_kernel_param_1];
+	cvta.to.global.u64 %rd1, %rd1;
+	ld.param.u64 %rd2, [bolt_kernel_param_2];
+	cvta.to.global.u64 %rd2, %rd2;
+	mul.wide.u32 %rd3, %r3, 4;
+	add.s64 %rd4, %rd0, %rd3;
+	ld.global.nc.s32 %r5, [%rd4];
+	mul.wide.u32 %rd5, %r3, 4;
+	add.s64 %rd6, %rd1, %rd5;
+	ld.global.nc.s32 %r6, [%rd6];
+	setp.eq.s32 %p1, %r6, 0;
+	selp.s32 %r8, 1, %r6, %p1;
+	setp.eq.s32 %p2, %r5, -2147483648;
+	setp.eq.s32 %p3, %r6, -1;
+	and.pred %p4, %p2, %p3;
+	selp.s32 %r9, 1, %r8, %p4;
+	div.s32 %r10, %r5, %r9;
+	selp.s32 %r10, %r5, %r10, %p4;
+	selp.s32 %r7, 0, %r10, %p1;
+	mov.s64 %rl0, 0x0000000000000000;
+	cvt.s64.s32 %rl1, %r7;
+	setp.gt.s64 %p5, %rl1, %rl0;
+	selp.s32 %r11, 1, 0, %p5;
+	setp.eq.s32 %p6, %r11, 0;
+	@%p6 bra DONE;
+	mul.wide.u32 %rd7, %r3, 4;
+	add.s64 %rd8, %rd2, %rd7;
+	st.global.s32 [%rd8], %r5;
+DONE:
+	ret;
+}

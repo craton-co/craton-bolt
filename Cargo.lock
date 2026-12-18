@@ -926,6 +926,7 @@ dependencies = [
  "hmac",
  "insta",
  "libc",
+ "libloading",
  "log",
  "once_cell",
  "parking_lot",

@@ -1,0 +1,69 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.visible .entry bolt_f64_to_i128(
+	.param .u64 .ptr .global .align 16 bolt_f64_to_i128_param_0,
+	.param .u64 .ptr .global .align 16 bolt_f64_to_i128_param_1,
+	.param .u32 bolt_f64_to_i128_param_2_n_rows
+)
+{
+	.reg .pred %p<3>;
+	.reg .b32 %r<6>;
+	.reg .b64 %rl<2>;
+	.reg .f64 %fd<10>;
+	.reg .b64 %rd<7>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.s32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [bolt_f64_to_i128_param_2_n_rows];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE;
+	ld.param.u64 %rd0, [bolt_f64_to_i128_param_0];
+	cvta.to.global.u64 %rd0, %rd0;
+	ld.param.u64 %rd1, [bolt_f64_to_i128_param_1];
+	cvta.to.global.u64 %rd1, %rd1;
+	mul.wide.u32 %rd2, %r3, 8;
+	add.s64 %rd3, %rd0, %rd2;
+	ld.global.nc.f64 %fd0, [%rd3];
+	setp.lt.f64 %p1, %fd0, 0d0000000000000000;
+	selp.b32 %r5, 1, 0, %p1;
+	abs.f64 %fd1, %fd0;
+	mov.f64 %fd4, 0d47E0000000000000;
+	setp.ge.f64 %p2, %fd1, %fd4;
+	@!%p2 bra F2I_NOSAT_rl0;
+	setp.ne.s32 %p1, %r5, 0;
+	@%p1 bra F2I_SATNEG_rl0;
+	mov.u64 %rl0, 0xFFFFFFFFFFFFFFFF;
+	mov.u64 %rl1, 0x7FFFFFFFFFFFFFFF;
+	bra F2I_DONE_rl0;
+F2I_SATNEG_rl0:
+	mov.u64 %rl0, 0x0000000000000000;
+	mov.u64 %rl1, 0x8000000000000000;
+	bra F2I_DONE_rl0;
+F2I_NOSAT_rl0:
+	mov.f64 %fd3, 0d3FE0000000000000;
+	add.f64 %fd1, %fd1, %fd3;
+	cvt.rzi.f64.f64 %fd2, %fd1;
+	mov.f64 %fd6, 0d3BF0000000000000;
+	mov.f64 %fd5, 0d43F0000000000000;
+	mul.f64 %fd7, %fd2, %fd6;
+	cvt.rzi.f64.f64 %fd7, %fd7;
+	mul.f64 %fd9, %fd7, %fd5;
+	sub.f64 %fd8, %fd2, %fd9;
+	cvt.rzi.u64.f64 %rl1, %fd7;
+	cvt.rzi.u64.f64 %rl0, %fd8;
+	setp.ne.s32 %p1, %r5, 0;
+	@!%p1 bra F2I_DONE_rl0;
+	sub.cc.u64 %rl0, 0, %rl0;
+	subc.u64 %rl1, 0, %rl1;
+F2I_DONE_rl0:
+	mul.wide.u32 %rd4, %r3, 16;
+	add.s64 %rd5, %rd1, %rd4;
+	add.s64 %rd6, %rd5, 8;
+	st.global.u64 [%rd5], %rl0;
+	st.global.u64 [%rd6], %rl1;
+DONE:
+	ret;
+}

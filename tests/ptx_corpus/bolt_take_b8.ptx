@@ -1,0 +1,321 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.visible .entry bolt_take_b8(.param .u64 p_src, .param .u64 p_idx, .param .u64 p_dst, .param .u32 p_n)
+{
+	.reg .pred %p<2>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<10>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_src];
+	ld.param.u64 %rd1, [p_idx];
+	ld.param.u64 %rd2, [p_dst];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd2, %rd2;
+	mul.wide.u32 %rd3, %r3, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	ld.global.u32 %r5, [%rd4];
+	mov.u32 %r6, 0;
+	setp.eq.u32 %p1, %r5, 0xFFFFFFFF;
+	@%p1 bra LSTORE;
+	mul.wide.u32 %rd5, %r5, 1;
+	add.u64 %rd6, %rd0, %rd5;
+	ld.global.u8 %r6, [%rd6];
+LSTORE:
+	mul.wide.u32 %rd7, %r3, 1;
+	add.u64 %rd8, %rd2, %rd7;
+	st.global.u8 [%rd8], %r6;
+	ret;
+}
+
+.visible .entry bolt_take_b32(.param .u64 p_src, .param .u64 p_idx, .param .u64 p_dst, .param .u32 p_n)
+{
+	.reg .pred %p<2>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<10>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_src];
+	ld.param.u64 %rd1, [p_idx];
+	ld.param.u64 %rd2, [p_dst];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd2, %rd2;
+	mul.wide.u32 %rd3, %r3, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	ld.global.u32 %r5, [%rd4];
+	mov.u32 %r6, 0;
+	setp.eq.u32 %p1, %r5, 0xFFFFFFFF;
+	@%p1 bra LSTORE;
+	mul.wide.u32 %rd5, %r5, 4;
+	add.u64 %rd6, %rd0, %rd5;
+	ld.global.b32 %r6, [%rd6];
+LSTORE:
+	mul.wide.u32 %rd7, %r3, 4;
+	add.u64 %rd8, %rd2, %rd7;
+	st.global.b32 [%rd8], %r6;
+	ret;
+}
+
+.visible .entry bolt_take_b64(.param .u64 p_src, .param .u64 p_idx, .param .u64 p_dst, .param .u32 p_n)
+{
+	.reg .pred %p<2>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<10>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_src];
+	ld.param.u64 %rd1, [p_idx];
+	ld.param.u64 %rd2, [p_dst];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd2, %rd2;
+	mul.wide.u32 %rd3, %r3, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	ld.global.u32 %r5, [%rd4];
+	mov.u64 %rd9, 0;
+	setp.eq.u32 %p1, %r5, 0xFFFFFFFF;
+	@%p1 bra LSTORE;
+	mul.wide.u32 %rd5, %r5, 8;
+	add.u64 %rd6, %rd0, %rd5;
+	ld.global.b64 %rd9, [%rd6];
+LSTORE:
+	mul.wide.u32 %rd7, %r3, 8;
+	add.u64 %rd8, %rd2, %rd7;
+	st.global.b64 [%rd8], %rd9;
+	ret;
+}
+
+.visible .entry bolt_clear_at_u8(.param .u64 p_idx, .param .u64 p_mask, .param .u32 p_n)
+{
+	.reg .pred %p<2>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<6>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_idx];
+	ld.param.u64 %rd1, [p_mask];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	mul.wide.u32 %rd2, %r3, 4;
+	add.u64 %rd3, %rd0, %rd2;
+	ld.global.u32 %r5, [%rd3];
+	cvt.u64.u32 %rd4, %r5;
+	add.u64 %rd5, %rd1, %rd4;
+	mov.u32 %r6, 0;
+	st.global.u8 [%rd5], %r6;
+	ret;
+}
+
+.visible .entry bolt_idx_valid_u8(.param .u64 p_idx, .param .u64 p_dst, .param .u32 p_n)
+{
+	.reg .pred %p<2>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<6>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_idx];
+	ld.param.u64 %rd1, [p_dst];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	mul.wide.u32 %rd2, %r3, 4;
+	add.u64 %rd3, %rd0, %rd2;
+	ld.global.u32 %r5, [%rd3];
+	setp.ne.u32 %p1, %r5, 0xFFFFFFFF;
+	selp.u32 %r6, 1, 0, %p1;
+	cvt.u64.u32 %rd4, %r3;
+	add.u64 %rd5, %rd1, %rd4;
+	st.global.u8 [%rd5], %r6;
+	ret;
+}
+
+.visible .entry bolt_widen_i32_i64(.param .u64 p_src, .param .u64 p_dst, .param .u32 p_n)
+{
+	.reg .pred %p<2>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<8>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_src];
+	ld.param.u64 %rd1, [p_dst];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	mul.wide.u32 %rd2, %r3, 4;
+	add.u64 %rd3, %rd0, %rd2;
+	ld.global.s32 %r5, [%rd3];
+	cvt.s64.s32 %rd4, %r5;
+	mul.wide.u32 %rd5, %r3, 8;
+	add.u64 %rd6, %rd1, %rd5;
+	st.global.s64 [%rd6], %rd4;
+	ret;
+}
+
+.visible .entry bolt_any_eq_i64(.param .u64 p_src, .param .u32 p_n, .param .s64 p_v, .param .u64 p_flag)
+{
+	.reg .pred %p<3>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<8>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_src];
+	cvta.to.global.u64 %rd0, %rd0;
+	mul.wide.u32 %rd1, %r3, 8;
+	add.u64 %rd2, %rd0, %rd1;
+	ld.global.s64 %rd3, [%rd2];
+	ld.param.s64 %rd4, [p_v];
+	setp.ne.s64 %p1, %rd3, %rd4;
+	@%p1 ret;
+	ld.param.u64 %rd5, [p_flag];
+	cvta.to.global.u64 %rd5, %rd5;
+	mov.u32 %r5, 1;
+	st.global.u32 [%rd5], %r5;
+	ret;
+}
+
+.visible .entry bolt_iota_u32(.param .u64 p_dst, .param .u32 p_n)
+{
+	.reg .pred %p<2>;
+	.reg .b32 %r<6>;
+	.reg .b64 %rd<4>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_dst];
+	cvta.to.global.u64 %rd0, %rd0;
+	mul.wide.u32 %rd1, %r3, 4;
+	add.u64 %rd2, %rd0, %rd1;
+	st.global.u32 [%rd2], %r3;
+	ret;
+}
+
+.visible .entry bolt_and_valid_u8(.param .u64 p_dst, .param .u64 p_src, .param .u32 p_n)
+{
+	.reg .pred %p<3>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<6>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_dst];
+	ld.param.u64 %rd1, [p_src];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	cvt.u64.u32 %rd2, %r3;
+	add.u64 %rd3, %rd0, %rd2;
+	add.u64 %rd4, %rd1, %rd2;
+	ld.global.u8 %r5, [%rd4];
+	setp.ne.u32 %p1, %r5, 0;
+	@%p1 ret;
+	mov.u32 %r6, 0;
+	st.global.u8 [%rd3], %r6;
+	ret;
+}
+
+.visible .entry bolt_eq_and_i64(.param .u64 p_a, .param .u64 p_b, .param .u64 p_mask, .param .u32 p_n)
+{
+	.reg .pred %p<3>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<12>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_a];
+	ld.param.u64 %rd1, [p_b];
+	ld.param.u64 %rd2, [p_mask];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd2, %rd2;
+	mul.wide.u32 %rd3, %r3, 8;
+	add.u64 %rd4, %rd0, %rd3;
+	add.u64 %rd5, %rd1, %rd3;
+	ld.global.s64 %rd6, [%rd4];
+	ld.global.s64 %rd7, [%rd5];
+	setp.eq.s64 %p1, %rd6, %rd7;
+	@%p1 ret;
+	cvt.u64.u32 %rd8, %r3;
+	add.u64 %rd9, %rd2, %rd8;
+	mov.u32 %r5, 0;
+	st.global.u8 [%rd9], %r5;
+	ret;
+}
+
+.visible .entry bolt_mix_i64(.param .u64 p_acc, .param .u64 p_k, .param .u32 p_n)
+{
+	.reg .pred %p<3>;
+	.reg .b32 %r<6>;
+	.reg .b64 %rd<10>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.u32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [p_n];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 ret;
+	ld.param.u64 %rd0, [p_acc];
+	ld.param.u64 %rd1, [p_k];
+	cvta.to.global.u64 %rd0, %rd0;
+	cvta.to.global.u64 %rd1, %rd1;
+	mul.wide.u32 %rd2, %r3, 8;
+	add.u64 %rd3, %rd0, %rd2;
+	add.u64 %rd4, %rd1, %rd2;
+	ld.global.u64 %rd5, [%rd3];
+	ld.global.u64 %rd6, [%rd4];
+	mov.b64 %rd7, 0x9E3779B97F4A7C15;
+	mul.lo.u64 %rd5, %rd5, %rd7;
+	add.u64 %rd5, %rd5, %rd6;
+	mov.b64 %rd8, 0x8000000000000000;
+	setp.eq.u64 %p1, %rd5, %rd8;
+	@%p1 add.u64 %rd5, %rd5, 1;
+	st.global.u64 [%rd3], %rd5;
+	ret;
+}

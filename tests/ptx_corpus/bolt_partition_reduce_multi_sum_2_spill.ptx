@@ -1,0 +1,176 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.shared .align 4 .b8 block_keys_buf_sp[4096];
+.shared .align 8 .b8 block_vals0_buf_sp[8192];
+.shared .align 8 .b8 block_vals1_buf_sp[8192];
+.shared .align 4 .b8 block_set_buf_sp[4096];
+
+.visible .entry bolt_partition_reduce_multi_sum_2_spill(
+	.param .u64 bolt_partition_reduce_multi_sum_2_spill_param_0,
+	.param .u64 bolt_partition_reduce_multi_sum_2_spill_param_1,
+	.param .u64 bolt_partition_reduce_multi_sum_2_spill_param_2,
+	.param .u64 bolt_partition_reduce_multi_sum_2_spill_param_3,
+	.param .u64 bolt_partition_reduce_multi_sum_2_spill_param_4,
+	.param .u64 bolt_partition_reduce_multi_sum_2_spill_param_5,
+	.param .u64 bolt_partition_reduce_multi_sum_2_spill_param_6,
+	.param .u64 bolt_partition_reduce_multi_sum_2_spill_param_7,
+	.param .u64 bolt_partition_reduce_multi_sum_2_spill_param_8
+)
+{
+	.reg .pred  %p<24>;
+	.reg .b32   %r<96>;
+	.reg .b64   %rd<128>;
+	.reg .f64   %fd<32>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mov.u64 %rd0, block_keys_buf_sp;
+	mov.u64 %rd1, block_vals0_buf_sp;
+	mov.u64 %rd2, block_vals1_buf_sp;
+	mov.u64 %rd3, block_set_buf_sp;
+	ld.param.u64 %rd4, [bolt_partition_reduce_multi_sum_2_spill_param_0];
+	cvta.to.global.u64 %rd4, %rd4;
+	ld.param.u64 %rd5, [bolt_partition_reduce_multi_sum_2_spill_param_1];
+	cvta.to.global.u64 %rd5, %rd5;
+	ld.param.u64 %rd6, [bolt_partition_reduce_multi_sum_2_spill_param_2];
+	cvta.to.global.u64 %rd6, %rd6;
+	ld.param.u64 %rd7, [bolt_partition_reduce_multi_sum_2_spill_param_3];
+	cvta.to.global.u64 %rd7, %rd7;
+	ld.param.u64 %rd8, [bolt_partition_reduce_multi_sum_2_spill_param_4];
+	cvta.to.global.u64 %rd8, %rd8;
+	ld.param.u64 %rd9, [bolt_partition_reduce_multi_sum_2_spill_param_5];
+	cvta.to.global.u64 %rd9, %rd9;
+	ld.param.u64 %rd10, [bolt_partition_reduce_multi_sum_2_spill_param_6];
+	cvta.to.global.u64 %rd10, %rd10;
+	ld.param.u64 %rd11, [bolt_partition_reduce_multi_sum_2_spill_param_7];
+	cvta.to.global.u64 %rd11, %rd11;
+	ld.param.u64 %rd12, [bolt_partition_reduce_multi_sum_2_spill_param_8];
+	cvta.to.global.u64 %rd12, %rd12;
+
+	mul.wide.u32 %rd80, %r0, 4;
+	add.s64 %rd81, %rd7, %rd80;
+	ld.global.u32 %r10, [%rd81];
+	add.s64 %rd82, %rd81, 4;
+	ld.global.u32 %r11, [%rd82];
+
+	mov.u32 %r20, %r2;
+ZERO_TOP:
+	setp.ge.u32 %p0, %r20, 1024;
+	@%p0 bra ZERO_DONE;
+	mul.wide.u32 %rd83, %r20, 4;
+	add.s64 %rd84, %rd0, %rd83;
+	st.shared.u32 [%rd84], 0;
+	mul.wide.u32 %rd85, %r20, 8;
+	add.s64 %rd86, %rd1, %rd85;
+	st.shared.u64 [%rd86], 0;
+	add.s64 %rd86, %rd2, %rd85;
+	st.shared.u64 [%rd86], 0;
+	add.s64 %rd87, %rd3, %rd83;
+	st.shared.u32 [%rd87], 0;
+	add.u32 %r20, %r20, 256;
+	bra ZERO_TOP;
+ZERO_DONE:
+	bar.sync 0;
+
+	add.u32 %r30, %r10, %r2;
+LOOP_TOP:
+	setp.ge.u32 %p1, %r30, %r11;
+	@%p1 bra LOOP_DONE;
+	mul.wide.u32 %rd88, %r30, 4;
+	add.s64 %rd89, %rd4, %rd88;
+	ld.global.s32 %r31, [%rd89];
+	mul.wide.u32 %rd90, %r30, 8;
+	add.s64 %rd91, %rd5, %rd90;
+	ld.global.f64 %fd0, [%rd91];
+	add.s64 %rd91, %rd6, %rd90;
+	ld.global.f64 %fd1, [%rd91];
+	and.b32 %r32, %r31, 0x3FF;
+	mov.u32 %r33, 0;
+PROBE_TOP:
+	add.u32 %r33, %r33, 1;
+	setp.gt.u32 %p2, %r33, 1024;
+	@%p2 bra SPILL_BUMP;
+	mul.wide.u32 %rd92, %r32, 4;
+	add.s64 %rd93, %rd3, %rd92;
+	add.s64 %rd94, %rd0, %rd92;
+	mul.wide.u32 %rd95, %r32, 8;
+	atom.shared.cas.b32 %r34, [%rd93], 0, 1;
+	setp.eq.s32 %p3, %r34, 0;
+	@%p3 st.shared.u32 [%rd94], %r31;
+	membar.cta;
+	@%p3 st.shared.u32 [%rd93], 2;
+	@%p3 bra CLAIM;
+PUBLISH_WAIT:
+	ld.volatile.shared.u32 %r36, [%rd93];
+	setp.eq.u32 %p7, %r36, 2;
+	@%p7 bra PUBLISH_DONE;
+	mov.u32 %r36, 32;
+	nanosleep.u32 %r36;
+	bra PUBLISH_WAIT;
+PUBLISH_DONE:
+	membar.cta;
+	ld.shared.s32 %r35, [%rd94];
+	setp.eq.s32 %p4, %r35, %r31;
+	@%p4 bra MATCH;
+	add.u32 %r32, %r32, 1;
+	and.b32 %r32, %r32, 0x3FF;
+	bra PROBE_TOP;
+CLAIM:
+	add.s64 %rd96, %rd1, %rd95;
+	atom.shared.add.f64 %fd16, [%rd96], %fd0;
+	add.s64 %rd96, %rd2, %rd95;
+	atom.shared.add.f64 %fd17, [%rd96], %fd1;
+	bra LOOP_NEXT;
+MATCH:
+	add.s64 %rd96, %rd1, %rd95;
+	atom.shared.add.f64 %fd24, [%rd96], %fd0;
+	add.s64 %rd96, %rd2, %rd95;
+	atom.shared.add.f64 %fd25, [%rd96], %fd1;
+	bra LOOP_NEXT;
+SPILL_BUMP:
+	setp.eq.u64 %p5, %rd12, 0;
+	@%p5 bra LOOP_NEXT;
+	atom.global.add.u32 %r36, [%rd12], 1;
+LOOP_NEXT:
+	add.u32 %r30, %r30, %r1;
+	bra LOOP_TOP;
+LOOP_DONE:
+	bar.sync 0;
+
+	mul.lo.u32 %r40, %r0, 1024;
+	mov.u32 %r41, %r2;
+EXPORT_TOP:
+	setp.ge.u32 %p6, %r41, 1024;
+	@%p6 bra EXPORT_DONE;
+	add.u32 %r42, %r40, %r41;
+	mul.wide.u32 %rd97, %r41, 4;
+	add.s64 %rd98, %rd0, %rd97;
+	ld.shared.s32 %r43, [%rd98];
+	mul.wide.u32 %rd99, %r41, 8;
+	add.s64 %rd100, %rd1, %rd99;
+	ld.shared.f64 %fd0, [%rd100];
+	add.s64 %rd100, %rd2, %rd99;
+	ld.shared.f64 %fd1, [%rd100];
+	add.s64 %rd101, %rd3, %rd97;
+	ld.shared.u32 %r44, [%rd101];
+	setp.ne.s32 %p7, %r44, 0;
+	selp.u32 %r45, 1, 0, %p7;
+	mul.wide.u32 %rd102, %r42, 4;
+	add.s64 %rd103, %rd8, %rd102;
+	st.global.s32 [%rd103], %r43;
+	mul.wide.u32 %rd104, %r42, 8;
+	add.s64 %rd105, %rd9, %rd104;
+	st.global.f64 [%rd105], %fd0;
+	add.s64 %rd105, %rd10, %rd104;
+	st.global.f64 [%rd105], %fd1;
+	cvt.u64.u32 %rd106, %r42;
+	add.s64 %rd107, %rd11, %rd106;
+	st.global.u8 [%rd107], %r45;
+	add.u32 %r41, %r41, 256;
+	bra EXPORT_TOP;
+EXPORT_DONE:
+	ret;
+}

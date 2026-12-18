@@ -1,0 +1,187 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.shared .align 8 .b8 block_keys_buf_sp[8192];
+.shared .align 8 .b8 block_vals_buf_sp[8192];
+.shared .align 4 .b8 block_set_buf_sp[4096];
+
+.visible .entry bolt_partition_reduce_min_f64_keyi64_spill(
+	.param .u64 bolt_partition_reduce_min_f64_keyi64_spill_param_0,
+	.param .u64 bolt_partition_reduce_min_f64_keyi64_spill_param_1,
+	.param .u64 bolt_partition_reduce_min_f64_keyi64_spill_param_2,
+	.param .u64 bolt_partition_reduce_min_f64_keyi64_spill_param_3,
+	.param .u64 bolt_partition_reduce_min_f64_keyi64_spill_param_4,
+	.param .u64 bolt_partition_reduce_min_f64_keyi64_spill_param_5,
+	.param .u64 bolt_partition_reduce_min_f64_keyi64_spill_param_6
+)
+{
+	.reg .pred  %p<16>;
+	.reg .b32   %r<64>;
+	.reg .b64   %rd<96>;
+	.reg .f32   %f<16>;
+	.reg .f64   %fd<16>;
+	.reg .u32   %nstime;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mov.u64 %rd0, block_keys_buf_sp;
+	mov.u64 %rd1, block_vals_buf_sp;
+	mov.u64 %rd2, block_set_buf_sp;
+	ld.param.u64 %rd3, [bolt_partition_reduce_min_f64_keyi64_spill_param_0];
+	cvta.to.global.u64 %rd3, %rd3;
+	ld.param.u64 %rd4, [bolt_partition_reduce_min_f64_keyi64_spill_param_1];
+	cvta.to.global.u64 %rd4, %rd4;
+	ld.param.u64 %rd5, [bolt_partition_reduce_min_f64_keyi64_spill_param_2];
+	cvta.to.global.u64 %rd5, %rd5;
+	ld.param.u64 %rd6, [bolt_partition_reduce_min_f64_keyi64_spill_param_3];
+	cvta.to.global.u64 %rd6, %rd6;
+	ld.param.u64 %rd7, [bolt_partition_reduce_min_f64_keyi64_spill_param_4];
+	cvta.to.global.u64 %rd7, %rd7;
+	ld.param.u64 %rd8, [bolt_partition_reduce_min_f64_keyi64_spill_param_5];
+	cvta.to.global.u64 %rd8, %rd8;
+	ld.param.u64 %rd9, [bolt_partition_reduce_min_f64_keyi64_spill_param_6];
+	cvta.to.global.u64 %rd9, %rd9;
+
+	mul.wide.u32 %rd10, %r0, 4;
+	add.s64 %rd11, %rd5, %rd10;
+	ld.global.u32 %r10, [%rd11];
+	add.s64 %rd12, %rd11, 4;
+	ld.global.u32 %r11, [%rd12];
+
+	mov.u32 %r20, %r2;
+ZERO_TOP:
+	setp.ge.u32 %p0, %r20, 1024;
+	@%p0 bra ZERO_DONE;
+	mul.wide.u32 %rd20, %r20, 8;
+	add.s64 %rd21, %rd0, %rd20;
+	st.shared.u64 [%rd21], 0;
+	mul.wide.u32 %rd22, %r20, 8;
+	add.s64 %rd23, %rd1, %rd22;
+	st.shared.u64 [%rd23], 0x7FF0000000000000;
+	mul.wide.u32 %rd25, %r20, 4;
+	add.s64 %rd24, %rd2, %rd25;
+	st.shared.u32 [%rd24], 0;
+	add.u32 %r20, %r20, 256;
+	bra ZERO_TOP;
+ZERO_DONE:
+	bar.sync 0;
+
+	add.u32 %r30, %r10, %r2;
+LOOP_TOP:
+	setp.ge.u32 %p1, %r30, %r11;
+	@%p1 bra LOOP_DONE;
+	mul.wide.u32 %rd30, %r30, 8;
+	add.s64 %rd31, %rd3, %rd30;
+	ld.global.s64 %rd60, [%rd31];
+	mul.wide.u32 %rd32, %r30, 8;
+	add.s64 %rd33, %rd4, %rd32;
+	ld.global.f64 %fd0, [%rd33];
+	cvt.u32.u64 %r31, %rd60;
+	and.b32 %r32, %r31, 0x3FF;
+	mov.u32 %r33, 0;
+PROBE_TOP:
+	add.u32 %r33, %r33, 1;
+	setp.gt.u32 %p2, %r33, 1024;
+	@%p2 bra SPILL_BUMP;
+	mul.wide.u32 %rd34, %r32, 4;
+	add.s64 %rd35, %rd2, %rd34;
+	mul.wide.u32 %rd39, %r32, 8;
+	add.s64 %rd36, %rd0, %rd39;
+	mul.wide.u32 %rd37, %r32, 8;
+	add.s64 %rd38, %rd1, %rd37;
+	atom.shared.cas.b32 %r34, [%rd35], 0, 1;
+	setp.eq.s32 %p3, %r34, 0;
+	@%p3 st.shared.u64 [%rd36], %rd60;
+	membar.cta;
+	@%p3 st.shared.u32 [%rd35], 2;
+	@%p3 bra CLAIM;
+PUBLISH_WAIT:
+	ld.volatile.shared.u32 %r36, [%rd35];
+	setp.eq.u32 %p7, %r36, 2;
+	@%p7 bra PUBLISH_DONE;
+	mov.u32 %r36, 32;
+	nanosleep.u32 %r36;
+	bra PUBLISH_WAIT;
+PUBLISH_DONE:
+	membar.cta;
+	ld.shared.s64 %rd61, [%rd36];
+	setp.eq.s64 %p4, %rd61, %rd60;
+	@%p4 bra MATCH;
+	add.u32 %r32, %r32, 1;
+	and.b32 %r32, %r32, 0x3FF;
+	bra PROBE_TOP;
+CLAIM:
+CLAIM_CAS_LOAD:
+	ld.shared.b64 %rd40, [%rd38];
+	mov.b64 %fd4, %rd40;
+	mov.b64 %rd42, %fd0;
+	setp.lt.f64 %p7, %fd0, %fd4;
+	selp.b64 %rd41, %rd42, %rd40, %p7;
+	setp.eq.b64 %p8, %rd41, %rd40;
+	@%p8 bra CLAIM_CAS_DONE;
+	atom.shared.cas.b64 %rd43, [%rd38], %rd40, %rd41;
+	setp.eq.b64 %p9, %rd43, %rd40;
+	@!%p9 mov.u32 %nstime, 32;
+	@!%p9 nanosleep.u32 %nstime;
+	@!%p9 bra CLAIM_CAS_LOAD;
+CLAIM_CAS_DONE:
+	bra LOOP_NEXT;
+MATCH:
+MATCH_CAS_LOAD:
+	ld.shared.b64 %rd40, [%rd38];
+	mov.b64 %fd4, %rd40;
+	mov.b64 %rd42, %fd0;
+	setp.lt.f64 %p7, %fd0, %fd4;
+	selp.b64 %rd41, %rd42, %rd40, %p7;
+	setp.eq.b64 %p8, %rd41, %rd40;
+	@%p8 bra MATCH_CAS_DONE;
+	atom.shared.cas.b64 %rd43, [%rd38], %rd40, %rd41;
+	setp.eq.b64 %p9, %rd43, %rd40;
+	@!%p9 mov.u32 %nstime, 32;
+	@!%p9 nanosleep.u32 %nstime;
+	@!%p9 bra MATCH_CAS_LOAD;
+MATCH_CAS_DONE:
+	bra LOOP_NEXT;
+SPILL_BUMP:
+	setp.eq.u64 %p5, %rd9, 0;
+	@%p5 bra LOOP_NEXT;
+	atom.global.add.u32 %r36, [%rd9], 1;
+LOOP_NEXT:
+	add.u32 %r30, %r30, %r1;
+	bra LOOP_TOP;
+LOOP_DONE:
+	bar.sync 0;
+
+	mul.lo.u32 %r40, %r0, 1024;
+	mov.u32 %r41, %r2;
+EXPORT_TOP:
+	setp.ge.u32 %p6, %r41, 1024;
+	@%p6 bra EXPORT_DONE;
+	add.u32 %r42, %r40, %r41;
+	mul.wide.u32 %rd44, %r41, 8;
+	add.s64 %rd45, %rd0, %rd44;
+	ld.shared.s64 %rd62, [%rd45];
+	mul.wide.u32 %rd46, %r41, 8;
+	add.s64 %rd47, %rd1, %rd46;
+	ld.shared.f64 %fd8, [%rd47];
+	mul.wide.u32 %rd48, %r41, 4;
+	add.s64 %rd49, %rd2, %rd48;
+	ld.shared.u32 %r49, [%rd49];
+	setp.ne.s32 %p7, %r49, 0;
+	selp.u32 %r50, 1, 0, %p7;
+	mul.wide.u32 %rd50, %r42, 8;
+	add.s64 %rd51, %rd6, %rd50;
+	st.global.s64 [%rd51], %rd62;
+	mul.wide.u32 %rd52, %r42, 8;
+	add.s64 %rd53, %rd7, %rd52;
+	st.global.f64 [%rd53], %fd8;
+	cvt.u64.u32 %rd54, %r42;
+	add.s64 %rd55, %rd8, %rd54;
+	st.global.u8 [%rd55], %r50;
+	add.u32 %r41, %r41, 256;
+	bra EXPORT_TOP;
+EXPORT_DONE:
+	ret;
+}

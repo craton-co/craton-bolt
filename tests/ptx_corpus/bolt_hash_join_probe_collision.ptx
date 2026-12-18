@@ -1,0 +1,114 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.visible .entry bolt_hash_join_probe_collision(
+	.param .u64 bolt_hash_join_probe_collision_param_0,
+	.param .u64 bolt_hash_join_probe_collision_param_1,
+	.param .u64 bolt_hash_join_probe_collision_param_2,
+	.param .u64 bolt_hash_join_probe_collision_param_3,
+	.param .u64 bolt_hash_join_probe_collision_param_4,
+	.param .u64 bolt_hash_join_probe_collision_param_5,
+	.param .u64 bolt_hash_join_probe_collision_param_6,
+	.param .u64 bolt_hash_join_probe_collision_param_7,
+	.param .u32 bolt_hash_join_probe_collision_param_8,
+	.param .u32 bolt_hash_join_probe_collision_param_9,
+	.param .u32 bolt_hash_join_probe_collision_param_10,
+	.param .u32 bolt_hash_join_probe_collision_param_11
+)
+{
+	.reg .pred  %p<16>;
+	.reg .b32   %r<48>;
+	.reg .b64   %rd<32>;
+	.reg .b64   %rl<16>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.s32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [bolt_hash_join_probe_collision_param_8];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE;
+	ld.param.u32 %r5, [bolt_hash_join_probe_collision_param_9];
+	sub.s32 %r6, %r5, 1;
+	mul.lo.u32 %r20, %r5, 2;
+	ld.param.u32 %r23, [bolt_hash_join_probe_collision_param_10];
+	ld.param.u32 %r24, [bolt_hash_join_probe_collision_param_11];
+	ld.param.u64 %rd0, [bolt_hash_join_probe_collision_param_0];
+	cvta.to.global.u64 %rd0, %rd0;
+	mul.wide.u32 %rd1, %r3, 8;
+	add.s64 %rd2, %rd0, %rd1;
+	ld.global.nc.s64 %rl0, [%rd2];
+	mov.s64 %rl1, -7046029254386353131;
+	mul.lo.s64 %rl2, %rl0, %rl1;
+	shr.u64 %rl3, %rl2, 32;
+	cvt.u32.u64 %r7, %rl3;
+	and.b32 %r8, %r7, %r6;
+	ld.param.u64 %rd3, [bolt_hash_join_probe_collision_param_1];
+	cvta.to.global.u64 %rd3, %rd3;
+	ld.param.u64 %rd14, [bolt_hash_join_probe_collision_param_2];
+	cvta.to.global.u64 %rd14, %rd14;
+	ld.param.u64 %rd15, [bolt_hash_join_probe_collision_param_3];
+	cvta.to.global.u64 %rd15, %rd15;
+	ld.param.u64 %rd16, [bolt_hash_join_probe_collision_param_4];
+	cvta.to.global.u64 %rd16, %rd16;
+	ld.param.u64 %rd17, [bolt_hash_join_probe_collision_param_5];
+	cvta.to.global.u64 %rd17, %rd17;
+	ld.param.u64 %rd18, [bolt_hash_join_probe_collision_param_6];
+	cvta.to.global.u64 %rd18, %rd18;
+	ld.param.u64 %rd19, [bolt_hash_join_probe_collision_param_7];
+	mov.s64 %rl4, -9223372036854775808;
+	mov.u32 %r21, 0;
+PROBE_LOOP:
+	add.u32 %r21, %r21, 1;
+	setp.gt.u32 %p3, %r21, %r20;
+	@%p3 bra DONE;
+	mul.wide.u32 %rd5, %r8, 8;
+	add.s64 %rd6, %rd3, %rd5;
+	ld.global.nc.s64 %rl5, [%rd6];
+	setp.eq.s64 %p1, %rl5, %rl4;
+	@%p1 bra DONE;
+	setp.eq.s64 %p2, %rl5, %rl0;
+	@%p2 bra WALK_CHAIN;
+	add.s32 %r8, %r8, 1;
+	and.b32 %r8, %r8, %r6;
+	bra PROBE_LOOP;
+WALK_CHAIN:
+	mul.wide.u32 %rd20, %r8, 4;
+	add.s64 %rd21, %rd14, %rd20;
+	ld.global.nc.u32 %r25, [%rd21];
+CHAIN_LOOP:
+	setp.ge.u32 %p4, %r25, %r24;
+	@%p4 bra DONE;
+	cvt.u64.u32 %rl8, %r23;
+	ld.acquire.gpu.u64 %rl9, [%rd18];
+	setp.ge.u64 %p7, %rl9, %rl8;
+	@%p7 bra DONE;
+	mov.u64 %rl10, 1;
+	atom.global.add.u64 %rl11, [%rd18], %rl10;
+	setp.ge.u64 %p5, %rl11, %rl8;
+	@%p5 bra ADVANCE;
+	cvt.u32.u64 %r27, %rl11;
+	mul.wide.u32 %rd22, %r27, 4;
+	add.s64 %rd23, %rd16, %rd22;
+	st.global.u32 [%rd23], %r3;
+	add.s64 %rd24, %rd17, %rd22;
+	st.global.u32 [%rd24], %r25;
+	setp.eq.u64 %p6, %rd19, 0;
+	@%p6 bra ADVANCE;
+	cvta.to.global.u64 %rd25, %rd19;
+	shr.u32 %r28, %r25, 5;
+	mul.wide.u32 %rd26, %r28, 4;
+	add.s64 %rd27, %rd25, %rd26;
+	and.b32 %r29, %r25, 31;
+	mov.u32 %r30, 1;
+	shl.b32 %r31, %r30, %r29;
+	atom.global.or.b32 %r32, [%rd27], %r31;
+ADVANCE:
+	mul.wide.u32 %rd28, %r25, 4;
+	add.s64 %rd29, %rd15, %rd28;
+	ld.global.nc.u32 %r25, [%rd29];
+	bra CHAIN_LOOP;
+DONE:
+	ret;
+}

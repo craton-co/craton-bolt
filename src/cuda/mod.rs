@@ -10,6 +10,8 @@ pub mod cudarc_backend;
 pub mod dictionary;
 pub mod dictionary_any;
 pub mod dictionary_i64;
+#[cfg(feature = "hip")]
+pub mod hip_sys;
 pub mod mem_pool;
 pub mod memory;
 pub(crate) mod pinned_pool;
