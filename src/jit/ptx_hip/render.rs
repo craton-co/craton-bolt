@@ -528,7 +528,9 @@ impl<'a> Ctx<'a> {
                     return self.err(i, "proxy fences are not supported");
                 }
                 Ok(if i.has("cta") {
-                    "__threadfence_block();".into()
+                    // also a wave barrier: keeps a lane's shared-memory publish ahead of its wave-mates'
+                    // spin loops, which AMD runs one divergent path after the other
+                    "__threadfence_block(); bolt_syncwarp();".into()
                 } else if i.has("sys") {
                     "__threadfence_system();".into()
                 } else {

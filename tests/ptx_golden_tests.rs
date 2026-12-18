@@ -687,7 +687,7 @@ fn golden_partition_reduce_fences_set_key_race() {
             .expect("missing claim branch");
     let window = &ptx[cas..window_end];
     let key_store = window
-        .find("st.shared.u32")
+        .find("st.volatile.shared.u32")
         .expect("missing winner key store before the claim branch");
     let membar = window
         .find("membar.cta")
