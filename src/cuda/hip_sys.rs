@@ -318,6 +318,97 @@ fn map_attribute(cu: CUdevice_attribute) -> Option<c_int> {
 /// The CUDA Driver API entry points, served by HIP. Signatures match the
 /// `extern "C"` block in `cuda_sys` exactly.
 #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+/// Caching allocator for large device buffers. `hipMalloc` of a few hundred MiB costs milliseconds
+/// (seen on gfx942: ~7 ms per 800 MiB temp, once per query), where CUDA's driver hides this behind
+/// its own suballocation. Freed buffers of 1 MiB or more are kept, by size class and device, and
+/// handed back to the next allocation of that class. `BOLT_HIP_POOL_MB` caps the cached bytes
+/// (default 24 GiB, `0` disables); a failed `hipMalloc` drops the cache and retries.
+mod pool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    const MIN_CACHED: usize = 1 << 20;
+
+    #[derive(Default)]
+    struct Pool {
+        /// (device, class size) -> cached pointers.
+        free: HashMap<(i32, usize), Vec<usize>>,
+        /// live pointer -> (device, class size), for pointers this pool handed out.
+        live: HashMap<usize, (i32, usize)>,
+        cached: usize,
+    }
+
+    static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
+
+    fn pool() -> std::sync::MutexGuard<'static, Pool> {
+        POOL.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cap() -> usize {
+        static CAP: OnceLock<usize> = OnceLock::new();
+        *CAP.get_or_init(|| {
+            let mb = std::env::var("BOLT_HIP_POOL_MB").ok().and_then(|v| v.parse::<usize>().ok());
+            mb.unwrap_or(24 * 1024) << 20
+        })
+    }
+
+    /// Round up to a size class: four classes per doubling (at most 25 % slack).
+    pub(super) fn class_of(n: usize) -> usize {
+        let p = n.next_power_of_two();
+        let step = (p / 8).max(MIN_CACHED / 8);
+        n.div_ceil(step) * step
+    }
+
+    pub(super) fn cached_bytes() -> usize {
+        pool().cached
+    }
+
+    /// A cached pointer for `n` bytes on `dev`, if there is one.
+    pub(super) fn take(dev: i32, n: usize) -> Option<usize> {
+        if n < MIN_CACHED || cap() == 0 {
+            return None;
+        }
+        let c = class_of(n);
+        let mut g = pool();
+        let ptr = g.free.get_mut(&(dev, c))?.pop()?;
+        g.cached -= c;
+        g.live.insert(ptr, (dev, c));
+        Some(ptr)
+    }
+
+    /// Record a fresh `hipMalloc` of `n` bytes (made at the class size) so its free is cached.
+    pub(super) fn adopt(dev: i32, ptr: usize, n: usize) {
+        pool().live.insert(ptr, (dev, class_of(n)));
+    }
+
+    /// True if `ptr` was kept for reuse; false means the caller must really free it.
+    pub(super) fn give_back(ptr: usize) -> bool {
+        if cap() == 0 {
+            return false;
+        }
+        let mut g = pool();
+        let Some((dev, c)) = g.live.remove(&ptr) else { return false };
+        if g.cached + c > cap() {
+            // over the cap: drop it for real, but remember nothing
+            return false;
+        }
+        g.cached += c;
+        g.free.entry((dev, c)).or_default().push(ptr);
+        true
+    }
+
+    /// Take every cached pointer out of the pool (the caller frees them).
+    pub(super) fn drain() -> Vec<usize> {
+        let mut g = pool();
+        g.cached = 0;
+        g.free.drain().flat_map(|(_, v)| v).collect()
+    }
+
+    pub(super) fn should_cache(n: usize) -> bool {
+        n >= MIN_CACHED && cap() != 0
+    }
+}
+
 pub mod shims {
     use super::*;
 
@@ -359,7 +450,9 @@ pub mod shims {
                 c.set(None);
             }
         });
-        call!(device_synchronize())
+        let rc = call!(device_synchronize());
+        free_cached();
+        rc
     }
     pub unsafe fn cuCtxSetCurrent(ctx: CUcontext) -> CUresult {
         if ctx.is_null() {
@@ -396,15 +489,47 @@ pub mod shims {
             }
         }
     }
-    pub unsafe fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult {
-        let mut p: *mut c_void = std::ptr::null_mut();
-        let rc = call!(malloc(&mut p, bytesize));
-        if rc == CUDA_SUCCESS {
-            *dptr = p as CUdeviceptr;
+    unsafe fn current_device() -> c_int {
+        let mut d: c_int = 0;
+        if call!(get_device(&mut d)) == CUDA_SUCCESS {
+            d
+        } else {
+            0
         }
+    }
+    unsafe fn free_cached() {
+        for p in pool::drain() {
+            let _ = call!(free(p as *mut c_void));
+        }
+    }
+    pub unsafe fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult {
+        let dev = current_device();
+        if let Some(p) = pool::take(dev, bytesize) {
+            *dptr = p as CUdeviceptr;
+            return CUDA_SUCCESS;
+        }
+        // Large buffers are allocated at their size class so a later, slightly different size can reuse them.
+        let n = if pool::should_cache(bytesize) { pool::class_of(bytesize) } else { bytesize };
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let mut rc = call!(malloc(&mut p, n));
+        if rc != CUDA_SUCCESS {
+            free_cached();
+            rc = call!(malloc(&mut p, bytesize));
+            if rc == CUDA_SUCCESS {
+                *dptr = p as CUdeviceptr;
+            }
+            return rc;
+        }
+        if pool::should_cache(bytesize) {
+            pool::adopt(dev, p as usize, bytesize);
+        }
+        *dptr = p as CUdeviceptr;
         rc
     }
     pub unsafe fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult {
+        if pool::give_back(dptr as usize) {
+            return CUDA_SUCCESS;
+        }
         call!(free(dptr as *mut c_void))
     }
     pub unsafe fn cuMemAllocHost_v2(pp: *mut *mut c_void, bytesize: usize) -> CUresult {
@@ -548,7 +673,12 @@ pub mod shims {
         ))
     }
     pub unsafe fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult {
-        call!(mem_get_info(free, total))
+        let rc = call!(mem_get_info(free, total));
+        if rc == CUDA_SUCCESS && !free.is_null() {
+            // cached buffers are reusable by the next allocation: report them as free
+            *free += pool::cached_bytes();
+        }
+        rc
     }
     pub unsafe fn cuStreamBeginCapture_v2(stream: CUstream, mode: c_uint) -> CUresult {
         // hipStreamCaptureMode mirrors CUstreamCaptureMode numerically.
@@ -908,6 +1038,27 @@ pub fn load_module_from_ptx(ptx: &str) -> BoltResult<CUmodule> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_size_classes_cover_the_request_with_bounded_slack() {
+        for n in [1usize << 20, (1 << 20) + 1, 800 << 20, (8 << 30) + 12345] {
+            let c = pool::class_of(n);
+            assert!(c >= n && c as f64 <= n as f64 * 1.26, "{n} -> {c}");
+        }
+        // sizes within one class share it
+        assert_eq!(pool::class_of(900 << 20), pool::class_of((900 << 20) + 4096));
+    }
+
+    #[test]
+    fn pool_keeps_only_pointers_it_handed_out() {
+        assert!(!pool::give_back(0xdead_beef)); // never adopted: the caller must really free it
+        pool::adopt(0, 0x1000, 4 << 20);
+        assert!(pool::give_back(0x1000));
+        assert_eq!(pool::take(0, 4 << 20), Some(0x1000));
+        assert_eq!(pool::take(0, 4 << 20), None);
+        assert!(pool::give_back(0x1000)); // a pointer handed out by take is live again
+        assert_eq!(pool::drain(), vec![0x1000]);
+    }
 
     #[test]
     fn gfx_scan_finds_target_id_anywhere_in_props() {
