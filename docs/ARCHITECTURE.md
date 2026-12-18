@@ -236,6 +236,7 @@ Generated from each file's `//!` summary line by `tests/doc_consistency_test.rs`
 | `src/cuda/dictionary.rs` | Host-side string dictionary paired with on-device i32 indices. |
 | `src/cuda/dictionary_any.rs` | Unified wrapper over the i32- and i64-indexed dictionary variants. |
 | `src/cuda/dictionary_i64.rs` | Host-side string dictionary paired with on-device **i64** indices. |
+| `src/cuda/hip_sys.rs` | AMD GPU backend (`--features hip`): the CUDA Driver API surface that [`super::cuda_sys`] exposes, served by the HIP runtime. |
 | `src/cuda/mem_pool.rs` | Process-wide device-memory pool / arena allocator. |
 | `src/cuda/memory.rs` | Capability-driven CUDA memory topology detection and zero-copy host ingestion. |
 | `src/cuda/mod.rs` | CUDA layer: raw driver bindings plus higher-level RAII wrappers. |
@@ -349,7 +350,9 @@ Generated from each file's `//!` summary line by `tests/doc_consistency_test.rs`
 | `src/jit/hash_join_kernel.rs` | PTX codegen for the GPU INNER-JOIN build + probe kernels. |
 | `src/jit/hash_kernels.rs` | PTX codegen for the single-pass open-addressing GPU hash-grouping kernels. |
 | `src/jit/jit_compiler.rs` | PTX → loaded CUDA module via the driver's in-process assembler. |
+| `src/jit/kernel_dialect.rs` | Which kernel source the driver-load step consumes. |
 | `src/jit/mod.rs` | PTX code generation and module loading: one emitter per kernel family, plus the in-process and disk PTX caches. |
+| `src/jit/nvrtc_oracle.rs` | NVRTC-backed oracle for the PTX → HIP C++ translator (`--features nvrtc-oracle`, `BOLT_KERNEL_DIALECT=hip-cpp`). |
 | `src/jit/partition_kernel.rs` | Hash-partition pass-1 kernel (Tier 2 of the GROUP BY perf plan). |
 | `src/jit/partition_kernel_i64.rs` | Hash-partition pass-1 kernel for **64-bit packed keys** (Tier 2 of the GROUP BY perf plan). |
 | `src/jit/partition_reduce_kernel.rs` | Per-partition shared-memory GROUP BY SUM kernel (Tier 2.1). |
@@ -366,6 +369,12 @@ Generated from each file's `//!` summary line by `tests/doc_consistency_test.rs`
 | `src/jit/prefix_scan.rs` | PTX codegen for GPU-side filter compaction (prefix scan + gather). |
 | `src/jit/prefix_scan_multipass.rs` | PTX codegen for the multi-pass prefix-scan compaction path. |
 | `src/jit/ptx_gen.rs` | PTX codegen: lower a `KernelSpec` into a complete PTX module string. |
+| `src/jit/ptx_hip/ir.rs` | Target-neutral kernel IR: a structured form of the PTX subset Bolt emits. |
+| `src/jit/ptx_hip/mod.rs` | PTX → HIP C++ translation: how Bolt's kernels run on AMD GPUs. |
+| `src/jit/ptx_hip/parse.rs` | Parser for the PTX subset Bolt's emitters produce. |
+| `src/jit/ptx_hip/prelude.rs` | Source preludes prepended to every translated module. |
+| `src/jit/ptx_hip/render.rs` | IR → C++ renderer (HIP for AMD; the same text, with a different prelude, compiles under NVRTC as the NVIDIA-hosted oracle). |
+| `src/jit/ptx_hip/tests.rs` | Translator tests: the committed PTX corpus and golden snapshots must translate for both dialects, and spot checks pin the PTX semantics each construct is rendered with. |
 | `src/jit/scan_kernel.rs` | PTX codegen for the predicate-only "scan" kernel used by filter compaction. |
 | `src/jit/scatter_kernel.rs` | Scatter kernel for Tier-2 hash-partitioned GROUP BY. |
 | `src/jit/scatter_kernel_i64.rs` | Scatter kernel for Tier-2 hash-partitioned GROUP BY — **i64-key sibling**. |

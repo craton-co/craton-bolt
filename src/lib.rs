@@ -42,6 +42,14 @@
 //! path in [`jit::valid_flag_kernels`] (specifically the
 //! `*_with_validity` companions).
 
+#[cfg(all(feature = "hip", feature = "cudarc"))]
+compile_error!(
+    "the `hip` (AMD) backend replaces the CUDA driver: build it with \
+     `--no-default-features --features hip,storage`, not alongside `cudarc`"
+);
+#[cfg(all(feature = "hip", feature = "nvrtc-oracle"))]
+compile_error!("`nvrtc-oracle` checks the HIP translator on NVIDIA builds; it cannot be combined with `hip`");
+
 pub mod cuda;
 pub mod exec;
 /// Arrow Flight SQL server frontend (optional, `--features flight`).

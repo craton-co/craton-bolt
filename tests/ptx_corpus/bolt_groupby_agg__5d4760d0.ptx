@@ -1,0 +1,100 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.visible .entry bolt_groupby_agg(
+	.param .u64 bolt_groupby_agg_param_0,
+	.param .u64 bolt_groupby_agg_param_1,
+	.param .u64 bolt_groupby_agg_param_2,
+	.param .u64 bolt_groupby_agg_param_3,
+	.param .u32 bolt_groupby_agg_param_4,
+	.param .u32 bolt_groupby_agg_param_5
+)
+{
+	.reg .pred  %p<9>;
+	.reg .b32   %r<24>;
+	.reg .b64   %rd<24>;
+	.reg .b64   %rl<16>;
+	.reg .u32   %nstime;
+	.reg .b64   %vrl<8>;
+	.reg .f64   %vfd<8>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.s32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [bolt_groupby_agg_param_4];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE;
+	ld.param.u32 %r5, [bolt_groupby_agg_param_5];
+	sub.s32 %r6, %r5, 1;
+	ld.param.u64 %rd0, [bolt_groupby_agg_param_0];
+	cvta.to.global.u64 %rd0, %rd0;
+	mul.wide.u32 %rd1, %r3, 8;
+	add.s64 %rd2, %rd0, %rd1;
+	ld.global.s64 %rl0, [%rd2];
+	mov.s64 %rl1, -7046029254386353131;
+	mul.lo.s64 %rl2, %rl0, %rl1;
+	shr.u64 %rl3, %rl2, 32;
+	cvt.u32.u64 %r7, %rl3;
+	and.b32 %r8, %r7, %r6;
+	ld.param.u64 %rd3, [bolt_groupby_agg_param_1];
+	cvta.to.global.u64 %rd3, %rd3;
+	mov.s64 %rl4, -9223372036854775808;
+	mul.lo.u32 %r9, %r5, 2;
+PROBE_LOOP:
+	mul.wide.u32 %rd4, %r8, 8;
+	add.s64 %rd5, %rd3, %rd4;
+	ld.global.s64 %rl5, [%rd5];
+	setp.eq.s64 %p1, %rl5, %rl0;
+	@%p1 bra FOUND;
+	setp.eq.s64 %p2, %rl5, %rl4;
+	@%p2 bra DONE;
+	setp.eq.u32 %p3, %r9, 0;
+	@%p3 bra DONE;
+	sub.u32 %r9, %r9, 1;
+	add.s32 %r8, %r8, 1;
+	and.b32 %r8, %r8, %r6;
+	mov.u32 %nstime, 32;
+	nanosleep.u32 %nstime;
+	bra PROBE_LOOP;
+FOUND:
+	ld.param.u64 %rd9, [bolt_groupby_agg_param_3];
+	cvta.to.global.u64 %rd9, %rd9;
+	mul.wide.u32 %rd10, %r8, 8;
+	add.s64 %rd11, %rd9, %rd10;
+	ld.param.u64 %rd6, [bolt_groupby_agg_param_2];
+	cvta.to.global.u64 %rd6, %rd6;
+	mul.wide.u32 %rd7, %r3, 8;
+	add.s64 %rd8, %rd6, %rd7;
+	ld.global.f64 %vfd0, [%rd8];
+	mov.f64 %vfd3, 0d0000000000000000;
+	setp.eq.f64 %p8, %vfd0, %vfd3;
+	selp.f64 %vfd0, %vfd3, %vfd0, %p8;
+CAS_LOOP:
+	ld.global.b64 %vrl0, [%rd11];
+	mov.b64 %vfd1, %vrl0;
+	mov.f64 %vfd3, 0d0000000000000000;
+	setp.eq.f64 %p8, %vfd1, %vfd3;
+	selp.f64 %vfd1, %vfd3, %vfd1, %p8;
+	testp.notanumber.f64 %p3, %vfd0;
+	testp.notanumber.f64 %p4, %vfd1;
+	not.pred %p5, %p3;
+	not.pred %p6, %p4;
+	setp.lt.f64 %p7, %vfd0, %vfd1;
+	and.pred %p7, %p7, %p5;
+	and.pred %p7, %p7, %p6;
+	and.pred %p4, %p4, %p5;
+	or.pred  %p3, %p7, %p4;
+	selp.f64 %vfd2, %vfd0, %vfd1, %p3;
+	mov.b64 %vrl1, %vfd2;
+	setp.eq.b64 %p4, %vrl1, %vrl0;
+	@%p4 bra DONE;
+	atom.global.cas.b64 %vrl2, [%rd11], %vrl0, %vrl1;
+	setp.eq.b64 %p5, %vrl2, %vrl0;
+	@!%p5 mov.u32 %nstime, 32;
+	@!%p5 nanosleep.u32 %nstime;
+	@!%p5 bra CAS_LOOP;
+DONE:
+	ret;
+}

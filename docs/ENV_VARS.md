@@ -49,6 +49,17 @@ PTX-cache directory, are not configuration knobs and are omitted.)
 | `BOLT_GPU_JOIN_STREAMING_INTERN` | off                  | `1`         | Streaming Utf8 intern for high-cardinality keys |
 | `BOLT_DEVICE_PIPELINE`           | on                   | `0`         | Turn off device-resident join pipelines         |
 | `BOLT_PTX_CACHE_DIR`             | unset (disabled)     | dir path    | Opt-in disk-backed PTX cache root               |
+| `BOLT_HIP_LIB`                   | search `ROCM_PATH`, `/opt/rocm` | file path | `hip` backend: path of `libamdhip64` |
+| `BOLT_HIPRTC_LIB`                | search `ROCM_PATH`, `/opt/rocm` | file path | `hip` backend: path of `libhiprtc` |
+| `BOLT_HIP_ARCH`                  | detected             | `gfx942` …  | `hip` backend: override the hiprtc `--offload-arch` target |
+| `BOLT_HIP_CACHE_DIR`             | `~/.cache/craton-bolt/hip` | dir / `off` | `hip` backend: compiled code-object cache |
+| `BOLT_HIPRTC_FLAGS`              | unset                | options     | `hip` backend: extra hiprtc compile options     |
+| `BOLT_HIP_SAFE_FP_ATOMICS`       | off                  | `1`         | `hip` backend: CAS-loop float atomics instead of hardware ones |
+| `BOLT_HIP_DUMP_DIR`              | unset                | dir path    | Write every PTX→C++ translated kernel source     |
+| `BOLT_KERNEL_DIALECT`            | `ptx`                | `hip-cpp`   | `nvrtc-oracle` builds: run kernels via the PTX→C++ translator + NVRTC |
+| `BOLT_NVRTC_LIB`                 | search `CUDA_PATH`   | file path   | `nvrtc-oracle` builds: path of the NVRTC library |
+| `BOLT_PTX_DUMP_DIR`              | unset                | dir path    | Write every PTX module that reaches the driver  |
+| `BOLT_PTX_CORPUS_DIR`            | unset                | dir path    | Unit tests: translate an external PTX corpus    |
 | `BOLT_GPU_SORT`                  | planner heuristic    | `1` / `0`   | Force a GPU attempt / force host for `ORDER BY` |
 | `BOLT_GPU_DISTINCT`              | on                   | `0`/`false`/`no` | Force the single-primitive-key `DISTINCT` dedup to its host mirror |
 | `BOLT_GPU_STRING`                | on                   | `0`/`false`/`no` | Force validated GPU string shapes to their host mirrors |
@@ -352,6 +363,93 @@ PTX-cache directory, are not configuration knobs and are omitted.)
   the `BOLT_GPU_SORT` gate convention.
 - **Source**: `src/exec/window.rs::try_execute_window_gpu` (env-var-name
   constant BOLT_GPU_WINDOW_ENV).
+
+## AMD GPU backend (`hip`) and the translator oracle
+
+These apply to `--features hip` builds (AMD GPUs through ROCm/HIP) and to
+`--features nvrtc-oracle` CUDA builds, which run Bolt's kernels through the
+same PTX → HIP C++ translator on NVIDIA hardware. See `docs/AMD_GPU.md`.
+
+### `BOLT_HIP_LIB`
+- **Default**: unset — `libamdhip64.so` (then `.so.7`, `.so.6`) is searched
+  on the loader path, under `$ROCM_PATH/lib`, `$HIP_PATH/lib` and
+  `/opt/rocm/lib`
+- **Type**: file path
+- **What**: The HIP runtime library the `hip` backend opens at first use.
+  Nothing is linked at build time; a machine without ROCm gets a clean
+  `HIP_ERROR_LIBRARY_MISSING` from engine construction.
+
+### `BOLT_HIPRTC_LIB`
+- **Default**: unset — `libhiprtc.so` searched like `BOLT_HIP_LIB`
+- **Type**: file path
+- **What**: The hiprtc runtime-compiler library used to build translated
+  kernels.
+
+### `BOLT_HIP_ARCH`
+- **Default**: detected from the device (`hipDeviceProp_t::gcnArchName`,
+  e.g. `gfx942:sramecc+:xnack-`)
+- **Type**: hiprtc target ID (`gfx90a`, `gfx942`, `gfx1100`, …)
+- **What**: Overrides the `--offload-arch` passed to hiprtc. Only needed if
+  detection fails on an unusual runtime.
+
+### `BOLT_HIP_CACHE_DIR`
+- **Default**: `$XDG_CACHE_HOME/craton-bolt/hip`, else `~/.cache/craton-bolt/hip`
+- **Type**: directory path, or `off` / `0` to disable
+- **What**: On-disk cache of hiprtc code objects, keyed by a stable hash of
+  the translated source, target, compile options and runtime versions. hiprtc
+  runs a full clang compile per module (tens to hundreds of milliseconds), so
+  the cache is what keeps a second process from recompiling every kernel.
+
+### `BOLT_HIPRTC_FLAGS`
+- **Default**: unset
+- **Type**: whitespace-separated hiprtc options
+- **What**: Appended to the default options (`-O3 -std=c++17
+  -ffp-contract=off -fno-strict-aliasing -munsafe-fp-atomics`). Part of the
+  code-object cache key.
+
+### `BOLT_HIP_SAFE_FP_ATOMICS`
+- **Default**: off (hardware float atomics)
+- **Type**: `1` to enable
+- **What**: Drops `-munsafe-fp-atomics`, so float `atomicAdd`/min/max compile
+  to compare-and-swap loops. Bolt's device buffers are `hipMalloc`'d
+  (coarse-grained), where the hardware instructions are exact apart from
+  denormal flushing on some CDNA parts; set this to rule them out when
+  bisecting a float-aggregate difference.
+
+### `BOLT_HIP_DUMP_DIR`
+- **Default**: unset
+- **Type**: directory path
+- **What**: Writes every translated kernel as `<kernel>-<hash>.cpp` (both the
+  `hip` backend and the NVRTC oracle). Diagnostic only.
+
+### `BOLT_KERNEL_DIALECT`
+- **Default**: `ptx` (PTX goes straight to the CUDA driver)
+- **Type**: `hip-cpp` (aliases `hip`, `cpp`)
+- **What**: Only in `--features nvrtc-oracle` builds. Every PTX module is
+  translated to the C++ the AMD backend would compile, built with NVRTC, and
+  loaded instead of the original — so the GPU test suite exercises the
+  translator's output on NVIDIA hardware. Read once per process.
+
+### `BOLT_NVRTC_LIB`
+- **Default**: unset — `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` under
+  `%CUDA_PATH%\bin\x64` and `%CUDA_PATH%\bin` on Windows, `libnvrtc.so`
+  (`.13`, `.12`) on Linux
+- **Type**: file path
+- **What**: The NVRTC library the oracle opens.
+
+### `BOLT_PTX_DUMP_DIR`
+- **Default**: unset
+- **Type**: directory path
+- **What**: Writes every PTX module that reaches the driver-load step as
+  `<hash>.ptx`. This is how `tests/ptx_corpus/` (the translator's
+  hardware-free regression corpus) is harvested from a GPU test run.
+
+### `BOLT_PTX_CORPUS_DIR`
+- **Default**: unset (the test is a no-op)
+- **Type**: directory path
+- **What**: Points the `ptx_hip` unit test `external_corpus_translates` at a
+  directory of dumped `.ptx` files (see `BOLT_PTX_DUMP_DIR`) so a full harvest
+  can be checked, not only the committed corpus.
 
 ## Benchmark gates
 

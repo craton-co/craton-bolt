@@ -1,0 +1,44 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.visible .entry bolt_str_len_pass_lower(
+	.param .u64 bolt_str_len_pass_lower_param_0,
+	.param .u64 bolt_str_len_pass_lower_param_1,
+	.param .u64 bolt_str_len_pass_lower_param_2,
+	.param .u32 bolt_str_len_pass_lower_param_3
+)
+{
+	.reg .pred  %p<8>;
+	.reg .b16   %rs<4>;
+	.reg .b32   %r<36>;
+	.reg .b64   %rd<32>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.s32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [bolt_str_len_pass_lower_param_3];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE;
+	ld.param.u64 %rd0, [bolt_str_len_pass_lower_param_0];
+	cvta.to.global.u64 %rd0, %rd0;
+	ld.param.u64 %rd1, [bolt_str_len_pass_lower_param_1];
+	cvta.to.global.u64 %rd1, %rd1;
+	ld.param.u64 %rd2, [bolt_str_len_pass_lower_param_2];
+	cvta.to.global.u64 %rd2, %rd2;
+	mul.wide.u32 %rd20, %r3, 4;
+	add.s64 %rd21, %rd0, %rd20;
+	ld.global.nc.u32 %r5, [%rd21];
+	add.s64 %rd22, %rd21, 4;
+	ld.global.nc.u32 %r6, [%rd22];
+	sub.s32 %r7, %r6, %r5;
+	mul.wide.u32 %rd23, %r5, 1;
+	add.s64 %rd10, %rd1, %rd23;
+	mov.u32 %r13, %r7;
+	mul.wide.u32 %rd11, %r3, 4;
+	add.s64 %rd12, %rd2, %rd11;
+	st.global.u32 [%rd12], %r13;
+DONE:
+	ret;
+}

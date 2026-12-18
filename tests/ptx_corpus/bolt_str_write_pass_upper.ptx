@@ -1,0 +1,68 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.visible .entry bolt_str_write_pass_upper(
+	.param .u64 bolt_str_write_pass_upper_param_0,
+	.param .u64 bolt_str_write_pass_upper_param_1,
+	.param .u64 bolt_str_write_pass_upper_param_2,
+	.param .u64 bolt_str_write_pass_upper_param_3,
+	.param .u32 bolt_str_write_pass_upper_param_4
+)
+{
+	.reg .pred  %p<8>;
+	.reg .b16   %rs<4>;
+	.reg .b32   %r<36>;
+	.reg .b64   %rd<40>;
+
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.s32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [bolt_str_write_pass_upper_param_4];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE;
+	ld.param.u64 %rd0, [bolt_str_write_pass_upper_param_0];
+	cvta.to.global.u64 %rd0, %rd0;
+	ld.param.u64 %rd1, [bolt_str_write_pass_upper_param_1];
+	cvta.to.global.u64 %rd1, %rd1;
+	ld.param.u64 %rd2, [bolt_str_write_pass_upper_param_2];
+	cvta.to.global.u64 %rd2, %rd2;
+	ld.param.u64 %rd3, [bolt_str_write_pass_upper_param_3];
+	cvta.to.global.u64 %rd3, %rd3;
+	mul.wide.u32 %rd20, %r3, 4;
+	add.s64 %rd21, %rd0, %rd20;
+	ld.global.nc.u32 %r5, [%rd21];
+	add.s64 %rd22, %rd21, 4;
+	ld.global.nc.u32 %r6, [%rd22];
+	sub.s32 %r7, %r6, %r5;
+	mul.wide.u32 %rd23, %r5, 1;
+	add.s64 %rd10, %rd1, %rd23;
+	mul.wide.u32 %rd13, %r3, 4;
+	add.s64 %rd14, %rd2, %rd13;
+	ld.global.nc.u32 %r8, [%rd14];
+	mul.wide.u32 %rd15, %r8, 1;
+	add.s64 %rd16, %rd3, %rd15;
+	mov.u32 %r9, %r7;
+	mov.u32 %r10, 0;
+WRITE_LOOP:
+	setp.ge.s32 %p1, %r10, %r9;
+	@%p1 bra WRITE_DONE;
+	mul.wide.u32 %rd18, %r10, 1;
+	add.s64 %rd19, %rd10, %rd18;
+	ld.global.nc.u8 %rs0, [%rd19];
+	cvt.u32.u16 %r11, %rs0;
+	setp.lt.u32 %p2, %r11, 97;
+	setp.gt.u32 %p3, %r11, 122;
+	or.pred %p4, %p2, %p3;
+	sub.s32 %r12, %r11, 32;
+	selp.b32 %r13, %r11, %r12, %p4;
+	add.s64 %rd24, %rd16, %rd18;
+	cvt.u16.u32 %rs1, %r13;
+	st.global.u8 [%rd24], %rs1;
+	add.s32 %r10, %r10, 1;
+	bra WRITE_LOOP;
+WRITE_DONE:
+DONE:
+	ret;
+}

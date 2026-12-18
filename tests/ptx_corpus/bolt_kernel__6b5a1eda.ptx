@@ -1,0 +1,34 @@
+.version 7.5
+.target sm_70
+.address_size 64
+
+.visible .entry bolt_kernel(
+	.param .u64 .ptr .global .align 16 bolt_kernel_param_0,
+	.param .u64 .ptr .global .align 16 bolt_kernel_param_1,
+	.param .u32 bolt_kernel_param_2_n_rows
+)
+{
+	.reg .pred %p<1>;
+	.reg .b32 %r<5>;
+	.reg .f64 %fd<1>;
+	.reg .b64 %rd<6>;
+	mov.u32 %r0, %ctaid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %tid.x;
+	mad.lo.s32 %r3, %r0, %r1, %r2;
+	ld.param.u32 %r4, [bolt_kernel_param_2_n_rows];
+	setp.ge.u32 %p0, %r3, %r4;
+	@%p0 bra DONE;
+	ld.param.u64 %rd0, [bolt_kernel_param_0];
+	cvta.to.global.u64 %rd0, %rd0;
+	ld.param.u64 %rd1, [bolt_kernel_param_1];
+	cvta.to.global.u64 %rd1, %rd1;
+	mul.wide.u32 %rd2, %r3, 8;
+	add.s64 %rd3, %rd0, %rd2;
+	ld.global.nc.f64 %fd0, [%rd3];
+	mul.wide.u32 %rd4, %r3, 8;
+	add.s64 %rd5, %rd1, %rd4;
+	st.global.f64 [%rd5], %fd0;
+DONE:
+	ret;
+}

@@ -662,6 +662,36 @@ impl CudaModule {
     /// Internal: drive `cuModuleLoadDataEx` and wrap the resulting handle in
     /// an `Arc<CudaModuleInner>`. Used only by the cache miss path.
     fn load_uncached(ptx: &str) -> BoltResult<Self> {
+        dump_ptx_if_requested(ptx);
+        // AMD backend: translate to HIP C++, compile with hiprtc for the
+        // device's gfx target, load the code object.
+        #[cfg(feature = "hip")]
+        {
+            cuda_sys::ensure_ctx_current()?;
+            let raw = crate::cuda::hip_sys::load_module_from_ptx(ptx)?;
+            return Ok(Self {
+                inner: Arc::new(CudaModuleInner { raw }),
+                _not_sync: PhantomData,
+            });
+        }
+        // Translator oracle on NVIDIA: load NVRTC's build of the translated
+        // C++ in place of the original PTX.
+        #[cfg(feature = "nvrtc-oracle")]
+        let translated;
+        #[cfg(feature = "nvrtc-oracle")]
+        let ptx: &str = if super::kernel_dialect::oracle_enabled() {
+            cuda_sys::ensure_ctx_current()?;
+            translated = super::nvrtc_oracle::compile_via_cpp(ptx)?;
+            &translated
+        } else {
+            ptx
+        };
+        #[allow(unreachable_code)]
+        Self::load_ptx_with_driver(ptx)
+    }
+
+    #[cfg_attr(feature = "hip", allow(dead_code))]
+    fn load_ptx_with_driver(ptx: &str) -> BoltResult<Self> {
         // Bind the (cudarc primary) context to THIS thread before the raw
         // cuModuleLoadDataEx FFI. A PTX cache miss can run the load on a worker
         // thread that never established context currency, which the driver
@@ -820,6 +850,26 @@ impl<'a> CudaFunction<'a> {
     /// Raw handle accessor for downstream submodules (e.g. kernel launch).
     pub fn raw(&self) -> CUfunction {
         self.raw
+    }
+}
+
+/// Environment variable naming a directory into which every PTX module that
+/// reaches the driver-load step is written as `<hash>.ptx`. Diagnostic only:
+/// it is how the PTX → HIP translator's corpus test set is harvested from a
+/// real GPU test run (`tests/ptx_corpus/`). Unset → no I/O at all.
+pub const PTX_DUMP_DIR_ENV: &str = "BOLT_PTX_DUMP_DIR";
+
+fn dump_ptx_if_requested(ptx: &str) {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        std::env::var_os(PTX_DUMP_DIR_ENV)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    if let Some(dir) = dir {
+        let (hi, lo) = hash_ptx_for_device(ptx, 0);
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join(format!("{hi:016x}{lo:016x}.ptx")), ptx);
     }
 }
 
