@@ -25,6 +25,7 @@ expression: normalize_ptx(&ptx)
 	.reg .b64   %rd<96>;
 	.reg .f32   %f<16>;
 	.reg .f64   %fd<16>;
+	.reg .u32   %nstime;
 
 	mov.u32 %r{0}, %ctaid.x;
 	mov.u32 %r{1}, %ntid.x;
@@ -96,6 +97,9 @@ PROBE_TOP:
 	add.s64 %rd{29}, %rd{1}, %rd{28};
 	atom.shared.cas.b32 %r{10}, [%rd{25}], 0, 1;
 	setp.eq.s32 %p{3}, %r{10}, 0;
+	@%p{3} st.shared.u64 [%rd{27}], %rd{21};
+	membar.cta;
+	@%p{3} st.shared.u32 [%rd{25}], 2;
 	@%p{3} bra CLAIM;
 PUBLISH_WAIT:
 	ld.volatile.shared.u32 %r{11}, [%rd{25}];
@@ -113,9 +117,6 @@ PUBLISH_DONE:
 	and.b32 %r{8}, %r{8}, 0x3FF;
 	bra PROBE_TOP;
 CLAIM:
-	st.shared.u64 [%rd{27}], %rd{21};
-	membar.cta;
-	st.shared.u32 [%rd{25}], 2;
 CLAIM_CAS_LOAD:
 	ld.shared.b32 %r{11}, [%rd{29}];
 	mov.b32 %f{1}, %r{11};

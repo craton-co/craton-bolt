@@ -83,6 +83,9 @@ PROBE_TOP:
 	add.s64 %rd{22}, %rd{1}, %rd{21};
 	atom.shared.cas.b32 %r{10}, [%rd{19}], 0, 1;
 	setp.eq.s32 %p{3}, %r{10}, 0;
+	@%p{3} st.shared.u32 [%rd{20}], %r{7};
+	membar.cta;
+	@%p{3} st.shared.u32 [%rd{19}], 2;
 	@%p{3} bra CLAIM;
 PUBLISH_WAIT:
 	ld.volatile.shared.u32 %r{11}, [%rd{19}];
@@ -102,9 +105,6 @@ PUBLISH_DONE:
 	nanosleep.u32 %nstime;
 	bra PROBE_TOP;
 CLAIM:
-	st.shared.u32 [%rd{20}], %r{7};
-	membar.cta;
-	st.shared.u32 [%rd{19}], 2;
 	atom.shared.add.u64 %rd{23}, [%rd{22}], 1;
 	bra LOOP_NEXT;
 MATCH:

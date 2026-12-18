@@ -435,7 +435,14 @@ fn emit_probe_loop(
         }
     }
 
-    super::partition_reduce_kernel_spill_common::emit_slot_claim_cas(ptx, "%rd35")?;
+    super::partition_reduce_kernel_spill_common::emit_slot_claim_cas(
+        ptx,
+        "%rd35",
+        match key_width {
+            KeyWidth::I32 => "st.shared.u32 [%rd36], %r31",
+            KeyWidth::I64 => "st.shared.u64 [%rd36], %rd60",
+        },
+    )?;
 
     // 3-state publish protocol (claim-then-write race fix; see
     // partition_reduce_kernel.rs). Slot occupied (set is 1=claiming or
@@ -468,18 +475,9 @@ fn emit_probe_loop(
     }
     writeln!(ptx, "\tbra PROBE_TOP;").map_err(write_err)?;
 
-    // CLAIM: publish the key, fence so racing readers see it, then
-    // atomically add 1 to the count.
+    // CLAIM: the key is already published (before the claim branch); add 1
+    // to the count.
     writeln!(ptx, "CLAIM:").map_err(write_err)?;
-    match key_width {
-        KeyWidth::I32 => {
-            writeln!(ptx, "\tst.shared.u32 [%rd36], %r31;").map_err(write_err)?;
-        }
-        KeyWidth::I64 => {
-            writeln!(ptx, "\tst.shared.u64 [%rd36], %rd60;").map_err(write_err)?;
-        }
-    }
-    super::partition_reduce_kernel_spill_common::emit_claim_publish(ptx, "%rd35")?;
     writeln!(ptx, "\tatom.shared.add.u64 %rd40, [%rd38], 1;").map_err(write_err)?;
     writeln!(ptx, "\tbra LOOP_NEXT;").map_err(write_err)?;
 

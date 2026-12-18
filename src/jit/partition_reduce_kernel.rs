@@ -402,7 +402,7 @@ pub(crate) fn emit_sum_kernel(key_width: KeyWidth, spill: bool, entry: &str) -> 
     writeln!(ptx, "\tbra PROBE_TOP;").map_err(write_err)?;
 
     // CLAIM: this thread won the slot. Store key, fence, publish set:=2.
-    emit_claim(&mut ptx, key_width)?;
+    emit_claim(&mut ptx)?;
 
     // MATCH: slot already holds our key. Sum into the val. The non-spill kernel
     // FALLS THROUGH into LOOP_NEXT; the spill kernel ends MATCH with an explicit
@@ -588,7 +588,14 @@ fn emit_probe_loop_prefix(
     }
 
     // old = atomicCAS(&block_set[slot], 0, 1)
-    super::partition_reduce_kernel_spill_common::emit_slot_claim_cas(ptx, "%rd35")?;
+    super::partition_reduce_kernel_spill_common::emit_slot_claim_cas(
+        ptx,
+        "%rd35",
+        match key_width {
+            KeyWidth::I32 => "st.shared.u32 [%rd36], %r31",
+            KeyWidth::I64 => "st.shared.u64 [%rd36], %rd60",
+        },
+    )?;
     Ok(())
 }
 
@@ -623,20 +630,11 @@ fn emit_collision_advance(ptx: &mut String, mask: u32) -> BoltResult<()> {
     Ok(())
 }
 
-/// CLAIM block: this thread won the slot. Store key, fence, publish set:=2,
-/// then `atom.shared.add.f64` and `bra LOOP_NEXT`. Only the key store width
-/// (`u32`+`%r31` vs `u64`+`%rd60`) branches on `key_width`.
-fn emit_claim(ptx: &mut String, key_width: KeyWidth) -> BoltResult<()> {
+/// CLAIM block: this thread won the slot and has already published its key
+/// (`emit_slot_claim_cas` stores key, fences and sets `set:=2` before the
+/// branch); accumulate with `atom.shared.add.f64` and `bra LOOP_NEXT`.
+fn emit_claim(ptx: &mut String) -> BoltResult<()> {
     writeln!(ptx, "CLAIM:").map_err(write_err)?;
-    match key_width {
-        KeyWidth::I32 => {
-            writeln!(ptx, "\tst.shared.u32 [%rd36], %r31;").map_err(write_err)?;
-        }
-        KeyWidth::I64 => {
-            writeln!(ptx, "\tst.shared.u64 [%rd36], %rd60;").map_err(write_err)?;
-        }
-    }
-    super::partition_reduce_kernel_spill_common::emit_claim_publish(ptx, "%rd35")?;
     writeln!(ptx, "\tatom.shared.add.f64 %fd1, [%rd38], %fd0;").map_err(write_err)?;
     writeln!(ptx, "\tbra LOOP_NEXT;").map_err(write_err)?;
     Ok(())
@@ -786,11 +784,33 @@ mod tests {
         );
     }
 
+    /// Claimer publishes `st key -> membar.cta -> st set:=2` between the slot
+    /// CAS and the `@%p3 bra CLAIM` branch.
+    fn assert_claim_publishes_before_branch(ptx: &str) {
+        let cas = ptx.find("atom.shared.cas.b32 %r34").expect("slot CAS");
+        let bra = cas + ptx[cas..].find("@%p3 bra CLAIM;").expect("claim branch");
+        let window = &ptx[cas..bra];
+        let key_store = window
+            .find("@%p3 st.shared.u32 [%rd36], %r31")
+            .expect("claimer must store the key before the branch");
+        let mb = window.find("membar.cta").expect("claimer must fence");
+        let set_pub = window
+            .find("@%p3 st.shared.u32 [%rd35], 2")
+            .expect("claimer must publish set:=2 before the branch");
+        assert!(
+            key_store < mb && mb < set_pub,
+            "publish order must be key store -> membar.cta -> set:=2:\n{ptx}"
+        );
+    }
+
     /// 3-state publish protocol (the tier-2 phantom-groups fix). Claiming a
     /// slot (CAS set 0->1) and storing the key are separate ops, so a prober
     /// must NOT read the key until the claimer has published it — otherwise it
     /// reads a stale 0 and mints a duplicate group. The protocol:
-    ///   * CLAIM: `st key; membar.cta; st set:=2` (publish/release), in order.
+    ///   * claimer: `st key; membar.cta; st set:=2` (publish/release), in
+    ///     order, predicated on the CAS win and BEFORE the divergent
+    ///     `bra CLAIM` (so an AMD wavefront never spins on an unpublished
+    ///     lane — see `emit_slot_claim_cas`).
     ///   * prober: spin in `PUBLISH_WAIT` on an `ld.acquire.cta.u32` of `set`
     ///     until it reads 2, THEN load the key.
     #[test]
@@ -808,21 +828,7 @@ mod tests {
         );
 
         // CLAIM must publish in order: key store -> membar.cta -> set:=2.
-        let claim_pos = ptx.find("CLAIM:").expect("CLAIM label must be present");
-        let after_claim = &ptx[claim_pos..];
-        let key_store = after_claim
-            .find("st.shared.u32 [%rd36], %r31")
-            .expect("CLAIM must store the key");
-        let mb = after_claim
-            .find("membar.cta")
-            .expect("CLAIM must fence after the key store");
-        let set_pub = after_claim
-            .find("st.shared.u32 [%rd35], 2")
-            .expect("CLAIM must publish set:=2");
-        assert!(
-            key_store < mb && mb < set_pub,
-            "CLAIM order must be key store -> membar.cta -> set:=2:\n{ptx}"
-        );
+        assert_claim_publishes_before_branch(&ptx);
     }
 
     /// Accumulation into the per-slot f64 sum MUST use
@@ -1045,21 +1051,7 @@ mod tests {
             ptx.contains("PUBLISH_WAIT:") && ptx.contains("ld.volatile.shared.u32 %r36"),
             "spill variant must spin-wait for publication before reading the key:\n{ptx}"
         );
-        let claim_pos = ptx.find("CLAIM:").expect("CLAIM label must be present");
-        let after_claim = &ptx[claim_pos..];
-        let key_store = after_claim
-            .find("st.shared.u32 [%rd36], %r31")
-            .expect("CLAIM must store the key");
-        let mb = after_claim
-            .find("membar.cta")
-            .expect("CLAIM must fence after the key store");
-        let set_pub = after_claim
-            .find("st.shared.u32 [%rd35], 2")
-            .expect("CLAIM must publish set:=2");
-        assert!(
-            key_store < mb && mb < set_pub,
-            "CLAIM order must be key store -> membar.cta -> set:=2:\n{ptx}"
-        );
+        assert_claim_publishes_before_branch(&ptx);
     }
 
     /// The spill variant is deterministic just like the base emitter.

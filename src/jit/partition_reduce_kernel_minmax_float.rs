@@ -286,9 +286,11 @@ fn emit_shared_buffers(
 
 /// Emit the `.visible .entry` header (5 params for the base kernel, 6 for
 /// the spill sibling), the opening brace, and the register-file
-/// declarations. The non-spill kernel additionally declares the
-/// `%nstime` back-off operand; the spill kernel drops it (its collision
-/// path has no back-off).
+/// declarations, including the `%nstime` back-off operand. Both variants
+/// need it: the probe-collision back-off is non-spill only, but the
+/// shared-memory CAS min/max loop ([`emit_cas_loop`]) backs off on every
+/// lost CAS in both. (The spill kernel once omitted it, so ptxas rejected
+/// every spill-path float MIN/MAX module over an undeclared `%nstime`.)
 fn emit_entry_and_regs(
     ptx: &mut String,
     key_width: KeyWidth,
@@ -318,11 +320,9 @@ fn emit_entry_and_regs(
     writeln!(ptx, "\t.reg .b64   %rd<{rd_count}>;").map_err(write_err)?;
     writeln!(ptx, "\t.reg .f32   %f<16>;").map_err(write_err)?;
     writeln!(ptx, "\t.reg .f64   %fd<16>;").map_err(write_err)?;
-    if !spill {
-        // Operand register for the per-collision / per-retry `nanosleep.u32`
-        // back-off (sm_70+).
-        writeln!(ptx, "\t.reg .u32   %nstime;").map_err(write_err)?;
-    }
+    // Operand register for the per-collision / per-retry `nanosleep.u32`
+    // back-off (sm_70+).
+    writeln!(ptx, "\t.reg .u32   %nstime;").map_err(write_err)?;
     writeln!(ptx).map_err(write_err)?;
     Ok(())
 }
@@ -493,7 +493,14 @@ fn emit_probe_loop(
         }
     }
 
-    super::partition_reduce_kernel_spill_common::emit_slot_claim_cas(ptx, "%rd35")?;
+    super::partition_reduce_kernel_spill_common::emit_slot_claim_cas(
+        ptx,
+        "%rd35",
+        match key_width {
+            KeyWidth::I32 => "st.shared.u32 [%rd36], %r31",
+            KeyWidth::I64 => "st.shared.u64 [%rd36], %rd60",
+        },
+    )?;
 
     // 3-state publish protocol (claim-then-write race fix; see
     // partition_reduce_kernel.rs). VOLATILE SHARED re-read of set (not
@@ -523,18 +530,9 @@ fn emit_probe_loop(
     }
     writeln!(ptx, "\tbra PROBE_TOP;").map_err(write_err)?;
 
-    // CLAIM: publish key, fence, then enter the CAS-loop to set the val. Only
-    // the key store width (u32+%r31 vs u64+%rd60) branches on width.
+    // CLAIM: the key is already published (before the claim branch); enter
+    // the CAS-loop to set the val.
     writeln!(ptx, "CLAIM:").map_err(write_err)?;
-    match key_width {
-        KeyWidth::I32 => {
-            writeln!(ptx, "\tst.shared.u32 [%rd36], %r31;").map_err(write_err)?;
-        }
-        KeyWidth::I64 => {
-            writeln!(ptx, "\tst.shared.u64 [%rd36], %rd60;").map_err(write_err)?;
-        }
-    }
-    super::partition_reduce_kernel_spill_common::emit_claim_publish(ptx, "%rd35")?;
     emit_cas_loop(ptx, op, dtype, "CLAIM_CAS", val_reg)?;
     writeln!(ptx, "\tbra LOOP_NEXT;").map_err(write_err)?;
 
