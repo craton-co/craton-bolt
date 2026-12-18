@@ -278,42 +278,46 @@ pub(crate) fn emit_probe_bound_check(
     Ok(())
 }
 
-/// Emit the slot-claim `atom.shared.cas.b32` + the `@%p3 bra CLAIM;` branch,
-/// shared verbatim by every op family (only the set-flag address operand
-/// differs — `%rd35` for the scalar/min-max kernels, `%rd93` for MULTI):
+/// Emit the slot claim AND its publication, shared verbatim by every op family
+/// (only the set-flag address and the key-store instruction differ — `%rd35`
+/// for the scalar/min-max kernels, `%rd93` for MULTI):
 ///
 /// ```text
 /// \tatom.shared.cas.b32 %r34, [{set_addr_reg}], 0, 1;
 /// \tsetp.eq.s32 %p3, %r34, 0;
+/// \t@%p3 {key_store};
+/// \tmembar.cta;
+/// \t@%p3 st.shared.u32 [{set_addr_reg}], 2;
 /// \t@%p3 bra CLAIM;
 /// ```
 ///
 /// `%r34` receives the prior set value; `%p3` is true (→ `CLAIM`) when this
-/// thread won the empty slot. `set_addr_reg` is the full `%rd*` token for the
-/// `block_set[slot]` address.
-pub(crate) fn emit_slot_claim_cas(ptx: &mut String, set_addr_reg: &str) -> BoltResult<()> {
+/// thread won the empty slot. The winner stores its key, fences, and
+/// publishes `set:=2` (the release half of the 3-state protocol; the acquire
+/// half is in [`emit_publish_probe_protocol`]) with *predicated* instructions,
+/// before the branch that splits winners from losers.
+///
+/// Publishing before the divergent branch is what makes the protocol
+/// wavefront-safe. Losers spin in `PUBLISH_WAIT` until the winner's `set==2`
+/// is visible. NVIDIA (sm_70+) schedules the diverged halves of a warp
+/// independently, so it does not matter where the winner publishes; AMD
+/// wavefronts have no independent thread scheduling, and the compiler is free
+/// to run the losers' spin loop to completion before the winners' branch — a
+/// hang if the publication lives behind that branch. Here the publish
+/// completes while the wavefront is still converged, so a spinning lane only
+/// ever waits on a winner that has already published (or on another
+/// wavefront, which is scheduled independently).
+pub(crate) fn emit_slot_claim_cas(
+    ptx: &mut String,
+    set_addr_reg: &str,
+    key_store: &str,
+) -> BoltResult<()> {
     writeln!(ptx, "\tatom.shared.cas.b32 %r34, [{set_addr_reg}], 0, 1;").map_err(write_err)?;
     writeln!(ptx, "\tsetp.eq.s32 %p3, %r34, 0;").map_err(write_err)?;
-    writeln!(ptx, "\t@%p3 bra CLAIM;").map_err(write_err)?;
-    Ok(())
-}
-
-/// Emit the CLAIM-path publish fence + `set:=2` release, shared verbatim by
-/// every op family (only the set-flag address operand differs — `%rd35` for
-/// the scalar/min-max kernels, `%rd93` for MULTI):
-///
-/// ```text
-/// \tmembar.cta;
-/// \tst.shared.u32 [{set_addr_reg}], 2;
-/// ```
-///
-/// This is emitted AFTER the CLAIM key store and BEFORE the op-specific value
-/// accumulate. The `membar.cta` orders the key store ahead of the `set:=2`
-/// publish so a racing prober that observes `set==2` is guaranteed to read the
-/// published key (the 3-state publish protocol's release half).
-pub(crate) fn emit_claim_publish(ptx: &mut String, set_addr_reg: &str) -> BoltResult<()> {
+    writeln!(ptx, "\t@%p3 {key_store};").map_err(write_err)?;
     writeln!(ptx, "\tmembar.cta;").map_err(write_err)?;
-    writeln!(ptx, "\tst.shared.u32 [{set_addr_reg}], 2;").map_err(write_err)?;
+    writeln!(ptx, "\t@%p3 st.shared.u32 [{set_addr_reg}], 2;").map_err(write_err)?;
+    writeln!(ptx, "\t@%p3 bra CLAIM;").map_err(write_err)?;
     Ok(())
 }
 
@@ -367,7 +371,7 @@ pub(crate) struct PublishRegs<'a> {
 ///
 /// The `membar.cta` after `PUBLISH_DONE:` is the ACQUIRE half of the
 /// release/acquire pair with the writer's `st key; membar.cta; st [set],2`
-/// (see [`emit_claim_publish`]). The reader observes `set == 2` via a
+/// (see [`emit_slot_claim_cas`]). The reader observes `set == 2` via a
 /// `ld.volatile`, but on sm_70 a *volatile* load carries no ordering for the
 /// subsequent plain `ld.shared` of the key — without this fence the key load
 /// may be satisfied from stale (zero-initialised) shared memory, returning
@@ -612,11 +616,14 @@ mod tests {
     #[test]
     fn slot_claim_cas_emits_expected_bytes_rd35() {
         let mut s = String::new();
-        emit_slot_claim_cas(&mut s, "%rd35").unwrap();
+        emit_slot_claim_cas(&mut s, "%rd35", "st.shared.u32 [%rd36], %r31").unwrap();
         assert_eq!(
             s,
             "\tatom.shared.cas.b32 %r34, [%rd35], 0, 1;\n\
              \tsetp.eq.s32 %p3, %r34, 0;\n\
+             \t@%p3 st.shared.u32 [%rd36], %r31;\n\
+             \tmembar.cta;\n\
+             \t@%p3 st.shared.u32 [%rd35], 2;\n\
              \t@%p3 bra CLAIM;\n"
         );
     }
@@ -624,27 +631,58 @@ mod tests {
     #[test]
     fn slot_claim_cas_emits_expected_bytes_rd93() {
         let mut s = String::new();
-        emit_slot_claim_cas(&mut s, "%rd93").unwrap();
+        emit_slot_claim_cas(&mut s, "%rd93", "st.shared.u64 [%rd94], %rd60").unwrap();
         assert_eq!(
             s,
             "\tatom.shared.cas.b32 %r34, [%rd93], 0, 1;\n\
              \tsetp.eq.s32 %p3, %r34, 0;\n\
+             \t@%p3 st.shared.u64 [%rd94], %rd60;\n\
+             \tmembar.cta;\n\
+             \t@%p3 st.shared.u32 [%rd93], 2;\n\
              \t@%p3 bra CLAIM;\n"
         );
     }
 
+    /// The publish (key store, fence, `set:=2`) must precede the divergent
+    /// `bra CLAIM` in every partition-reduce kernel, or an AMD wavefront can
+    /// spin in `PUBLISH_WAIT` on a lane that has not published yet.
     #[test]
-    fn claim_publish_emits_expected_bytes_rd35() {
-        let mut s = String::new();
-        emit_claim_publish(&mut s, "%rd35").unwrap();
-        assert_eq!(s, "\tmembar.cta;\n\tst.shared.u32 [%rd35], 2;\n");
-    }
-
-    #[test]
-    fn claim_publish_emits_expected_bytes_rd93() {
-        let mut s = String::new();
-        emit_claim_publish(&mut s, "%rd93").unwrap();
-        assert_eq!(s, "\tmembar.cta;\n\tst.shared.u32 [%rd93], 2;\n");
+    fn every_partition_reduce_kernel_publishes_before_diverging() {
+        use crate::jit::{
+            partition_reduce_kernel as sum, partition_reduce_kernel_count as count,
+            partition_reduce_kernel_minmax as mm, partition_reduce_kernel_minmax_float as mmf,
+            partition_reduce_kernel_multi as multi,
+        };
+        let kernels = [
+            sum::compile_partition_reduce_kernel().unwrap(),
+            sum::compile_partition_reduce_kernel_with_spill().unwrap(),
+            count::compile_partition_reduce_kernel_count().unwrap(),
+            mm::compile_partition_reduce_kernel_minmax(mm::MinMaxOp::Min, mm::MinMaxDtype::Int64)
+                .unwrap(),
+            mmf::compile_partition_reduce_kernel_minmax_float(
+                mm::MinMaxOp::Max,
+                mmf::FloatDtype::Float64,
+            )
+            .unwrap(),
+            multi::compile_partition_reduce_kernel_multi(3).unwrap(),
+        ];
+        for ptx in kernels {
+            let cas = ptx.find("atom.shared.cas.b32 %r34").expect("slot claim CAS");
+            let bra = cas + ptx[cas..].find("@%p3 bra CLAIM;").expect("claim branch");
+            let between = &ptx[cas..bra];
+            assert!(
+                between.contains("@%p3 st.shared.u32 [%rd3") || between.contains("@%p3 st.shared.u32 [%rd9"),
+                "set:=2 must be published before the branch:\n{ptx}"
+            );
+            assert!(between.contains("membar.cta"), "fence before the branch:\n{ptx}");
+            let claim = ptx.find("CLAIM:").expect("CLAIM label");
+            let after = &ptx[claim..];
+            let block_end = after.find("bra LOOP_NEXT;").unwrap_or(after.len());
+            assert!(
+                !after[..block_end].contains(", 2;"),
+                "CLAIM must not re-publish set:=2:\n{ptx}"
+            );
+        }
     }
 
     #[test]

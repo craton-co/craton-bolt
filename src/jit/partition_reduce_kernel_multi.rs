@@ -458,7 +458,14 @@ fn emit_slot_cas(ptx: &mut String, key_width: KeyWidth, layout: &RegLayout) -> B
         }
     }
 
-    super::partition_reduce_kernel_spill_common::emit_slot_claim_cas(ptx, "%rd93")?;
+    super::partition_reduce_kernel_spill_common::emit_slot_claim_cas(
+        ptx,
+        "%rd93",
+        match key_width {
+            KeyWidth::I32 => "st.shared.u32 [%rd94], %r31",
+            KeyWidth::I64 => "st.shared.u64 [%rd94], %rd60",
+        },
+    )?;
     Ok(())
 }
 
@@ -514,20 +521,11 @@ fn emit_accumulate(ptx: &mut String, n_vals: u32, fd_scratch_base: u32) -> BoltR
     Ok(())
 }
 
-/// Emit the `CLAIM:` block: store key, `membar.cta`, publish `set:=2`, then the
-/// N-way accumulate (CLAIM scratch base 16) and `bra LOOP_NEXT;`. Only the key
-/// store width (`u32`+`%r31` vs `u64`+`%rd60`) branches on `key_width`.
-fn emit_claim(ptx: &mut String, key_width: KeyWidth, n_vals: u32) -> BoltResult<()> {
+/// Emit the `CLAIM:` block. The key store, `membar.cta` and `set:=2` publish
+/// already ran before the branch (`emit_slot_claim_cas`); this is the N-way
+/// accumulate (CLAIM scratch base 16) and `bra LOOP_NEXT;`.
+fn emit_claim(ptx: &mut String, n_vals: u32) -> BoltResult<()> {
     writeln!(ptx, "CLAIM:").map_err(write_err)?;
-    match key_width {
-        KeyWidth::I32 => {
-            writeln!(ptx, "\tst.shared.u32 [%rd94], %r31;").map_err(write_err)?;
-        }
-        KeyWidth::I64 => {
-            writeln!(ptx, "\tst.shared.u64 [%rd94], %rd60;").map_err(write_err)?;
-        }
-    }
-    super::partition_reduce_kernel_spill_common::emit_claim_publish(ptx, "%rd93")?;
     emit_accumulate(ptx, n_vals, 16)?;
     writeln!(ptx, "\tbra LOOP_NEXT;").map_err(write_err)?;
     Ok(())
@@ -780,7 +778,7 @@ pub(crate) fn emit_multi_kernel(
 
     // CLAIM: won the slot (CAS set 0->1). Store key, fence, publish set:=2
     // (releases the key to spinning probers), then sum N vals.
-    emit_claim(&mut ptx, key_width, n_vals)?;
+    emit_claim(&mut ptx, n_vals)?;
 
     // MATCH: slot already holds our key — just sum. The non-spill kernel falls
     // through into the immediately-following LOOP_NEXT label; the spill kernel

@@ -1,6 +1,5 @@
 ---
 source: tests/ptx_golden_partition_snapshots.rs
-assertion_line: 224
 expression: normalize_ptx(&ptx)
 ---
 .version 7.5
@@ -86,6 +85,9 @@ PROBE_TOP:
 	add.s64 %rd{23}, %rd{1}, %rd{22};
 	atom.shared.cas.b32 %r{10}, [%rd{20}], 0, 1;
 	setp.eq.s32 %p{3}, %r{10}, 0;
+	@%p{3} st.shared.u32 [%rd{21}], %r{7};
+	membar.cta;
+	@%p{3} st.shared.u32 [%rd{20}], 2;
 	@%p{3} bra CLAIM;
 PUBLISH_WAIT:
 	ld.volatile.shared.u32 %r{11}, [%rd{20}];
@@ -103,9 +105,6 @@ PUBLISH_DONE:
 	and.b32 %r{8}, %r{8}, 0x3FF;
 	bra PROBE_TOP;
 CLAIM:
-	st.shared.u32 [%rd{21}], %r{7};
-	membar.cta;
-	st.shared.u32 [%rd{20}], 2;
 	atom.shared.add.u64 %rd{24}, [%rd{23}], 1;
 	bra LOOP_NEXT;
 MATCH:

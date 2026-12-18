@@ -660,8 +660,9 @@ fn golden_partition_reduce_fences_set_key_race() {
     //
     // NOTE — the VALIDATED fix (commits be85833 / e3db739, compute-sanitizer
     // clean) is a 3-state `set` flag (0=empty, 1=claiming, 2=published):
-    //   * WINNER (CLAIM): `st key; membar.cta; st set:=2` — one release fence
-    //     so any reader observing set==2 also sees the published key.
+    //   * WINNER: `st key; membar.cta; st set:=2` — one release fence so any
+    //     reader observing set==2 also sees the published key. Emitted right
+    //     after the claim CAS, predicated, before the branch to CLAIM.
     //   * LOSER: spin in `PUBLISH_WAIT` re-reading `set` via
     //     `ld.volatile.shared.u32` until it equals 2, THEN read the key.
     // An earlier design used a SECOND membar + `ld.acquire.cta` on the MATCH
@@ -672,30 +673,38 @@ fn golden_partition_reduce_fences_set_key_race() {
     use craton_bolt::jit::partition_reduce_kernel::compile_partition_reduce_kernel;
     let ptx = compile_partition_reduce_kernel().expect("kernel compiles");
 
-    // (1) CLAIM release fence: key store -> membar.cta -> set:=2 -> val atomic.
-    let claim_label = ptx.find("CLAIM:").expect("missing CLAIM: label");
-    let claim_tail = &ptx[claim_label..];
-    let key_store = claim_tail
+    // (1) WINNER release: key store -> membar.cta -> set:=2, predicated on the
+    //     CAS win and emitted BEFORE the divergent `@%p bra CLAIM` (an AMD
+    //     wavefront has no independent thread scheduling, so a publish behind
+    //     that branch could run after the losers' spin loop — a hang). The val
+    //     atomic follows at CLAIM.
+    let cas = ptx
+        .find("atom.shared.cas.b32")
+        .expect("missing slot-claim CAS");
+    let window_end = cas
+        + ptx[cas..]
+            .find("bra CLAIM;")
+            .expect("missing claim branch");
+    let window = &ptx[cas..window_end];
+    let key_store = window
         .find("st.shared.u32")
-        .expect("missing CLAIM-path key store");
-    let after_store = &claim_tail[key_store..];
-    let membar = after_store
+        .expect("missing winner key store before the claim branch");
+    let membar = window
         .find("membar.cta")
-        .expect("missing CLAIM-path membar.cta after the key store");
-    let set_publish = after_store
+        .expect("missing winner membar.cta before the claim branch");
+    let set_publish = window
         .find("], 2;")
-        .expect("missing CLAIM-path set:=2 publish store");
-    let val_atomic = after_store
-        .find("atom.shared.add.f64")
-        .expect("missing CLAIM-path val atomic");
+        .expect("missing winner set:=2 publish before the claim branch");
     assert!(
-        membar < set_publish,
-        "CLAIM: membar.cta must precede the set:=2 publish (release order):\n{ptx}"
+        key_store < membar && membar < set_publish,
+        "winner publish order must be key store -> membar.cta -> set:=2:\n{ptx}"
     );
+    let claim_label = ptx.find("CLAIM:").expect("missing CLAIM: label");
     assert!(
-        membar < val_atomic,
-        "CLAIM: membar.cta must precede the f64 val atomic:\n{ptx}"
+        ptx[claim_label..].contains("atom.shared.add.f64"),
+        "CLAIM must accumulate with the f64 val atomic:\n{ptx}"
     );
+    assert!(window_end < claim_label, "the publish must precede CLAIM:\n{ptx}");
 
     // (2) LOSER acquire: the PUBLISH_WAIT spin re-reads the set flag via
     //     ld.volatile.shared.u32 until it observes the published value 2 — this
