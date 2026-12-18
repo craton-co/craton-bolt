@@ -791,11 +791,11 @@ mod tests {
         let bra = cas + ptx[cas..].find("@%p3 bra CLAIM;").expect("claim branch");
         let window = &ptx[cas..bra];
         let key_store = window
-            .find("@%p3 st.shared.u32 [%rd36], %r31")
+            .find("@%p3 st.volatile.shared.u32 [%rd36], %r31")
             .expect("claimer must store the key before the branch");
         let mb = window.find("membar.cta").expect("claimer must fence");
         let set_pub = window
-            .find("@%p3 st.shared.u32 [%rd35], 2")
+            .find("@%p3 st.volatile.shared.u32 [%rd35], 2")
             .expect("claimer must publish set:=2 before the branch");
         assert!(
             key_store < mb && mb < set_pub,

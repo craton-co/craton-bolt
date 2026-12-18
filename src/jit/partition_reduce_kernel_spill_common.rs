@@ -314,9 +314,15 @@ pub(crate) fn emit_slot_claim_cas(
 ) -> BoltResult<()> {
     writeln!(ptx, "\tatom.shared.cas.b32 %r34, [{set_addr_reg}], 0, 1;").map_err(write_err)?;
     writeln!(ptx, "\tsetp.eq.s32 %p3, %r34, 0;").map_err(write_err)?;
+    // Volatile stores keep the publish ahead of the losers' spin loop in program order; a GPU
+    // that runs divergent paths one after the other (AMD) otherwise hangs the wavefront.
+    let key_store = key_store.replacen("st.shared", "st.volatile.shared", 1);
     writeln!(ptx, "\t@%p3 {key_store};").map_err(write_err)?;
     writeln!(ptx, "\tmembar.cta;").map_err(write_err)?;
-    writeln!(ptx, "\t@%p3 st.shared.u32 [{set_addr_reg}], 2;").map_err(write_err)?;
+    writeln!(ptx, "\t@%p3 st.volatile.shared.u32 [{set_addr_reg}], 2;").map_err(write_err)?;
+    // Second fence: on AMD it is also a wave barrier that keeps the publish ahead of the losers' spin
+    // loop (at -O2 the compiler otherwise runs the spin first and the wavefront never finishes).
+    writeln!(ptx, "\tmembar.cta;").map_err(write_err)?;
     writeln!(ptx, "\t@%p3 bra CLAIM;").map_err(write_err)?;
     Ok(())
 }
@@ -621,9 +627,10 @@ mod tests {
             s,
             "\tatom.shared.cas.b32 %r34, [%rd35], 0, 1;\n\
              \tsetp.eq.s32 %p3, %r34, 0;\n\
-             \t@%p3 st.shared.u32 [%rd36], %r31;\n\
+             \t@%p3 st.volatile.shared.u32 [%rd36], %r31;\n\
              \tmembar.cta;\n\
-             \t@%p3 st.shared.u32 [%rd35], 2;\n\
+             \t@%p3 st.volatile.shared.u32 [%rd35], 2;\n\
+             \tmembar.cta;\n\
              \t@%p3 bra CLAIM;\n"
         );
     }
@@ -636,9 +643,10 @@ mod tests {
             s,
             "\tatom.shared.cas.b32 %r34, [%rd93], 0, 1;\n\
              \tsetp.eq.s32 %p3, %r34, 0;\n\
-             \t@%p3 st.shared.u64 [%rd94], %rd60;\n\
+             \t@%p3 st.volatile.shared.u64 [%rd94], %rd60;\n\
              \tmembar.cta;\n\
-             \t@%p3 st.shared.u32 [%rd93], 2;\n\
+             \t@%p3 st.volatile.shared.u32 [%rd93], 2;\n\
+             \tmembar.cta;\n\
              \t@%p3 bra CLAIM;\n"
         );
     }
@@ -671,7 +679,7 @@ mod tests {
             let bra = cas + ptx[cas..].find("@%p3 bra CLAIM;").expect("claim branch");
             let between = &ptx[cas..bra];
             assert!(
-                between.contains("@%p3 st.shared.u32 [%rd3") || between.contains("@%p3 st.shared.u32 [%rd9"),
+                between.contains("@%p3 st.volatile.shared.u32 [%rd3") || between.contains("@%p3 st.volatile.shared.u32 [%rd9"),
                 "set:=2 must be published before the branch:\n{ptx}"
             );
             assert!(between.contains("membar.cta"), "fence before the branch:\n{ptx}");
