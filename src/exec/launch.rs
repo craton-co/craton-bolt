@@ -51,6 +51,17 @@ pub(crate) fn grid_x_for(n_rows: u32, block: u32) -> u32 {
     g as u32
 }
 
+/// Maximum number of blocks to launch for grid-stride scalar reduction kernels.
+/// 2048 blocks @ 256 threads = 524,288 threads, which fully saturates any
+/// modern GPU (MI300X has 304 CUs, RTX 4090 has 128 SMs, H100 has 132 SMs)
+/// while limiting the partials buffer transferred to host to <= 16 KB.
+pub(crate) const MAX_REDUCTION_BLOCKS: u32 = 2048;
+
+/// Compute the grid size for a grid-stride scalar reduction kernel.
+pub(crate) fn reduction_grid_x(n_rows: u32, block: u32) -> u32 {
+    grid_x_for(n_rows, block).min(MAX_REDUCTION_BLOCKS)
+}
+
 /// CUDA stream wrapper. NULL stream by default; create explicit ones for overlap.
 pub struct CudaStream {
     raw: CUstream,
@@ -450,5 +461,15 @@ mod tests {
     #[test]
     fn grid_x_for_one_over_block() {
         assert_eq!(grid_x_for(257, 256), 2);
+    }
+
+    #[test]
+    fn reduction_grid_x_caps_at_max_blocks() {
+        use super::{reduction_grid_x, MAX_REDUCTION_BLOCKS};
+        assert_eq!(reduction_grid_x(0, 256), 1);
+        assert_eq!(reduction_grid_x(256, 256), 1);
+        assert_eq!(reduction_grid_x(2560, 256), 10);
+        assert_eq!(reduction_grid_x(1_000_000_000, 256), MAX_REDUCTION_BLOCKS);
+        assert_eq!(reduction_grid_x(u32::MAX, 256), MAX_REDUCTION_BLOCKS);
     }
 }

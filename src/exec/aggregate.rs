@@ -111,7 +111,7 @@ use bytemuck::Pod;
 use crate::cuda::cuda_sys::{self, CUdeviceptr};
 use crate::cuda::GpuVec;
 use crate::error::{BoltError, BoltResult};
-use crate::exec::launch::{grid_x_for, CudaStream};
+use crate::exec::launch::{grid_x_for, reduction_grid_x, CudaStream};
 use crate::exec::module_cache;
 use crate::exec::n_rows_to_u32;
 use crate::exec::validity_audit::packed_validity_for;
@@ -1689,7 +1689,7 @@ where
 
     let block = BLOCK_SIZE;
     let mut n_rows_u32: u32 = n_rows_to_u32(n_rows)?;
-    let grid_x = grid_x_for(n_rows_u32, block);
+    let grid_x = reduction_grid_x(n_rows_u32, block);
     // Stage 3: async-zero the partials buffer on the caller's stream so the
     // memset/launch/D2H chain serializes correctly without an explicit
     // barrier.
@@ -1816,7 +1816,7 @@ where
 
     let block = BLOCK_SIZE;
     let mut n_rows_u32: u32 = n_rows_to_u32(n_rows)?;
-    let grid_x = grid_x_for(n_rows_u32, block);
+    let grid_x = reduction_grid_x(n_rows_u32, block);
     // Partials buffer is sized in accumulator elements.
     // Stage 3: async-zero on the caller's stream.
     let partials = GpuVec::<TAcc>::zeros_async(grid_x as usize, stream.raw())?;
@@ -1923,7 +1923,7 @@ where
 
     let block = BLOCK_SIZE;
     let mut n_rows_u32: u32 = n_rows_to_u32(n_rows)?;
-    let grid_x = grid_x_for(n_rows_u32, block);
+    let grid_x = reduction_grid_x(n_rows_u32, block);
     let partials = GpuVec::<T>::zeros_async(grid_x as usize, stream.raw())?;
 
     let module = module_cache::get_or_build_module(
@@ -2000,7 +2000,7 @@ where
 
     let block = BLOCK_SIZE;
     let mut n_rows_u32: u32 = n_rows_to_u32(n_rows)?;
-    let grid_x = grid_x_for(n_rows_u32, block);
+    let grid_x = reduction_grid_x(n_rows_u32, block);
     let partials = GpuVec::<TAcc>::zeros_async(grid_x as usize, stream.raw())?;
 
     let module = module_cache::get_or_build_module(
