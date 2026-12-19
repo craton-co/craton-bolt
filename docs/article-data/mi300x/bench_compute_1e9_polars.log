@@ -1,0 +1,64 @@
+    Finished `bench` profile [optimized] target(s) in 0.19s
+     Running benches/compute_benchmarks.rs (target-bench/release/deps/compute_benchmarks-c9213ef0fc67d40a)
+Gnuplot not found, using plotters backend
+bench manifest: /home/ubuntu/craton-bolt/target/bench-manifests/compute_benchmarks-1794202840.json
+[compute-bench] loading 1000000000 rows into Polars…
+Benchmarking polars/c1_fma_sum
+Benchmarking polars/c1_fma_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 93.4s.
+Benchmarking polars/c1_fma_sum: Collecting 10 samples in estimated 93.398 s (10 iterations)
+Benchmarking polars/c1_fma_sum: Analyzing
+polars/c1_fma_sum       time:   [9.3150 s 9.3248 s 9.3335 s]
+                        thrpt:  [107.14 Melem/s 107.24 Melem/s 107.35 Melem/s]
+Benchmarking polars/c2_poly4_sum
+Benchmarking polars/c2_poly4_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 219.3s.
+Benchmarking polars/c2_poly4_sum: Collecting 10 samples in estimated 219.29 s (10 iterations)
+Benchmarking polars/c2_poly4_sum: Analyzing
+polars/c2_poly4_sum     time:   [21.831 s 21.906 s 21.961 s]
+                        thrpt:  [45.536 Melem/s 45.650 Melem/s 45.807 Melem/s]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) low mild
+Benchmarking polars/c3_sphere_filter_sum
+Benchmarking polars/c3_sphere_filter_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 174.0s.
+Benchmarking polars/c3_sphere_filter_sum: Collecting 10 samples in estimated 173.98 s (10 iterations)
+Benchmarking polars/c3_sphere_filter_sum: Analyzing
+polars/c3_sphere_filter_sum
+                        time:   [17.345 s 17.357 s 17.370 s]
+                        thrpt:  [57.570 Melem/s 57.612 Melem/s 57.654 Melem/s]
+Benchmarking polars/c4_weighted_sum
+Benchmarking polars/c4_weighted_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 279.2s.
+Benchmarking polars/c4_weighted_sum: Collecting 10 samples in estimated 279.22 s (10 iterations)
+Benchmarking polars/c4_weighted_sum: Analyzing
+polars/c4_weighted_sum  time:   [27.856 s 27.872 s 27.886 s]
+                        thrpt:  [35.861 Melem/s 35.879 Melem/s 35.899 Melem/s]
+Benchmarking polars/c5_filtered_fma_sum
+Benchmarking polars/c5_filtered_fma_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 142.1s.
+Benchmarking polars/c5_filtered_fma_sum: Collecting 10 samples in estimated 142.12 s (10 iterations)
+Benchmarking polars/c5_filtered_fma_sum: Analyzing
+polars/c5_filtered_fma_sum
+                        time:   [14.192 s 14.209 s 14.226 s]
+                        thrpt:  [70.292 Melem/s 70.376 Melem/s 70.464 Melem/s]
+Benchmarking polars/c6_poly12_sum
+Benchmarking polars/c6_poly12_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 939.7s.
+Benchmarking polars/c6_poly12_sum: Collecting 10 samples in estimated 939.68 s (10 iterations)
+error: bench failed, to rerun pass `--bench compute_benchmarks`
+
+Caused by:
+  process didn't exit successfully: `/home/ubuntu/craton-bolt/target-bench/release/deps/compute_benchmarks-c9213ef0fc67d40a --noplot --bench` (signal: 15, SIGTERM: termination signal)
+exit 101
+Benchmarking polars/c6_poly12_sum: Analyzing
+polars/c6_poly12_sum time: [93.97 s]
+ thrpt: [10.64 Melem/s]
+
+exit 0

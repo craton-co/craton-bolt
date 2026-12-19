@@ -1,0 +1,72 @@
+    Finished `bench` profile [optimized] target(s) in 0.15s
+     Running benches/compute_benchmarks.rs (target-bench/release/deps/compute_benchmarks-c9213ef0fc67d40a)
+Gnuplot not found, using plotters backend
+bench manifest: /home/ubuntu/craton-bolt/target/bench-manifests/compute_benchmarks-1794199958.json
+[compute-bench] craton-bolt equivalence vs DuckDB on 100000-row fixture…
+[compute-bench]   c1_fma_sum ✓ (47481.037365)
+[compute-bench]   c2_poly4_sum ✓ (28333.558922)
+[compute-bench]   c3_sphere_filter_sum ✓ (21555.105524)
+[compute-bench]   c4_weighted_sum ✓ (48486.618629)
+[compute-bench]   c5_filtered_fma_sum ✓ (8826.077436)
+[compute-bench]   c6_poly12_sum ✓ (142255.309294)
+[compute-bench] loading 1000000000 rows into Craton Bolt (one-time H2D)…
+[compute-bench] craton-bolt load + upload took 24.161186966s
+Benchmarking craton-bolt/c1_fma_sum
+Benchmarking craton-bolt/c1_fma_sum: Warming up for 3.0000 s
+Benchmarking craton-bolt/c1_fma_sum: Collecting 10 samples in estimated 11.493 s (110 iterations)
+Benchmarking craton-bolt/c1_fma_sum: Analyzing
+craton-bolt/c1_fma_sum  time:   [256.00 ms 256.04 ms 256.08 ms]
+                        thrpt:  [3.9050 Gelem/s 3.9056 Gelem/s 3.9063 Gelem/s]
+Benchmarking craton-bolt/c2_poly4_sum
+Benchmarking craton-bolt/c2_poly4_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 13.9s or enable flat sampling.
+Benchmarking craton-bolt/c2_poly4_sum: Collecting 10 samples in estimated 13.932 s (55 iterations)
+Benchmarking craton-bolt/c2_poly4_sum: Analyzing
+craton-bolt/c2_poly4_sum
+                        time:   [255.45 ms 255.52 ms 255.58 ms]
+                        thrpt:  [3.9126 Gelem/s 3.9135 Gelem/s 3.9146 Gelem/s]
+Benchmarking craton-bolt/c3_sphere_filter_sum
+Benchmarking craton-bolt/c3_sphere_filter_sum: Warming up for 3.0000 s
+Benchmarking craton-bolt/c3_sphere_filter_sum: Collecting 10 samples in estimated 10.124 s (20 iterations)
+Benchmarking craton-bolt/c3_sphere_filter_sum: Analyzing
+craton-bolt/c3_sphere_filter_sum
+                        time:   [543.71 ms 553.01 ms 571.38 ms]
+                        thrpt:  [1.7501 Gelem/s 1.8083 Gelem/s 1.8392 Gelem/s]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) high severe
+Benchmarking craton-bolt/c4_weighted_sum
+Benchmarking craton-bolt/c4_weighted_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 13.9s or enable flat sampling.
+Benchmarking craton-bolt/c4_weighted_sum: Collecting 10 samples in estimated 13.944 s (55 iterations)
+Benchmarking craton-bolt/c4_weighted_sum: Analyzing
+craton-bolt/c4_weighted_sum
+                        time:   [255.17 ms 257.15 ms 261.67 ms]
+                        thrpt:  [3.8217 Gelem/s 3.8887 Gelem/s 3.9190 Gelem/s]
+Found 3 outliers among 10 measurements (30.00%)
+  1 (10.00%) low severe
+  2 (20.00%) high severe
+Benchmarking craton-bolt/c5_filtered_fma_sum
+Benchmarking craton-bolt/c5_filtered_fma_sum: Warming up for 3.0000 s
+Benchmarking craton-bolt/c5_filtered_fma_sum: Collecting 10 samples in estimated 10.091 s (20 iterations)
+Benchmarking craton-bolt/c5_filtered_fma_sum: Analyzing
+craton-bolt/c5_filtered_fma_sum
+                        time:   [488.04 ms 504.00 ms 512.07 ms]
+                        thrpt:  [1.9529 Gelem/s 1.9841 Gelem/s 2.0490 Gelem/s]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) low severe
+Benchmarking craton-bolt/c6_poly12_sum
+Benchmarking craton-bolt/c6_poly12_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 14.6s or enable flat sampling.
+Benchmarking craton-bolt/c6_poly12_sum: Collecting 10 samples in estimated 14.648 s (55 iterations)
+Benchmarking craton-bolt/c6_poly12_sum: Analyzing
+craton-bolt/c6_poly12_sum
+                        time:   [254.48 ms 256.71 ms 261.01 ms]
+                        thrpt:  [3.8313 Gelem/s 3.8955 Gelem/s 3.9296 Gelem/s]
+Found 2 outliers among 10 measurements (20.00%)
+  1 (10.00%) low severe
+  1 (10.00%) high severe
+
+exit 0
