@@ -15,6 +15,7 @@
 #
 # Environment:
 #   REMOTE_DIR   destination directory on the host (default: ~/craton-bolt)
+#   EXT_DIR=<duckdb-bolt-extension checkout>  also ship it (ext/), for the `ext` phase
 #   OFFLINE=1    also ship target/amd-offline/{vendor,rust.tar.xz} (for hosts
 #                without crates.io / static.rust-lang.org access; build it with
 #                scripts/amd/make_offline_bundle.sh)
@@ -49,20 +50,29 @@ if [ "${OFFLINE:-0}" = "1" ]; then
     echo "packing offline bundle ..."
     tar --force-local -czf "$STAGE/offline.tar.gz" -C target/amd-offline vendor rust.tar.xz
 fi
+# The DuckDB extension checkout (EXT_DIR), unpacked next to the engine as ext/ for `remote.sh ext`.
+if [ -n "${EXT_DIR:-}" ]; then
+    echo "packing extension $EXT_DIR ..."
+    ( cd "$EXT_DIR" && git ls-files -co --exclude-standard | grep -v '^\(target\|build\|venv\)/' \
+        | while IFS= read -r f; do [ -e "$f" ] && echo "$f"; done > "$STAGE/ext_files.txt" \
+      && tar --force-local -czf "$STAGE/ext.tar.gz" -T "$STAGE/ext_files.txt" )
+fi
 ls -la "$STAGE"
 
 "${SSH[@]}" "$HOST" "mkdir -p $REMOTE_DIR"
 "${SCP[@]}" "$TAR" "$HOST:$REMOTE_DIR/"
 [ -f "$STAGE/offline.tar.gz" ] && "${SCP[@]}" "$STAGE/offline.tar.gz" "$HOST:$REMOTE_DIR/"
+[ -f "$STAGE/ext.tar.gz" ] && "${SCP[@]}" "$STAGE/ext.tar.gz" "$HOST:$REMOTE_DIR/"
 "${SSH[@]}" "$HOST" "cd $REMOTE_DIR && tar -xzf bolt-src.tar.gz && rm bolt-src.tar.gz && \
     if [ -f offline.tar.gz ]; then mkdir -p offline && tar -xzf offline.tar.gz && mv rust.tar.xz offline/ && rm offline.tar.gz; fi && \
+    if [ -f ext.tar.gz ]; then rm -rf ext && mkdir ext && tar -xzf ext.tar.gz -C ext && rm ext.tar.gz; fi && \
     sed -i 's/\r\$//' scripts/amd/*.sh scripts/amd/*.py && chmod +x scripts/amd/*.sh && echo unpacked into \$(pwd)"
 
 if [ $# -gt 0 ]; then
     STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
     OUT="bolt-amd-results/$STAMP"
     "${SSH[@]}" "$HOST" "mkdir -p ~/$OUT && cd $REMOTE_DIR && \
-        OUT=\$HOME/$OUT OFFLINE=${OFFLINE:-0} nohup scripts/amd/remote.sh $* > ~/$OUT/nohup.log 2>&1 < /dev/null & echo started pid \$!"
+        OUT=\$HOME/$OUT OFFLINE=${OFFLINE:-0} EXT_SCALES='${EXT_SCALES:-1e8 1e9}' BOLT_SCALES='${BOLT_SCALES:-1e8 1e9}' BENCH_SECS=${BENCH_SECS:-20} EXT_REPS=${EXT_REPS:-5} nohup scripts/amd/remote.sh $* > ~/$OUT/nohup.log 2>&1 < /dev/null & echo started pid \$!"
     echo
     echo "follow:  ${SSH[*]} $HOST 'tail -f ~/$OUT/run.log'"
     echo "fetch:   scripts/amd/fetch.sh $HOST $KEY $STAMP"

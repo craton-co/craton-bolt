@@ -83,3 +83,32 @@ Short on time: `BENCH_SECS=5` cuts the measurement window of `bench`;
 | `could not detect the device's gfx target` | `BOLT_HIP_ARCH=gfx942` (from `rocminfo`) |
 | wrong float results only | rerun with `BOLT_HIP_SAFE_FP_ATOMICS=1` |
 | a test binary times out | kernel hang: note the binary/test, capture with `BOLT_HIP_DUMP_DIR`, continue with the other phases |
+
+## DuckDB extension: GPU vs DuckDB CPU vs Polars (`ext` phase)
+
+The extension checkout (`duckdb-bolt-extension`) ships next to the engine and is built against it
+(`--no-default-features --features hip`, `craton-bolt` patched to the shipped tree):
+
+```bash
+EXT_DIR=/path/to/duckdb-bolt-extension scripts/amd/push.sh user@HOST KEY ext
+EXT_SCALES="1e8 1e9 4e9" EXT_DIR=... scripts/amd/push.sh user@HOST KEY ext   # bigger tables
+```
+
+The phase creates `~/bolt-ext-venv` (duckdb 2.0.0, polars, pyarrow, sqllogictest runner), builds
+`libbolt.so`, appends DuckDB's footer (`pack_ext.sh`), loads it (`ext/smoke.txt` must show a
+`rocm`/`hip` device), runs the ten sqllogictests (`ext/sqllogic.txt`; `bolt_sandbox.test` fails in
+the Python runner on any platform because that runner needs external access), then runs
+`ext_bench.py` per scale. Scales whose table does not fit in host RAM run Bolt-only with chunked
+upload (`--chunk`, correctness checked against a DuckDB view of the same generator) plus a
+CPU-baseline run on the largest row count RAM allows.
+
+Results land in `ext/ext_<rows>.json`; `ext/ext_summary.md` has the tables. The article is
+generated from the JSON, headline included:
+
+```bash
+scripts/amd/fetch.sh HOST KEY latest
+python scripts/amd/make_article.py article docs/ARTICLE_GPU_DUCKDB.md amd-results/<stamp>/ext/ext_*.json
+```
+
+The headline only claims what the data shows: the largest run where the three headline group-bys
+ran on the GPU, matched DuckDB, and beat it.
