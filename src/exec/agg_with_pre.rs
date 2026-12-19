@@ -2411,7 +2411,7 @@ where
 
     let block = BLOCK_SIZE;
     let mut n_rows_u32: u32 = n_rows_to_u32(n_rows)?;
-    let grid_x = crate::exec::launch::grid_x_for(n_rows_u32, block);
+    let grid_x = crate::exec::launch::reduction_grid_x(n_rows_u32, block);
     let partials = GpuVec::<TAcc>::zeros(grid_x as usize)?;
 
     let module = module_cache::get_or_build_module(

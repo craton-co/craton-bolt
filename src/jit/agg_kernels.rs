@@ -397,9 +397,9 @@ fn emit_reduction_kernel(op: ReduceOp, dtype: DataType, with_validity: bool) -> 
 
     // Register declarations. We use generous counts because PTX `.reg`
     // declarations only allocate names, not real hardware registers.
-    writeln!(ptx, "\t.reg .pred  %p<8>;").map_err(write_err)?;
-    writeln!(ptx, "\t.reg .b32   %r<16>;").map_err(write_err)?;
-    writeln!(ptx, "\t.reg .b64   %rd<24>;").map_err(write_err)?;
+    writeln!(ptx, "\t.reg .pred  %p<10>;").map_err(write_err)?;
+    writeln!(ptx, "\t.reg .b32   %r<20>;").map_err(write_err)?;
+    writeln!(ptx, "\t.reg .b64   %rd<30>;").map_err(write_err)?;
     // The general-purpose banks above already cover the b32 (`%r`) and b64
     // (`%rd`) classes. An INTEGER accumulator/input shares those banks (the
     // body emits `%r`/`%rd` names for both index math and the accumulated
@@ -422,33 +422,50 @@ fn emit_reduction_kernel(op: ReduceOp, dtype: DataType, with_validity: bool) -> 
     }
     writeln!(ptx).map_err(write_err)?;
 
-    // Compute global thread index: gid = ctaid.x * ntid.x + tid.x
+    // Compute global thread index and grid stride:
+    // gid = ctaid.x * ntid.x + tid.x
+    // stride = nctaid.x * ntid.x
     writeln!(ptx, "\tmov.u32 %r0, %ctaid.x;").map_err(write_err)?;
     writeln!(ptx, "\tmov.u32 %r1, %ntid.x;").map_err(write_err)?;
     writeln!(ptx, "\tmov.u32 %r2, %tid.x;").map_err(write_err)?;
     writeln!(ptx, "\tmad.lo.s32 %r3, %r0, %r1, %r2;").map_err(write_err)?;
     writeln!(ptx, "\tld.param.u32 %r4, [{}_param_2];", entry).map_err(write_err)?;
+    writeln!(ptx, "\tmov.u32 %r5, %nctaid.x;").map_err(write_err)?;
+    writeln!(ptx, "\tmul.lo.u32 %r5, %r5, %r1;").map_err(write_err)?;
 
-    // Load this thread's value (or the identity if it's past the end).
+    // Load source column pointer.
     writeln!(ptx, "\tld.param.u64 %rd0, [{}_param_0];", entry).map_err(write_err)?;
     writeln!(ptx, "\tcvta.to.global.u64 %rd0, %rd0;").map_err(write_err)?;
+
+    // Validity base pointer if present.
+    if with_validity {
+        writeln!(ptx, "\tld.param.u64 %rd14, [{}_param_3];", entry).map_err(write_err)?;
+        writeln!(ptx, "\tcvta.to.global.u64 %rd14, %rd14;").map_err(write_err)?;
+    }
+
+    // Initialize per-thread accumulator with identity.
+    writeln!(
+        ptx,
+        "\tmov.{} %{}0, {};",
+        acc_imm_ty, acc_reg_class, identity
+    )
+    .map_err(write_err)?;
+
+    // Grid-stride loop: each thread strides through the input column accumulating into %{acc_reg_class}0.
+    writeln!(ptx, "STRIDE_LOOP:").map_err(write_err)?;
     writeln!(ptx, "\tsetp.ge.u32 %p0, %r3, %r4;").map_err(write_err)?;
-    writeln!(ptx, "\t@%p0 bra LOAD_IDENTITY;").map_err(write_err)?;
+    writeln!(ptx, "\t@%p0 bra STRIDE_DONE;").map_err(write_err)?;
 
     // Validity gate (only in the `_with_validity` variant): an in-range row
     // whose Arrow validity bit is 0 is NULL — fold it to the identity rather
-    // than reading garbage at the masked slot. The bitmap is Arrow LE packed
-    // bits (bit `tid % 8` of byte `tid / 8`). Uses high registers / %p7 to
-    // stay clear of the reduction body's namespace.
+    // than reading garbage at the masked slot.
     if with_validity {
-        writeln!(ptx, "\tld.param.u64 %rd15, [{}_param_3];", entry).map_err(write_err)?;
-        writeln!(ptx, "\tcvta.to.global.u64 %rd15, %rd15;").map_err(write_err)?;
         // byte_idx = tid >> 3 ; bit_off = tid & 7
         writeln!(ptx, "\tshr.u32 %r12, %r3, 3;").map_err(write_err)?;
         writeln!(ptx, "\tand.b32 %r13, %r3, 7;").map_err(write_err)?;
         // addr = validity_ptr + byte_idx
         writeln!(ptx, "\tmul.wide.u32 %rd16, %r12, 1;").map_err(write_err)?;
-        writeln!(ptx, "\tadd.s64 %rd15, %rd15, %rd16;").map_err(write_err)?;
+        writeln!(ptx, "\tadd.s64 %rd15, %rd14, %rd16;").map_err(write_err)?;
         // byte = ld.global.u8 ; bit = bfe.u32(byte, bit_off, 1)
         writeln!(ptx, "\tld.global.u8 %r14, [%rd15];").map_err(write_err)?;
         writeln!(ptx, "\tbfe.u32 %r15, %r14, %r13, 1;").map_err(write_err)?;
@@ -456,6 +473,7 @@ fn emit_reduction_kernel(op: ReduceOp, dtype: DataType, with_validity: bool) -> 
         writeln!(ptx, "\tsetp.eq.s32 %p7, %r15, 0;").map_err(write_err)?;
         writeln!(ptx, "\t@%p7 bra LOAD_IDENTITY;").map_err(write_err)?;
     }
+
     // Address arithmetic for the source-column load uses the *input* element
     // size (the source array is laid out at input dtype, not accumulator).
     writeln!(
@@ -480,7 +498,7 @@ fn emit_reduction_kernel(op: ReduceOp, dtype: DataType, with_validity: bool) -> 
         .map_err(write_err)?;
         writeln!(
             ptx,
-            "\tcvt.{acc}.{inp} %{arc}0, %{irc}0;",
+            "\tcvt.{acc}.{inp} %{arc}4, %{irc}0;",
             acc = acc_imm_ty,
             inp = input_load_suffix,
             arc = acc_reg_class,
@@ -491,21 +509,27 @@ fn emit_reduction_kernel(op: ReduceOp, dtype: DataType, with_validity: bool) -> 
         // Same-width load from a read-only input — use .nc.
         writeln!(
             ptx,
-            "\tld.global.nc.{} %{}0, [%rd2];",
+            "\tld.global.nc.{} %{}4, [%rd2];",
             acc_load_suffix, acc_reg_class
         )
         .map_err(write_err)?;
     }
-    writeln!(ptx, "\tbra AFTER_LOAD;").map_err(write_err)?;
-    writeln!(ptx, "LOAD_IDENTITY:").map_err(write_err)?;
-    // Identity is in accumulator dtype.
-    writeln!(
-        ptx,
-        "\tmov.{} %{}0, {};",
-        acc_imm_ty, acc_reg_class, identity
-    )
-    .map_err(write_err)?;
-    writeln!(ptx, "AFTER_LOAD:").map_err(write_err)?;
+    let (d, a, b) = (
+        format!("%{acc_reg_class}0"),
+        format!("%{acc_reg_class}0"),
+        format!("%{acc_reg_class}4"),
+    );
+    ptx.push_str(&combine_lines(op, acc_dtype, &combine, &d, &a, &b));
+    writeln!(ptx, "\tbra STRIDE_NEXT;").map_err(write_err)?;
+
+    if with_validity {
+        writeln!(ptx, "LOAD_IDENTITY:").map_err(write_err)?;
+    }
+
+    writeln!(ptx, "STRIDE_NEXT:").map_err(write_err)?;
+    writeln!(ptx, "\tadd.u32 %r3, %r3, %r5;").map_err(write_err)?;
+    writeln!(ptx, "\tbra STRIDE_LOOP;").map_err(write_err)?;
+    writeln!(ptx, "STRIDE_DONE:").map_err(write_err)?;
 
     // Stash the value into shared memory. Shared memory is sized and indexed
     // by the accumulator element size, not the input element size.

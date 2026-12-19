@@ -1,5 +1,6 @@
 ---
 source: tests/ptx_golden_tests.rs
+assertion_line: 1669
 ---
 .version 7.5
 .target sm_70
@@ -13,9 +14,9 @@ source: tests/ptx_golden_tests.rs
 	.param .u32 bolt_reduce_param_2
 )
 {
-	.reg .pred  %p<8>;
-	.reg .b32   %r<16>;
-	.reg .b64   %rd<24>;
+	.reg .pred  %p<10>;
+	.reg .b32   %r<20>;
+	.reg .b64   %rd<30>;
 	.reg .b64   %rl<8>;
 	.reg .b32   %rv<4>;
 
@@ -24,18 +25,24 @@ source: tests/ptx_golden_tests.rs
 	mov.u32 %r{2}, %tid.x;
 	mad.lo.s32 %r{3}, %r{0}, %r{1}, %r{2};
 	ld.param.u32 %r{4}, [bolt_reduce_param_2];
+	mov.u32 %r{5}, %nctaid.x;
+	mul.lo.u32 %r{5}, %r{5}, %r{1};
 	ld.param.u64 %rd{0}, [bolt_reduce_param_0];
 	cvta.to.global.u64 %rd{0}, %rd{0};
+	mov.s64 %rl{0}, 0;
+STRIDE_LOOP:
 	setp.ge.u32 %p{0}, %r{3}, %r{4};
-	@%p{0} bra LOAD_IDENTITY;
+	@%p{0} bra STRIDE_DONE;
 	mul.wide.u32 %rd{1}, %r{3}, 4;
 	add.s64 %rd{2}, %rd{0}, %rd{1};
 	ld.global.nc.s32 %rv0, [%rd{2}];
-	cvt.s64.s32 %rl{0}, %rv0;
-	bra AFTER_LOAD;
-LOAD_IDENTITY:
-	mov.s64 %rl{0}, 0;
-AFTER_LOAD:
+	cvt.s64.s32 %rl{1}, %rv0;
+	add.s64 %rl{0}, %rl{0}, %rl{1};
+	bra STRIDE_NEXT;
+STRIDE_NEXT:
+	add.u32 %r{3}, %r{3}, %r{5};
+	bra STRIDE_LOOP;
+STRIDE_DONE:
 	mul.wide.u32 %rd{3}, %r{2}, 8;
 	mov.u64 %rd{4}, sdata;
 	add.s64 %rd{5}, %rd{4}, %rd{3};
@@ -44,65 +51,65 @@ AFTER_LOAD:
 	setp.lt.s32 %p{1}, %r{2}, 128;
 	@!%p{1} bra SKIP_ADD_0;
 	add.s64 %rd{6}, %rd{5}, 1024;
-	ld.shared.s64 %rl{1}, [%rd{6}];
-	ld.shared.s64 %rl{2}, [%rd{5}];
-	add.s64 %rl{3}, %rl{2}, %rl{1};
-	st.shared.s64 [%rd{5}], %rl{3};
+	ld.shared.s64 %rl{2}, [%rd{6}];
+	ld.shared.s64 %rl{3}, [%rd{5}];
+	add.s64 %rl{4}, %rl{3}, %rl{2};
+	st.shared.s64 [%rd{5}], %rl{4};
 SKIP_ADD_0:
 	bar.sync 0;
 	setp.lt.s32 %p{2}, %r{2}, 64;
 	@!%p{2} bra SKIP_ADD_1;
 	add.s64 %rd{6}, %rd{5}, 512;
-	ld.shared.s64 %rl{1}, [%rd{6}];
-	ld.shared.s64 %rl{2}, [%rd{5}];
-	add.s64 %rl{3}, %rl{2}, %rl{1};
-	st.shared.s64 [%rd{5}], %rl{3};
+	ld.shared.s64 %rl{2}, [%rd{6}];
+	ld.shared.s64 %rl{3}, [%rd{5}];
+	add.s64 %rl{4}, %rl{3}, %rl{2};
+	st.shared.s64 [%rd{5}], %rl{4};
 SKIP_ADD_1:
 	bar.sync 0;
 	setp.lt.s32 %p{3}, %r{2}, 32;
 	@!%p{3} bra SKIP_ADD_2;
 	add.s64 %rd{6}, %rd{5}, 256;
-	ld.shared.s64 %rl{1}, [%rd{6}];
-	ld.shared.s64 %rl{2}, [%rd{5}];
-	add.s64 %rl{3}, %rl{2}, %rl{1};
-	st.shared.s64 [%rd{5}], %rl{3};
+	ld.shared.s64 %rl{2}, [%rd{6}];
+	ld.shared.s64 %rl{3}, [%rd{5}];
+	add.s64 %rl{4}, %rl{3}, %rl{2};
+	st.shared.s64 [%rd{5}], %rl{4};
 SKIP_ADD_2:
 	bar.sync 0;
 	setp.ge.u32 %p{4}, %r{2}, 32;
 	@%p{4} bra DONE;
-	ld.shared.s64 %rl{4}, [%rd{5}];
-	mov.b64 {%r{5}, %r{6}}, %rl{4};
-	shfl.sync.down.b32 %r{7}, %r{5}, 16, 0x1f, 0xffffffff;
+	ld.shared.s64 %rl{5}, [%rd{5}];
+	mov.b64 {%r{6}, %r{7}}, %rl{5};
 	shfl.sync.down.b32 %r{8}, %r{6}, 16, 0x1f, 0xffffffff;
-	mov.b64 %rl{5}, {%r{7}, %r{8}};
-	add.s64 %rl{4}, %rl{4}, %rl{5};
-	mov.b64 {%r{5}, %r{6}}, %rl{4};
-	shfl.sync.down.b32 %r{7}, %r{5}, 8, 0x1f, 0xffffffff;
+	shfl.sync.down.b32 %r{9}, %r{7}, 16, 0x1f, 0xffffffff;
+	mov.b64 %rl{6}, {%r{8}, %r{9}};
+	add.s64 %rl{5}, %rl{5}, %rl{6};
+	mov.b64 {%r{6}, %r{7}}, %rl{5};
 	shfl.sync.down.b32 %r{8}, %r{6}, 8, 0x1f, 0xffffffff;
-	mov.b64 %rl{5}, {%r{7}, %r{8}};
-	add.s64 %rl{4}, %rl{4}, %rl{5};
-	mov.b64 {%r{5}, %r{6}}, %rl{4};
-	shfl.sync.down.b32 %r{7}, %r{5}, 4, 0x1f, 0xffffffff;
+	shfl.sync.down.b32 %r{9}, %r{7}, 8, 0x1f, 0xffffffff;
+	mov.b64 %rl{6}, {%r{8}, %r{9}};
+	add.s64 %rl{5}, %rl{5}, %rl{6};
+	mov.b64 {%r{6}, %r{7}}, %rl{5};
 	shfl.sync.down.b32 %r{8}, %r{6}, 4, 0x1f, 0xffffffff;
-	mov.b64 %rl{5}, {%r{7}, %r{8}};
-	add.s64 %rl{4}, %rl{4}, %rl{5};
-	mov.b64 {%r{5}, %r{6}}, %rl{4};
-	shfl.sync.down.b32 %r{7}, %r{5}, 2, 0x1f, 0xffffffff;
+	shfl.sync.down.b32 %r{9}, %r{7}, 4, 0x1f, 0xffffffff;
+	mov.b64 %rl{6}, {%r{8}, %r{9}};
+	add.s64 %rl{5}, %rl{5}, %rl{6};
+	mov.b64 {%r{6}, %r{7}}, %rl{5};
 	shfl.sync.down.b32 %r{8}, %r{6}, 2, 0x1f, 0xffffffff;
-	mov.b64 %rl{5}, {%r{7}, %r{8}};
-	add.s64 %rl{4}, %rl{4}, %rl{5};
-	mov.b64 {%r{5}, %r{6}}, %rl{4};
-	shfl.sync.down.b32 %r{7}, %r{5}, 1, 0x1f, 0xffffffff;
+	shfl.sync.down.b32 %r{9}, %r{7}, 2, 0x1f, 0xffffffff;
+	mov.b64 %rl{6}, {%r{8}, %r{9}};
+	add.s64 %rl{5}, %rl{5}, %rl{6};
+	mov.b64 {%r{6}, %r{7}}, %rl{5};
 	shfl.sync.down.b32 %r{8}, %r{6}, 1, 0x1f, 0xffffffff;
-	mov.b64 %rl{5}, {%r{7}, %r{8}};
-	add.s64 %rl{4}, %rl{4}, %rl{5};
+	shfl.sync.down.b32 %r{9}, %r{7}, 1, 0x1f, 0xffffffff;
+	mov.b64 %rl{6}, {%r{8}, %r{9}};
+	add.s64 %rl{5}, %rl{5}, %rl{6};
 	setp.ne.s32 %p{5}, %r{2}, 0;
 	@%p{5} bra DONE;
 	ld.param.u64 %rd{7}, [bolt_reduce_param_1];
 	cvta.to.global.u64 %rd{7}, %rd{7};
 	mul.wide.u32 %rd{8}, %r{0}, 8;
 	add.s64 %rd{9}, %rd{7}, %rd{8};
-	st.global.s64 [%rd{9}], %rl{4};
+	st.global.s64 [%rd{9}], %rl{5};
 DONE:
 	ret;
 }
