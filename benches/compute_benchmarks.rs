@@ -24,6 +24,8 @@
 //! (cross-engine disagreement panics), then timed at h2o's "small" scale.
 //! Gated on `BOLT_BENCH_GPU=1` for the device path.
 
+#[path = "support/knobs.rs"]
+mod knobs;
 #[path = "support/manifest.rs"]
 mod manifest;
 
@@ -36,9 +38,13 @@ use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion
 
 use craton_bolt::REL_TOL_TEST as REL_TOL;
 
-const BENCH_ROWS: usize = 10_000_000;
 const VERIFY_ROWS: usize = 100_000;
-const MEASUREMENT_SECS: u64 = 20;
+
+/// Timed scale: 10 M rows unless `BOLT_COMPUTE_ROWS` overrides it. Four
+/// Float64 columns = 32 bytes/row (1e9 rows = 32 GB of device data).
+fn bench_rows() -> usize {
+    knobs::rows("BOLT_COMPUTE_ROWS", 10_000_000)
+}
 
 // --- Queries (no GROUP BY → no hash table; pure compute/bandwidth) ---------
 
@@ -90,17 +96,22 @@ fn unit(i: usize, mult: u64) -> f64 {
     let h = (i as u64).wrapping_mul(mult) as u32;
     (h as f64) / (u32::MAX as f64 + 1.0)
 }
+const A_MULT: u64 = 0x9E37_79B1;
+const B_MULT: u64 = 0x0001_9E27;
+const C_MULT: u64 = 0x85EB_CA77;
+const D_MULT: u64 = 0xC2B2_AE3D;
+
 fn a(i: usize) -> f64 {
-    unit(i, 0x9E37_79B1)
+    unit(i, A_MULT)
 }
 fn b(i: usize) -> f64 {
-    unit(i, 0x0001_9E27)
+    unit(i, B_MULT)
 }
 fn c(i: usize) -> f64 {
-    unit(i, 0x85EB_CA77)
+    unit(i, C_MULT)
 }
 fn d(i: usize) -> f64 {
-    unit(i, 0xC2B2_AE3D)
+    unit(i, D_MULT)
 }
 
 fn arrow_batch(n: usize) -> RecordBatch {
@@ -146,6 +157,42 @@ fn duckdb_conn(n: usize) -> duckdb::Connection {
         app.flush().expect("flush");
     }
     conn
+}
+
+/// [`duckdb_conn`]'s table generated inside DuckDB from `range(n)` with the
+/// identical formula (exact: a 32-bit integer over 2^32), for scales where the
+/// row-at-a-time appender would take hours.
+fn duckdb_conn_sql(n: usize) -> duckdb::Connection {
+    let conn = duckdb::Connection::open_in_memory().expect("duckdb open");
+    conn.execute_batch(&duckdb_generate_sql("x", n)).expect("generate x");
+    conn
+}
+
+fn duckdb_generate_sql(table: &str, n: usize) -> String {
+    let u = |m: u64| format!("({})::DOUBLE / 4294967296.0", knobs::duck_low32(m));
+    format!(
+        "CREATE TABLE {table} AS SELECT {} AS a, {} AS b, {} AS c, {} AS d FROM range({n}) t(i);",
+        u(A_MULT),
+        u(B_MULT),
+        u(C_MULT),
+        u(D_MULT)
+    )
+}
+
+fn verify_duckdb_sql_generator() {
+    let conn = duckdb_conn(VERIFY_ROWS);
+    conn.execute_batch(&duckdb_generate_sql("y", VERIFY_ROWS))
+        .expect("generate y");
+    let diff: i64 = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM (SELECT * FROM x EXCEPT ALL SELECT * FROM y)) \
+                  + (SELECT COUNT(*) FROM (SELECT * FROM y EXCEPT ALL SELECT * FROM x))",
+            [],
+            |r| r.get(0),
+        )
+        .expect("diff");
+    assert_eq!(diff, 0, "DuckDB SQL generator diverges from the Rust generator");
+    eprintln!("[compute-bench] DuckDB SQL generator matches the Rust generator");
 }
 
 // --- Per-engine scalar executors ------------------------------------------
@@ -223,6 +270,7 @@ fn close_enough(x: f64, y: f64) -> bool {
 
 fn verify_polars_vs_duckdb() {
     eprintln!("[compute-bench] verifying Polars ⇄ DuckDB on {VERIFY_ROWS}-row fixture…");
+    verify_duckdb_sql_generator();
     let p = polars_df(VERIFY_ROWS);
     let dk = duckdb_conn(VERIFY_ROWS);
     for (name, sql) in QUERIES {
@@ -239,11 +287,16 @@ fn verify_polars_vs_duckdb() {
 // --- Criterion groups -----------------------------------------------------
 
 fn bench_polars_group(c: &mut Criterion) {
-    eprintln!("[compute-bench] loading {BENCH_ROWS} rows into Polars…");
-    let df = polars_df(BENCH_ROWS);
+    if !knobs::engine_on("polars") {
+        return;
+    }
+    let rows = bench_rows();
+    eprintln!("[compute-bench] loading {rows} rows into Polars…");
+    let df = polars_df(rows);
     let mut g = c.benchmark_group("polars");
-    g.throughput(Throughput::Elements(BENCH_ROWS as u64));
-    g.measurement_time(Duration::from_secs(MEASUREMENT_SECS));
+    g.throughput(Throughput::Elements(rows as u64));
+    g.measurement_time(Duration::from_secs(knobs::measurement_secs()));
+    g.sample_size(knobs::sample_size());
     for (name, sql) in QUERIES {
         g.bench_function(*name, |b| b.iter(|| black_box(polars_scalar(&df, sql))));
     }
@@ -251,11 +304,16 @@ fn bench_polars_group(c: &mut Criterion) {
 }
 
 fn bench_duckdb_group(c: &mut Criterion) {
-    eprintln!("[compute-bench] loading {BENCH_ROWS} rows into DuckDB…");
-    let conn = duckdb_conn(BENCH_ROWS);
+    if !knobs::engine_on("duckdb") {
+        return;
+    }
+    let rows = bench_rows();
+    eprintln!("[compute-bench] generating {rows} rows inside DuckDB…");
+    let conn = duckdb_conn_sql(rows);
     let mut g = c.benchmark_group("duckdb");
-    g.throughput(Throughput::Elements(BENCH_ROWS as u64));
-    g.measurement_time(Duration::from_secs(MEASUREMENT_SECS));
+    g.throughput(Throughput::Elements(rows as u64));
+    g.measurement_time(Duration::from_secs(knobs::measurement_secs()));
+    g.sample_size(knobs::sample_size());
     for (name, sql) in QUERIES {
         g.bench_function(*name, |b| b.iter(|| black_box(duckdb_scalar(&conn, sql))));
     }
@@ -263,6 +321,9 @@ fn bench_duckdb_group(c: &mut Criterion) {
 }
 
 fn bench_bolt_group(c: &mut Criterion) {
+    if !knobs::engine_on("bolt") {
+        return;
+    }
     if std::env::var("BOLT_BENCH_GPU").ok().as_deref() != Some("1") {
         eprintln!("[compute-bench] skipping craton-bolt (set BOLT_BENCH_GPU=1)");
         return;
@@ -270,7 +331,7 @@ fn bench_bolt_group(c: &mut Criterion) {
     let mut engine = match craton_bolt::Engine::new() {
         Ok(e) => e,
         Err(err) => {
-            eprintln!("[compute-bench] skipping craton-bolt: CUDA init failed: {err}");
+            eprintln!("[compute-bench] skipping craton-bolt: GPU init failed: {err}");
             return;
         }
     };
@@ -291,13 +352,17 @@ fn bench_bolt_group(c: &mut Criterion) {
     }
     drop(verify_duck);
 
-    eprintln!("[compute-bench] loading {BENCH_ROWS} rows into Craton Bolt (one-time H2D)…");
+    let rows = bench_rows();
+    eprintln!("[compute-bench] loading {rows} rows into Craton Bolt (one-time H2D)…");
+    let t0 = std::time::Instant::now();
     engine
-        .replace_table("x", arrow_batch(BENCH_ROWS))
+        .replace_table("x", arrow_batch(rows))
         .expect("replace bench");
+    eprintln!("[compute-bench] craton-bolt load + upload took {:?}", t0.elapsed());
     let mut g = c.benchmark_group("craton-bolt");
-    g.throughput(Throughput::Elements(BENCH_ROWS as u64));
-    g.measurement_time(Duration::from_secs(MEASUREMENT_SECS));
+    g.throughput(Throughput::Elements(rows as u64));
+    g.measurement_time(Duration::from_secs(knobs::measurement_secs()));
+    g.sample_size(knobs::sample_size());
     for (name, sql) in QUERIES {
         g.bench_function(*name, |b| {
             b.iter_batched(
@@ -313,7 +378,9 @@ fn bench_bolt_group(c: &mut Criterion) {
 fn bench_entry(c: &mut Criterion) {
     use std::sync::Once;
     static VERIFY_ONCE: Once = Once::new();
-    VERIFY_ONCE.call_once(verify_polars_vs_duckdb);
+    if knobs::engine_on("polars") && knobs::engine_on("duckdb") {
+        VERIFY_ONCE.call_once(verify_polars_vs_duckdb);
+    }
     bench_polars_group(c);
     bench_duckdb_group(c);
     bench_bolt_group(c);
@@ -328,6 +395,14 @@ fn write_manifest(_: &mut Criterion) {
             manifest::Axis {
                 name: "workload",
                 value: "compute-bound fused expressions".into(),
+            },
+            manifest::Axis {
+                name: "rows",
+                value: format!("{} timed / {VERIFY_ROWS} verification", bench_rows()),
+            },
+            manifest::Axis {
+                name: "engines",
+                value: std::env::var("BOLT_BENCH_ENGINES").unwrap_or_else(|_| "all".into()),
             },
             manifest::Axis {
                 name: "transfer_included",

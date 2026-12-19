@@ -379,7 +379,15 @@ impl<'a> Ctx<'a> {
                 let a = self.addr_int(op, true, extra)?;
                 Ok(format!("(({q}{ct}*)(bolt_smem + (bu32)({a})))"))
             }
-            "global" | "generic" => {
+            "global" => {
+                // `.global` accesses get a global-address-space pointer on
+                // AMD (`global_load`/`global_store`), not a flat one: the
+                // address arrives as a 64-bit integer, from which the
+                // compiler cannot infer the space itself.
+                let a = self.addr_int(op, false, extra)?;
+                Ok(format!("((BOLT_GLOBAL {q}{ct}*)({a}))"))
+            }
+            "generic" => {
                 let a = self.addr_int(op, false, extra)?;
                 Ok(format!("(({q}{ct}*)({a}))"))
             }
@@ -1193,9 +1201,11 @@ impl<'a> Ctx<'a> {
     fn atom(&mut self, i: &Inst) -> Result<String, String> {
         let is_red = i.root() == "red";
         let t = self.last_ty(i)?;
+        // Atomics take generic pointers (the HIP/CUDA atomic overloads do not
+        // accept address-space-qualified ones).
         let space = match Self::space(i) {
             "shared" => "shared",
-            "global" | "generic" => "global",
+            "global" | "generic" => "generic",
             other => return self.err(i, format!("atomics on .{other} are not supported")),
         };
         let op = ["add", "min", "max", "cas", "exch", "and", "or", "xor", "inc", "dec"]

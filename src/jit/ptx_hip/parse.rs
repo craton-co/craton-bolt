@@ -154,9 +154,6 @@ impl P {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos).map(|t| &t.tok)
     }
-    fn peek_at(&self, k: usize) -> Option<&Tok> {
-        self.toks.get(self.pos + k).map(|t| &t.tok)
-    }
     fn line(&self) -> usize {
         self.toks
             .get(self.pos)
@@ -310,9 +307,8 @@ fn parse_operand_atom(p: &mut P, regs: &HashSet<String>) -> Result<Operand, Stri
                 other => return p.err(format!("bad address operand {other:?}")),
             };
             let mut offset = 0i64;
-            if p.eat_p('+') {
-                offset = p.num()? as i64;
-            } else if p.peek() == Some(&Tok::P('-')) {
+            // `[base+imm]`, or `[base-imm]` (the sign is part of the number).
+            if p.eat_p('+') || p.peek() == Some(&Tok::P('-')) {
                 offset = p.num()? as i64;
             }
             p.expect_p(']')?;
@@ -551,7 +547,6 @@ pub fn parse_module(src: &str) -> Result<Module, String> {
                 }
             }
         }
-        let _ = p.peek_at(0);
     }
     Ok(m)
 }

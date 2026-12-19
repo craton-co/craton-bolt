@@ -32,7 +32,8 @@ stability, or availability matter.
 
 ## Hardware / toolkit requirements (hard requirements)
 
-Running anything beyond a type-check requires an NVIDIA GPU and CUDA toolkit:
+Running anything beyond a type-check requires an NVIDIA GPU and CUDA toolkit,
+or — experimentally — an AMD GPU with ROCm (see *AMD GPUs* below):
 
 - **GPU compute capability ≥ 7.0 (`sm_70`, Volta or newer).** The emitted PTX
   declares `.target sm_70`; older GPUs (Pascal `sm_6x` and below) are not
@@ -54,6 +55,23 @@ Running anything beyond a type-check requires an NVIDIA GPU and CUDA toolkit:
 | Windows x86_64 (MSVC) | Supported |
 | macOS (any arch) | **Not supported** — Apple dropped CUDA in 2019. `cuda-stub` type-check only. |
 | ARM aarch64 (Jetson) | In theory supported; **not tested**. |
+| Linux x86_64 + AMD GPU (ROCm 6/7) | **Experimental** (`--features hip`). See below. |
+
+### AMD GPUs (`--features hip`)
+
+The `hip` backend translates every PTX kernel to HIP C++ and compiles it with
+hiprtc ([`docs/AMD_GPU.md`](AMD_GPU.md)). What it does not yet have:
+
+- **A run on AMD silicon.** The translator is validated by running the whole
+  GPU suite through it on NVIDIA (NVRTC oracle) and by compiling every kernel
+  with ROCm 7.2's hiprtc for gfx90a / gfx942 / gfx1100; the runtime shim and
+  wavefront behaviour are not yet exercised on an AMD device.
+- **AMD performance tuning.** Block sizes, shared-memory tiling and the
+  32-lane reduction trees are the NVIDIA choices.
+- **First-use compile cost.** hiprtc compiles each new kernel shape with clang
+  (tens to hundreds of ms); code objects are cached on disk
+  (`BOLT_HIP_CACHE_DIR`) so later processes pay nothing.
+- Mutually exclusive with `cudarc`: one binary drives one vendor.
 
 ---
 

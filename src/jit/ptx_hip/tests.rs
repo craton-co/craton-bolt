@@ -146,7 +146,7 @@ fn bit_moves_between_float_and_int_registers_are_bitcasts() {
 #[test]
 fn narrow_loads_extend_by_instruction_signedness() {
     let s = one("ld.global.s8 %r1, [%rd1];\nld.global.u8 %r2, [%rd1+3];", REGS);
-    assert!(s.contains("v_r1 = ((bu32)(((bu32)(bs32)(bs8)(((bu8)((*((bs8*)(v_rd1))))))))"), "{s}");
+    assert!(s.contains("v_r1 = ((bu32)(((bu32)(bs32)(bs8)(((bu8)((*((BOLT_GLOBAL bs8*)(v_rd1))))))))"), "{s}");
     assert!(s.contains("(v_rd1 + (bu64)(3ll))"), "{s}");
 }
 

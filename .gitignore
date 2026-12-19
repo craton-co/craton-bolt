@@ -32,3 +32,6 @@ bolt_continue_prompt.md
 # Internal review notes and retired issue docs — kept local, not published
 reviews/
 docs/internal/
+
+# AMD run results fetched by scripts/amd/fetch.sh
+/amd-results/

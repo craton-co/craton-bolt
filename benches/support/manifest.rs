@@ -48,6 +48,15 @@ fn features() -> Vec<&'static str> {
     if cfg!(feature = "cuda-stub") {
         f.push("cuda-stub");
     }
+    if cfg!(feature = "hip") {
+        f.push("hip");
+    }
+    if cfg!(feature = "nvrtc-oracle") {
+        f.push("nvrtc-oracle");
+    }
+    if cfg!(feature = "storage") {
+        f.push("storage");
+    }
     if cfg!(feature = "reference-benches") {
         f.push("reference-benches");
     }
@@ -58,6 +67,37 @@ fn features() -> Vec<&'static str> {
         f.push("substrait");
     }
     f
+}
+
+/// `[model, gfx target, vram, driver, power limit]` on a ROCm host, from
+/// `rocm-smi` / `rocminfo`; `None` when neither tool answers.
+fn amd_gpu() -> Option<Vec<Option<String>>> {
+    let first_line_value = |out: Option<String>, key: &str| -> Option<String> {
+        out.and_then(|s| {
+            s.lines()
+                .find(|l| l.contains(key))
+                .and_then(|l| l.split(':').next_back())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+    };
+    let model = first_line_value(capture("rocm-smi", &["--showproductname"]), "Card Series")
+        .or_else(|| first_line_value(capture("rocm-smi", &["--showproductname"]), "Card series"));
+    let arch = capture("rocminfo", &[]).and_then(|s| {
+        s.split_whitespace()
+            .find(|w| w.starts_with("gfx") && w.len() > 3)
+            .map(str::to_string)
+    });
+    let vram = first_line_value(
+        capture("rocm-smi", &["--showmeminfo", "vram"]),
+        "Total Memory (B)",
+    );
+    let driver = first_line_value(capture("rocm-smi", &["--showdriverversion"]), "Driver version");
+    let power = first_line_value(capture("rocm-smi", &["--showmaxpower"]), "Max Graphics Package Power");
+    if model.is_none() && arch.is_none() {
+        return None;
+    }
+    Some(vec![model, arch, vram, driver, power])
 }
 
 /// Describe one benchmark configuration axis for the manifest's `axes` map.
@@ -101,12 +141,32 @@ pub fn write(bench: &str, axes: &[Axis]) -> Option<PathBuf> {
             .collect(),
         None => vec![None; 5],
     };
-    let field = |i: usize| gpu_fields.get(i).cloned().flatten();
+    let nv_field = |i: usize| gpu_fields.get(i).cloned().flatten();
     let cuda_toolkit = capture("nvcc", &["--version"]).and_then(|s| {
         s.lines()
             .find(|l| l.contains("release"))
             .map(|l| l.trim().to_string())
     });
+    // AMD (ROCm) hosts: the same five fields from rocm-smi / rocminfo, used
+    // when nvidia-smi is absent. The gfx target stands in for the compute
+    // capability and the ROCm release for the toolkit.
+    let amd = if gpu.is_none() { amd_gpu() } else { None };
+    let field = |i: usize| match &amd {
+        Some(a) => a.get(i).cloned().flatten(),
+        None => nv_field(i),
+    };
+    let cuda_toolkit = cuda_toolkit.or_else(|| {
+        std::fs::read_to_string("/opt/rocm/.info/version")
+            .ok()
+            .map(|v| format!("ROCm {}", v.trim()))
+    });
+    let vendor = if gpu.is_some() {
+        Some("nvidia".to_string())
+    } else if amd.is_some() {
+        Some("amd".to_string())
+    } else {
+        None
+    };
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {
@@ -127,13 +187,14 @@ pub fn write(bench: &str, axes: &[Axis]) -> Option<PathBuf> {
         "{{\n  \"bench\": \"{bench}\",\n  \"unix_time\": {unix},\n  \"commit\": {},\n  \
          \"worktree_dirty\": {},\n  \"crate_version\": \"{}\",\n  \"rustc\": {},\n  \
          \"profile\": \"{profile}\",\n  \"features\": [{features}],\n  \"gpu\": {{\n    \
-         \"model\": {},\n    \"compute_capability\": {},\n    \"vram\": {}\n  }},\n  \
+         \"vendor\": {},\n    \"model\": {},\n    \"compute_capability\": {},\n    \"vram\": {}\n  }},\n  \
          \"driver\": {},\n  \"power_limit\": {},\n  \"cuda_toolkit\": {},\n  \
          \"os\": \"{}\",\n  \"axes\": {{\n{axes_json}\n  }}\n}}\n",
         json_str(&commit),
         dirty.unwrap_or_else(|| "null".into()),
         env!("CARGO_PKG_VERSION"),
         json_str(&rustc),
+        json_str(&vendor),
         json_str(&field(0)),
         json_str(&field(1)),
         json_str(&field(2)),

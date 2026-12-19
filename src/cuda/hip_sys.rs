@@ -108,6 +108,7 @@ hip_api! {
     device_get_attribute: fn(*mut c_int, c_int, c_int) -> HipErr = "hipDeviceGetAttribute";
     device_total_mem: fn(*mut usize, c_int) -> HipErr = "hipDeviceTotalMem";
     get_device_properties: fn(*mut c_void, c_int) -> HipErr = "hipGetDevicePropertiesR0600";
+    get_device_properties_legacy: fn(*mut c_void, c_int) -> HipErr = "hipGetDeviceProperties";
     set_device: fn(c_int) -> HipErr = "hipSetDevice";
     get_device: fn(*mut c_int) -> HipErr = "hipGetDevice";
     device_synchronize: fn() -> HipErr = "hipDeviceSynchronize";
@@ -149,6 +150,7 @@ hip_api! {
 /// Entry points whose absence degrades a feature instead of failing init.
 const OPTIONAL: &[&str] = &[
     "hipGetDevicePropertiesR0600",
+    "hipGetDeviceProperties",
     "hipRuntimeGetVersion",
     "hipStreamBeginCapture",
     "hipStreamEndCapture",
@@ -806,15 +808,14 @@ fn query_device(ordinal: i32) -> Result<HipDeviceInfo, String> {
         if let Some(f) = a.device_total_mem {
             f(&mut total_mem, ordinal);
         }
-        let mut runtime_version = 0;
-        if let Some(f) = a.runtime_get_version {
-            f(&mut runtime_version);
-        }
+        let runtime_version = runtime_version();
         let arch = match std::env::var(HIP_ARCH_ENV).ok().filter(|s| !s.is_empty()) {
             Some(a) => a,
             None => {
                 let mut buf = vec![0u8; 1 << 16];
-                let detected = match a.get_device_properties {
+                // Either struct layout works: the scan looks for the
+                // NUL-terminated `gfx…` target string, not a field offset.
+                let detected = match a.get_device_properties.or(a.get_device_properties_legacy) {
                     Some(f) if f(buf.as_mut_ptr() as *mut c_void, ordinal) == 0 => scan_gfx(&buf),
                     _ => None,
                 };
@@ -837,6 +838,19 @@ fn query_device(ordinal: i32) -> Result<HipDeviceInfo, String> {
             runtime_version,
         })
     }
+}
+
+/// `hipRuntimeGetVersion`, or 0 when unavailable. Part of the code-object
+/// cache key; needs no device.
+pub fn runtime_version() -> i32 {
+    let mut v = 0;
+    if let Ok(a) = api() {
+        if let Some(f) = a.runtime_get_version {
+            // SAFETY: integer out-parameter.
+            unsafe { f(&mut v) };
+        }
+    }
+    v
 }
 
 /// Device info for the calling thread's current device (cached per ordinal).
@@ -973,17 +987,22 @@ fn hiprtc_compile(src: &str, name: &str, opts: &[String]) -> BoltResult<Vec<u8>>
     }
 }
 
-/// Translate a PTX module, compile it for the current device (or fetch the
-/// cached code object), and load it. Returns the raw `hipModule_t`.
-pub fn load_module_from_ptx(ptx: &str) -> BoltResult<CUmodule> {
-    let info = device_info()?;
+/// Translate a PTX module and compile it for `arch` (or fetch the cached code
+/// object). Needs hiprtc but no device, so it doubles as a compile gate on
+/// machines without an AMD GPU. Returns the first kernel's name, the code
+/// object, and the cache file it lives in (if caching is on).
+pub fn build_code_object(
+    ptx: &str,
+    arch: &str,
+    runtime_version: i32,
+) -> BoltResult<(String, Vec<u8>, Option<std::path::PathBuf>)> {
     let rendered = ptx_hip::translate(ptx, Dialect::Hip).map_err(|e| BoltError::CudaWithCode {
         code: HIP_ERROR_KERNEL_BUILD,
         message: format!("PTX -> HIP translation failed: {e}"),
     })?;
     let name = rendered.kernels.first().cloned().unwrap_or_else(|| "kernel".into());
     crate::jit::kernel_dialect::dump_translated(&name, &rendered.source);
-    let opts = hiprtc_options(&info.arch);
+    let opts = hiprtc_options(arch);
     let mut rtc_ver = String::new();
     if let Ok(r) = rtc() {
         if let Some(v) = r.version {
@@ -995,31 +1014,36 @@ pub fn load_module_from_ptx(ptx: &str) -> BoltResult<CUmodule> {
     }
     let key = fnv128(&[
         rendered.source.as_bytes(),
-        info.arch.as_bytes(),
+        arch.as_bytes(),
         opts.join(" ").as_bytes(),
         rtc_ver.as_bytes(),
-        info.runtime_version.to_string().as_bytes(),
+        runtime_version.to_string().as_bytes(),
     ]);
     let path = cache_dir().map(|d| d.join(format!("{name}-{key:032x}.co")));
-    let code = match path.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|c| !c.is_empty()) {
-        Some(c) => c,
-        None => {
-            let t0 = std::time::Instant::now();
-            let c = hiprtc_compile(&rendered.source, &name, &opts)?;
-            log::debug!("hiprtc compiled {name} for {} in {:?}", info.arch, t0.elapsed());
-            if let Some(p) = &path {
-                if let Some(dir) = p.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                // Write-then-rename so a concurrent reader never sees a torn file.
-                let tmp = p.with_extension(format!("tmp{}", std::process::id()));
-                if std::fs::write(&tmp, &c).is_ok() {
-                    let _ = std::fs::rename(&tmp, p);
-                }
-            }
-            c
+    if let Some(c) = path.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|c| !c.is_empty()) {
+        return Ok((name, c, path));
+    }
+    let t0 = std::time::Instant::now();
+    let c = hiprtc_compile(&rendered.source, &name, &opts)?;
+    log::debug!("hiprtc compiled {name} for {arch} in {:?}", t0.elapsed());
+    if let Some(p) = &path {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
-    };
+        // Write-then-rename so a concurrent reader never sees a torn file.
+        let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, &c).is_ok() {
+            let _ = std::fs::rename(&tmp, p);
+        }
+    }
+    Ok((name, c, path))
+}
+
+/// Translate a PTX module, compile it for the current device (or fetch the
+/// cached code object), and load it. Returns the raw `hipModule_t`.
+pub fn load_module_from_ptx(ptx: &str) -> BoltResult<CUmodule> {
+    let info = device_info()?;
+    let (name, code, path) = build_code_object(ptx, &info.arch, info.runtime_version)?;
     let mut module: *mut c_void = std::ptr::null_mut();
     // SAFETY: `code` is a complete code object produced by hiprtc.
     let rc = unsafe { call!(module_load_data(&mut module, code.as_ptr() as *const c_void)) };
@@ -1038,6 +1062,97 @@ pub fn load_module_from_ptx(ptx: &str) -> BoltResult<CUmodule> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hiprtc compile gate for the HIP dialect, no GPU needed: every
+    /// committed corpus module must compile for each target in
+    /// `BOLT_HIPRTC_TEST_ARCHS` (comma list, e.g. `gfx90a,gfx942,gfx1100`).
+    /// Skipped when unset; needs libhiprtc (`BOLT_HIPRTC_LIB`).
+    #[test]
+    fn hiprtc_compiles_committed_corpus() {
+        let Ok(archs) = std::env::var("BOLT_HIPRTC_TEST_ARCHS") else {
+            return;
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("ptx_corpus");
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "ptx"))
+            .collect();
+        files.sort();
+        let mut failures = Vec::new();
+        for arch in archs.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+            for f in &files {
+                let ptx = std::fs::read_to_string(f).unwrap();
+                if let Err(e) = build_code_object(&ptx, arch, 0) {
+                    failures.push(format!("{arch} {}: {e}", f.display()));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} failures:\n{}",
+            failures.len(),
+            failures.join("\n\n")
+        );
+    }
+
+    /// Pre-warm the on-disk code-object cache: compile every `.ptx` under
+    /// `BOLT_HIP_PREWARM_DIR` for `BOLT_HIP_PREWARM_ARCH` (default: the
+    /// current device's target) on all cores, keyed exactly as the runtime
+    /// loader keys them. Bolt's PTX does not depend on the device, so a corpus
+    /// harvested on any GPU (`BOLT_PTX_DUMP_DIR`) warms an AMD box before its
+    /// first test run. Skipped when unset. Run several processes with
+    /// `BOLT_HIP_PREWARM_SHARD=i/n` for parallelism (`scripts/amd/remote.sh`).
+    #[test]
+    fn hiprtc_prewarm_cache() {
+        let Some(dir) = std::env::var_os("BOLT_HIP_PREWARM_DIR") else {
+            return;
+        };
+        let (arch, rt) = match std::env::var("BOLT_HIP_PREWARM_ARCH") {
+            Ok(a) if !a.is_empty() => (a, runtime_version()),
+            _ => {
+                let info = device_info().expect("no BOLT_HIP_PREWARM_ARCH and no HIP device");
+                (info.arch, info.runtime_version)
+            }
+        };
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "ptx"))
+            .collect();
+        files.sort();
+        // hiprtc serialises compiles inside one process (comgr holds a global
+        // lock), so parallelism comes from processes: `BOLT_HIP_PREWARM_SHARD=i/n`
+        // keeps every n-th file starting at i, and the caller runs n of them.
+        if let Ok(shard) = std::env::var("BOLT_HIP_PREWARM_SHARD") {
+            let (i, n) = shard.split_once('/').expect("BOLT_HIP_PREWARM_SHARD is i/n");
+            let (i, n): (usize, usize) = (i.parse().unwrap(), n.parse().unwrap());
+            files = files.into_iter().enumerate().filter(|(k, _)| k % n == i).map(|(_, f)| f).collect();
+        }
+        let threads = 2;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = parking_lot::Mutex::new(Vec::new());
+        let t0 = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(f) = files.get(i) else { break };
+                    let ptx = std::fs::read_to_string(f).unwrap();
+                    if let Err(e) = build_code_object(&ptx, &arch, rt) {
+                        failed.lock().push(format!("{}: {e}", f.display()));
+                    }
+                });
+            }
+        });
+        eprintln!(
+            "prewarmed {} modules for {arch} on {threads} threads in {:?}",
+            files.len(),
+            t0.elapsed()
+        );
+        let failed = failed.into_inner();
+        assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n\n"));
+    }
 
     #[test]
     fn pool_size_classes_cover_the_request_with_bounded_slack() {

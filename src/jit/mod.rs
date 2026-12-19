@@ -22,6 +22,7 @@ pub mod hash_kernels;
 pub mod jit_compiler;
 /// Selects the kernel source the driver-load step consumes (PTX, or PTX
 /// translated to C++ for the HIP backend / NVRTC oracle).
+#[cfg(any(feature = "hip", feature = "nvrtc-oracle", test))]
 pub(crate) mod kernel_dialect;
 #[cfg(feature = "nvrtc-oracle")]
 pub(crate) mod nvrtc_oracle;
@@ -41,7 +42,10 @@ pub(crate) mod partition_reduce_kernel_spill_common;
 pub mod prefix_scan;
 pub mod prefix_scan_multipass;
 pub mod ptx_gen;
-/// PTX → HIP C++ translator (AMD backend and the NVRTC oracle).
+/// PTX → HIP C++ translator (AMD backend and the NVRTC oracle). Compiled
+/// into the builds that use it, and into every test build so host-only CI
+/// checks the translation.
+#[cfg(any(feature = "hip", feature = "nvrtc-oracle", test))]
 pub mod ptx_hip;
 pub mod scan_kernel;
 pub mod scatter_kernel;

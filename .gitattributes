@@ -1,2 +1,3 @@
-# Ensure shell scripts always use LF line endings on checkout across all platforms
+# Shell and Python scripts run on Linux hosts (scripts/amd/): always LF.
 *.sh text eol=lf
+*.py text eol=lf

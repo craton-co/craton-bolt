@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/craton-bolt.svg)](https://crates.io/crates/craton-bolt) [![docs.rs](https://docs.rs/craton-bolt/badge.svg)](https://docs.rs/craton-bolt) [![CI](https://github.com/craton-co/craton-bolt/actions/workflows/ci.yml/badge.svg)](https://github.com/craton-co/craton-bolt/actions/workflows/ci.yml) [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE) [![MSRV: 1.85](https://img.shields.io/badge/MSRV-1.85-orange.svg)](Cargo.toml)
 
-> JIT-compiled GPU SQL engine. SQL strings go in, NVIDIA PTX comes out at runtime, the GPU does the rest.
+> JIT-compiled GPU SQL engine. SQL strings go in, PTX comes out at runtime, the GPU does the rest — on NVIDIA through the CUDA driver, on AMD through a PTX → HIP C++ translation compiled by hiprtc.
 
 Craton Bolt is a SQL execution engine written in Rust that compiles each query into a fresh NVIDIA PTX kernel at runtime, loads it via the CUDA driver, and runs it on the GPU. There is no C++ shim, no precompiled kernel library, and no FFI to a third-party query engine. The full pipeline — parse → plan → codegen → launch — is pure Rust on top of the raw CUDA driver API.
 
@@ -21,6 +21,8 @@ recommended for production workloads.
 - Rust MSRV: see `rust-version` in [`Cargo.toml`](Cargo.toml) (currently Rust 1.85)
 - GPU: NVIDIA compute capability ≥ 7.0 (`sm_70`, Volta or newer)
 - CUDA: 12.x-compatible toolkit/driver
+- AMD GPUs (experimental): ROCm 6.x / 7.x, `--no-default-features --features hip,storage`
+  — see [`docs/AMD_GPU.md`](docs/AMD_GPU.md) for what is validated
 - Host-only development: `--no-default-features --features cuda-stub`
 
 For exact support and current limitations, see
@@ -85,7 +87,7 @@ See [`docs/SQL_REFERENCE.md`](docs/SQL_REFERENCE.md) for the exact supported sub
 
 ### Platform support
 
-- **Linux (x86_64):** supported.
+- **Linux (x86_64):** supported (NVIDIA; AMD via the experimental `hip` backend).
 - **Windows (x86_64 MSVC):** supported.
 - **macOS (any arch):** NOT supported — Apple ended CUDA support in 2019. `cargo check --features cuda-stub` works for type-checking only.
 - **ARM (aarch64-linux):** in theory supported by Jetson; not tested.
@@ -99,6 +101,11 @@ cargo build --release
 ```
 
 Hosts without a CUDA toolkit can type-check the crate with `cargo build --no-default-features --features cuda-stub` — useful for CI and `docs.rs` builds.
+
+AMD GPUs: `cargo build --release --no-default-features --features hip,storage`.
+Nothing from ROCm is needed at build time; at run time the HIP runtime and
+hiprtc are loaded from `/opt/rocm` (or `$ROCM_PATH`). See
+[`docs/AMD_GPU.md`](docs/AMD_GPU.md).
 
 > **Windows note:** `.cargo/config.toml` uses the Rust toolchain's `rust-lld`
 > driver for `x86_64-pc-windows-msvc`; no separate LLVM installation is

@@ -1,0 +1,5 @@
+# Tests that fail on the CUDA reference run of this tree (RTX 2060, CUDA 13.3,
+# BOLT_TIER_POLICY=gpu-first, one test thread), as `<binary>::<test>`.
+# scripts/amd/summarize.py reports AMD failures NOT in this list separately.
+gpu_join_e2e::float_key_join
+non_equi_join_test::e2e_left_outer_non_equi_is_rejected
