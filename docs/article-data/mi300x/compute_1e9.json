@@ -1,0 +1,61 @@
+{
+  "rows": 1000000000,
+  "hardware": {
+    "gpu": "AMD Instinct MI300X (gfx942, 192 GB)",
+    "cpu": "Intel(R) Xeon(R) Platinum 8470",
+    "cpu_count": 13,
+    "ram_gb": 220.2,
+    "os": "Linux 6.8.0-124-generic x86_64",
+    "rocm": "ROCm 7.2.4"
+  },
+  "benchmarks": {
+    "c1_fma_sum": {
+      "sql": "SELECT SUM(a*b + c*d) FROM x",
+      "bolt_ms": 256.04,
+      "duckdb_ms": 673.0,
+      "polars_ms": 9324.8,
+      "vs_duckdb": 2.63,
+      "vs_best_cpu": 2.63
+    },
+    "c2_poly4_sum": {
+      "sql": "SELECT SUM(a*a*a*a - a*a*a + a*a) FROM x",
+      "bolt_ms": 255.52,
+      "duckdb_ms": 656.0,
+      "polars_ms": 21906.0,
+      "vs_duckdb": 2.57,
+      "vs_best_cpu": 2.57
+    },
+    "c3_sphere_filter_sum": {
+      "sql": "SELECT SUM(a) FROM x WHERE a*a + b*b + c*c < 1.0",
+      "bolt_ms": 553.01,
+      "duckdb_ms": 1006.1,
+      "polars_ms": 17357.0,
+      "vs_duckdb": 1.82,
+      "vs_best_cpu": 1.82
+    },
+    "c4_weighted_sum": {
+      "sql": "SELECT SUM(a*0.4 + b*0.3 + c*0.2 + d*0.1) FROM x",
+      "bolt_ms": 257.15,
+      "duckdb_ms": 942.67,
+      "polars_ms": 27872.0,
+      "vs_duckdb": 3.67,
+      "vs_best_cpu": 3.67
+    },
+    "c5_filtered_fma_sum": {
+      "sql": "SELECT SUM(a*b) FROM x WHERE c*c + d*d < 0.5",
+      "bolt_ms": 504.0,
+      "duckdb_ms": 961.85,
+      "polars_ms": 14209.0,
+      "vs_duckdb": 1.91,
+      "vs_best_cpu": 1.91
+    },
+    "c6_poly12_sum": {
+      "sql": "SELECT SUM(((((((((((((0.13 * a + 0.11) * a + 0.17) * a + 0.19) * a + 0.23) * a + 0.29) * a + 0.31) * a + 0.37) * a + 0.41) * a + 0.43) * a + 0.47) * a + 0.53) * a + 0.59)) FROM x",
+      "bolt_ms": 256.71,
+      "duckdb_ms": 2519.7,
+      "polars_ms": 93968.0,
+      "vs_duckdb": 9.82,
+      "vs_best_cpu": 9.82
+    }
+  }
+}

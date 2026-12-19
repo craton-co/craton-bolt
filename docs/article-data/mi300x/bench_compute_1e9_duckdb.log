@@ -1,0 +1,54 @@
+    Finished `bench` profile [optimized] target(s) in 0.16s
+     Running benches/compute_benchmarks.rs (target-bench/release/deps/compute_benchmarks-c9213ef0fc67d40a)
+Gnuplot not found, using plotters backend
+bench manifest: /home/ubuntu/craton-bolt/target/bench-manifests/compute_benchmarks-1794200099.json
+[compute-bench] generating 1000000000 rows inside DuckDB…
+Benchmarking duckdb/c1_fma_sum
+Benchmarking duckdb/c1_fma_sum: Warming up for 3.0000 s
+Benchmarking duckdb/c1_fma_sum: Collecting 10 samples in estimated 13.339 s (20 iterations)
+Benchmarking duckdb/c1_fma_sum: Analyzing
+duckdb/c1_fma_sum       time:   [669.97 ms 676.79 ms 686.49 ms]
+                        thrpt:  [1.4567 Gelem/s 1.4776 Gelem/s 1.4926 Gelem/s]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) high mild
+Benchmarking duckdb/c2_poly4_sum
+Benchmarking duckdb/c2_poly4_sum: Warming up for 3.0000 s
+Benchmarking duckdb/c2_poly4_sum: Collecting 10 samples in estimated 13.481 s (20 iterations)
+Benchmarking duckdb/c2_poly4_sum: Analyzing
+duckdb/c2_poly4_sum     time:   [643.67 ms 652.60 ms 661.34 ms]
+                        thrpt:  [1.5121 Gelem/s 1.5323 Gelem/s 1.5536 Gelem/s]
+Benchmarking duckdb/c3_sphere_filter_sum
+Benchmarking duckdb/c3_sphere_filter_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 10.2s.
+Benchmarking duckdb/c3_sphere_filter_sum: Collecting 10 samples in estimated 10.152 s (10 iterations)
+Benchmarking duckdb/c3_sphere_filter_sum: Analyzing
+duckdb/c3_sphere_filter_sum
+                        time:   [993.71 ms 1.0061 s 1.0175 s]
+                        thrpt:  [982.83 Melem/s 993.92 Melem/s 1.0063 Gelem/s]
+Benchmarking duckdb/c4_weighted_sum
+Benchmarking duckdb/c4_weighted_sum: Warming up for 3.0000 s
+Benchmarking duckdb/c4_weighted_sum: Collecting 10 samples in estimated 18.855 s (20 iterations)
+Benchmarking duckdb/c4_weighted_sum: Analyzing
+duckdb/c4_weighted_sum  time:   [932.51 ms 942.67 ms 952.56 ms]
+                        thrpt:  [1.0498 Gelem/s 1.0608 Gelem/s 1.0724 Gelem/s]
+Found 2 outliers among 10 measurements (20.00%)
+  1 (10.00%) low mild
+  1 (10.00%) high mild
+Benchmarking duckdb/c5_filtered_fma_sum
+Benchmarking duckdb/c5_filtered_fma_sum: Warming up for 3.0000 s
+Benchmarking duckdb/c5_filtered_fma_sum: Collecting 10 samples in estimated 19.378 s (20 iterations)
+Benchmarking duckdb/c5_filtered_fma_sum: Analyzing
+duckdb/c5_filtered_fma_sum
+                        time:   [952.60 ms 961.85 ms 971.98 ms]
+                        thrpt:  [1.0288 Gelem/s 1.0397 Gelem/s 1.0498 Gelem/s]
+Benchmarking duckdb/c6_poly12_sum
+Benchmarking duckdb/c6_poly12_sum: Warming up for 3.0000 s
+
+Warning: Unable to complete 10 samples in 10.0s. You may wish to increase target time to 24.2s.
+Benchmarking duckdb/c6_poly12_sum: Collecting 10 samples in estimated 24.192 s (10 iterations)
+Benchmarking duckdb/c6_poly12_sum: Analyzing
+duckdb/c6_poly12_sum    time:   [2.4864 s 2.5197 s 2.5512 s]
+                        thrpt:  [391.98 Melem/s 396.87 Melem/s 402.19 Melem/s]
+
+exit 0

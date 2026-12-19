@@ -1,0 +1,150 @@
+{
+ "rows": 1500000000,
+ "reps": 5,
+ "hardware": {
+  "os": "Linux-6.8.0-124-generic-x86_64-with-glibc2.39",
+  "python": "3.12.3",
+  "cpu_count": 13,
+  "gpu": "nvidia-smi not found. This is AMD country.",
+  "cpu": "Intel(R) Xeon(R) Platinum 8470",
+  "ram_gb": 220.2
+ },
+ "duckdb": "2.0.0",
+ "duckdb_threads": 13,
+ "gen_s": 139.0950528809999,
+ "queries": {
+  "q1 sum by id1 (100 groups)": {
+   "sql": "SELECT id1, SUM(v1) AS s FROM t GROUP BY id1",
+   "rows_out": 100,
+   "engines": {
+    "bolt": {
+     "tier": "Hybrid",
+     "ok": true,
+     "times": [
+      0.030810377999841876,
+      0.02978725399952964,
+      0.029634323000209406,
+      0.029683679999834567,
+      0.029606402999888815
+     ]
+    }
+   }
+  },
+  "q2 sum by id1,id2 (100k groups)": {
+   "sql": "SELECT id1, id2, SUM(v1) AS s FROM t GROUP BY id1, id2",
+   "rows_out": 100000,
+   "engines": {
+    "bolt": {
+     "tier": "Hybrid",
+     "ok": true,
+     "times": [
+      7.151902684000561,
+      7.2411664800001745,
+      7.241204695000306,
+      7.1346633950006435,
+      7.233082618000481
+     ]
+    }
+   }
+  },
+  "q3 sum+avg by id3 (100k groups)": {
+   "sql": "SELECT id3, SUM(v1) AS s, AVG(v3) AS a FROM t GROUP BY id3",
+   "rows_out": 100000,
+   "engines": {
+    "bolt": {
+     "tier": "Hybrid",
+     "ok": true,
+     "times": [
+      75.83811452699956,
+      75.51945147399965,
+      75.76267630799975,
+      76.53238112200052,
+      75.71763160499995
+     ]
+    }
+   }
+  },
+  "q4 3x avg by id1 (100 groups)": {
+   "sql": "SELECT id1, AVG(v1) AS a1, AVG(v2) AS a2, AVG(v3) AS a3 FROM t GROUP BY id1",
+   "rows_out": 100,
+   "engines": {
+    "bolt": {
+     "tier": "Hybrid",
+     "ok": true,
+     "times": [
+      1.9022491010000522,
+      1.9017606870002055,
+      1.9025356510001075,
+      1.917889684000329,
+      1.9174869300004502
+     ]
+    }
+   }
+  },
+  "q5 3x sum by id4 (high card)": {
+   "sql": "SELECT id4, SUM(v1) AS s1, SUM(v2) AS s2, SUM(v3) AS s3 FROM t GROUP BY id4",
+   "rows_out": 1000000,
+   "engines": {
+    "bolt": {
+     "tier": "Hybrid",
+     "ok": true,
+     "times": [
+      5.76498711000022,
+      5.754529005999757,
+      5.759261595999305,
+      5.754397867999614,
+      5.749723339999946
+     ]
+    }
+   }
+  },
+  "q6 filtered sum by id1": {
+   "sql": "SELECT id1, SUM(v3) AS s FROM t WHERE v1 > 2 AND id2 < 500 GROUP BY id1",
+   "rows_out": 100,
+   "engines": {
+    "bolt": {
+     "tier": "Hybrid",
+     "ok": true,
+     "times": [
+      41.61006002300019,
+      41.61774478799998,
+      41.619914612000684,
+      41.53098600499925,
+      41.6291530769995
+     ]
+    }
+   }
+  },
+  "q7 scalar min/max/sum": {
+   "sql": "SELECT MIN(v3) AS lo, MAX(v3) AS hi, SUM(v3) AS s FROM t",
+   "rows_out": 1,
+   "engines": {
+    "bolt": {
+     "tier": "Hybrid",
+     "ok": true,
+     "times": [
+      0.8206905759998335,
+      0.8306359890002568,
+      0.8322555710001325,
+      0.8340864700003294,
+      0.8201160429998708
+     ]
+    }
+   }
+  }
+ },
+ "upload_s": 218.6458430320008,
+ "bolt_table": [
+  {
+   "table_name": "gpu_t",
+   "num_rows": 1500000000,
+   "num_columns": 7,
+   "bytes_in_memory": 60492191616,
+   "schema": "id1: INTEGER, id2: INTEGER, id3: INTEGER, id4: INTEGER, v1: DOUBLE, v2: DOUBLE, v3: DOUBLE",
+   "on_gpu": true,
+   "gpu_note": null
+  }
+ ],
+ "polars": "2.1.0",
+ "bolt_version": "duckdb-bolt-extension v0.1.0 (craton-bolt v0.11.0, backend=not-initialized, device=0: pending)"
+}

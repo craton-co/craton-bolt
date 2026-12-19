@@ -1,0 +1,26 @@
+{
+  "bench": "compute_benchmarks",
+  "unix_time": 1794202840,
+  "commit": null,
+  "worktree_dirty": null,
+  "crate_version": "0.11.0",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "profile": "release",
+  "features": ["hip", "storage", "reference-benches"],
+  "gpu": {
+    "vendor": "nvidia",
+    "model": "nvidia-smi not found. This is AMD country.",
+    "compute_capability": null,
+    "vram": null
+  },
+  "driver": null,
+  "power_limit": null,
+  "cuda_toolkit": "ROCm 7.2.4",
+  "os": "linux",
+  "axes": {
+    "workload": "compute-bound fused expressions",
+    "rows": "1000000000 timed / 100000 verification",
+    "engines": "polars",
+    "transfer_included": "true"
+  }
+}
