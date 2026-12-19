@@ -15,6 +15,9 @@
 #   test      GPU suite (gpu-first tiering) + lib GPU tests + DuckDB diff tests
 #   bench     docs/BENCHMARKS.md protocol at the published scale (10M / 50M)
 #   scale     the same benches at 100M and 1B rows (BOLT_SCALES to change)
+#   ext       build the DuckDB extension (needs ext/ from push.sh EXT_DIR), run its sqllogictests,
+#             and GPU-vs-DuckDB-CPU-vs-Polars at EXT_SCALES (default "1e8 1e9")
+#   compute   heavy-arithmetic benches (c1-c6) at COMPUTE_ROWS (default 1e9), one engine per process
 #   report    summarize logs + criterion estimates into $OUT/REPORT.md
 #
 # Environment:
@@ -233,6 +236,83 @@ phase_scale() {
     python3 scripts/amd/summarize.py bench "$OUT" | tee "$OUT/bench_summary.md" | tail -60
 }
 
+phase_ext() {
+    log "== DuckDB extension: build, sqllogictests, GPU vs DuckDB CPU vs Polars"
+    local EXT_SRC="$ROOT/ext" VENV="$HOME/bolt-ext-venv" X="$OUT/ext"
+    [ -d "$EXT_SRC" ] || { log "no ext/ tree: push with EXT_DIR=<duckdb-bolt-extension checkout>"; return 1; }
+    mkdir -p "$X"
+    if ! "$VENV/bin/python" -c 'import duckdb, polars, duckdb_sqllogictest' 2>/dev/null; then
+        if [ ! -x "$VENV/bin/pip" ]; then
+            rm -rf "$VENV"
+            if ! python3 -m venv "$VENV" >/dev/null 2>&1; then
+                # no python3-venv package: venv without pip, then bootstrap pip from pypa
+                rm -rf "$VENV"; python3 -m venv --without-pip "$VENV" || { log "python3 -m venv failed"; return 1; }
+                curl -fsSL https://bootstrap.pypa.io/get-pip.py | "$VENV/bin/python" - -q >> "$X/pip.log" 2>&1                     || { log "pip bootstrap failed (apt install python3-venv)"; return 1; }
+            fi
+        fi
+        ( cd "$HOME" && GIT_TERMINAL_PROMPT=0 timeout 1200 "$VENV/bin/pip" install -q duckdb==2.0.0 polars pyarrow numpy             "git+https://github.com/duckdb/duckdb-sqllogictest-python@2ac8dbc012ddbd96a57dca37784fd8ee3c0eb021"             >> "$X/pip.log" 2>&1 ) || { log "pip install failed, see ext/pip.log"; return 1; }
+    fi
+    ( cd "$EXT_SRC" && CARGO_TARGET_DIR="$ROOT/target-ext" DUCKDB_EXTENSION_NAME=bolt         DUCKDB_EXTENSION_MIN_DUCKDB_VERSION=v2.0.0 cargo build --release -p duckdb-bolt-extension         --no-default-features --features hip --config "patch.crates-io.craton-bolt.path='$ROOT'" )         > "$X/build.log" 2>&1
+    log "extension build exit $? (log: ext/build.log)"
+    local lib="$ROOT/target-ext/release/libbolt.so" ext="$X/bolt.duckdb_extension"
+    [ -f "$lib" ] || { log "no libbolt.so, see ext/build.log"; return 1; }
+    PYTHON="$VENV/bin/python" bash scripts/amd/pack_ext.sh "$EXT_SRC" "$lib" "$ext" >> "$X/build.log" 2>&1
+    export LD_LIBRARY_PATH="$(rocm_lib_dir):${LD_LIBRARY_PATH:-}"
+    "$VENV/bin/python" - > "$X/smoke.txt" 2>&1 <<PY
+import duckdb
+c = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+c.execute("LOAD '$ext'")
+print(c.execute("select bolt_version()").fetchall())
+print(c.execute("select * from bolt_devices()").fetchall())
+print(c.execute("select backend from bolt_pool_stats()").fetchall())
+PY
+    cat "$X/smoke.txt" | tee -a "$OUT/run.log"
+    : > "$X/sqllogic.txt"
+    for t in "$EXT_SRC"/test/sql/*.test; do
+        if (cd "$EXT_SRC" && timeout 900 "$VENV/bin/python" -m duckdb_sqllogictest --test-dir test/sql               --file-path "test/sql/$(basename "$t")" --external-extension "$ext") > "$X/sql_$(basename "$t").log" 2>&1            && grep -q SUCCESS "$X/sql_$(basename "$t").log"; then
+            echo "PASS $(basename "$t")" >> "$X/sqllogic.txt"
+        else
+            echo "FAIL $(basename "$t")" >> "$X/sqllogic.txt"
+        fi
+    done
+    tee -a "$OUT/run.log" < "$X/sqllogic.txt"
+    local ram_kb; ram_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
+    for n in ${EXT_SCALES:-1e8 1e9}; do
+        # ~100 B/row for table + Arrow copy for Polars, ~40 B/row for the DuckDB table alone
+        local eng chunk=0
+        eng=$(awk -v n="$n" -v kb="$ram_kb" 'BEGIN{b=kb*1024*0.7; if(n*100<b)print "bolt,duckdb,polars"; else if(n*40<b)print "bolt,duckdb"; else print "bolt"}')
+        [ "$eng" = "bolt" ] && chunk=2e8
+        log "ext bench rows=$n engines=$eng chunk=$chunk"
+        timeout "${EXT_TIMEOUT:-7200}" "$VENV/bin/python" scripts/amd/ext_bench.py --ext "$ext" --rows "$n"             --engines "$eng" --chunk "$chunk" --reps "${EXT_REPS:-5}" --out "$X/ext_$n.json"             > "$X/bench_$n.log" 2>&1
+        log "  exit $? (ext/bench_$n.log)"
+        # DuckDB+Bolt ran but Polars did not fit beside the DuckDB table: run it alone (the table is
+        # dropped once exported to Arrow, so the peak is two copies of the data)
+        if [ "$eng" = "bolt,duckdb" ] && awk -v n="$n" -v kb="$ram_kb" 'BEGIN{exit !(n*80 < kb*1024*0.9)}'; then
+            log "  Polars-only run at $n rows"
+            timeout "${EXT_TIMEOUT:-7200}" "$VENV/bin/python" scripts/amd/ext_bench.py --ext "$ext" --rows "$n"                 --engines polars --reps "${EXT_REPS:-5}" --out "$X/ext_${n}_polars.json" > "$X/bench_${n}_polars.log" 2>&1
+            log "  exit $? (ext/bench_${n}_polars.log)"
+        fi
+        # a bolt-only run is the only one that fits: add the CPU baselines on a row subset of the same data
+        if [ "$eng" = "bolt" ]; then
+            local sub; sub=$(awk -v kb="$ram_kb" 'BEGIN{printf "%d", kb*1024*0.5/100}')
+            log "  CPU baselines on ${sub} rows (host RAM too small for $n)"
+            timeout "${EXT_TIMEOUT:-7200}" "$VENV/bin/python" scripts/amd/ext_bench.py --ext "$ext" --rows "$sub"                 --engines bolt,duckdb,polars --reps "${EXT_REPS:-5}" --out "$X/ext_${n}_cpu_subset.json"                 > "$X/bench_${n}_subset.log" 2>&1
+        fi
+    done
+    "$VENV/bin/python" scripts/amd/make_article.py report "$X" | tee "$X/ext_summary.md" | tail -60
+}
+
+phase_compute() {
+    local n="${COMPUTE_ROWS:-1e9}"
+    log "== heavy-arithmetic benchmark (compute_benchmarks c1-c6) at $n rows, one engine per process"
+    CARGO_TARGET_DIR="$BENCH_TARGET" cargo bench "${CARGO_FLAGS[@]}" --features "$FEAT_BENCH"         --bench compute_benchmarks --no-run > "$OUT/build_compute.log" 2>&1
+    log "compute build exit $?"
+    for eng in bolt duckdb polars; do
+        bench_run "compute_${n}_$eng" compute_benchmarks BOLT_COMPUTE_ROWS="$n" BOLT_BENCH_ENGINES="$eng"             BOLT_BENCH_SAMPLES=10 BOLT_BENCH_SECS="${BENCH_SECS:-10}"
+    done
+    python3 scripts/amd/summarize.py bench "$OUT" | tee "$OUT/bench_summary.md" | tail -40
+}
+
 phase_report() {
     log "== report"
     {
@@ -242,6 +322,7 @@ phase_report() {
         [ -f "$OUT/tests_summary.md" ] && cat "$OUT/tests_summary.md"
         echo
         [ -f "$OUT/bench_summary.md" ] && cat "$OUT/bench_summary.md"
+        [ -f "$OUT/ext/ext_summary.md" ] && cat "$OUT/ext/ext_summary.md"
     } > "$OUT/REPORT.md"
     log "report: $OUT/REPORT.md"
 }
@@ -250,7 +331,7 @@ phase_report() {
 for p in "$@"; do
     case "$p" in
         all) phase_setup; phase_build; phase_prewarm; phase_test; phase_bench; phase_report ;;
-        setup|build|gate|prewarm|test|bench|scale|report) "phase_$p" ;;
+        setup|build|gate|prewarm|test|bench|scale|compute|ext|report) "phase_$p" ;;
         *) echo "unknown phase $p" >&2; exit 2 ;;
     esac
 done

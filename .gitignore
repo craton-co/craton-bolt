@@ -35,3 +35,4 @@ docs/internal/
 
 # AMD run results fetched by scripts/amd/fetch.sh
 /amd-results/
+__pycache__/
