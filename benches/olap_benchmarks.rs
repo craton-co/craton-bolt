@@ -32,6 +32,8 @@
 //! <https://duckdblabs.github.io/db-benchmark/> — DuckDB Labs fork (current
 //! maintained version with up-to-date numbers).
 
+#[path = "support/knobs.rs"]
+mod knobs;
 #[path = "support/manifest.rs"]
 mod manifest;
 
@@ -55,20 +57,29 @@ use craton_bolt::REL_TOL_TEST as REL_TOL;
 //   v1, v2, v3    — numeric value columns to aggregate
 // Cardinalities scale with N; below we pin to h2o.ai's "small" scale (N=1e7).
 
-/// Row count for the timed runs. h2o.ai's "small" scale.
-const BENCH_ROWS: usize = 10_000_000;
+/// Row count for the timed runs: h2o.ai's "small" scale unless
+/// `BOLT_OLAP_ROWS` says otherwise (`1e8` = h2o "medium", `1e9` = "big").
+fn bench_rows() -> usize {
+    knobs::rows("BOLT_OLAP_ROWS", 10_000_000)
+}
 
 /// Row count for the result-equivalence check at startup.
 const VERIFY_ROWS: usize = 100_000;
 
 /// Cardinalities (distinct values) for the grouping columns at the
-/// `BENCH_ROWS` scale. Matches the h2o.ai shape: low / medium / high.
+/// default 10 M-row scale. Matches the h2o.ai shape: low / medium / high.
 const ID1_CARD: i32 = 100;
 const ID2_CARD: i32 = 10_000;
-const ID3_CARD: i32 = 1_000_000;
 
-/// Criterion measurement window per query.
-const MEASUREMENT_SECS: u64 = 20;
+/// `id3` cardinality: 1 M (the published protocol) unless
+/// `BOLT_OLAP_ID3_CARD` overrides it — e.g. `1e7` to keep h2o's N/K shape at
+/// `BOLT_OLAP_ROWS=1e9`. Read once so every engine sees the same data.
+fn id3_card() -> i32 {
+    static CARD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *CARD.get_or_init(|| {
+        knobs::rows("BOLT_OLAP_ID3_CARD", 1_000_000).min(i32::MAX as usize) as i32
+    })
+}
 
 // --- The five queries we benchmark ----------------------------------------
 //
@@ -106,14 +117,20 @@ const QUERIES: &[(&str, &str)] = &[
 // sees byte-identical input (no PRNG seed plumbing needed across language
 // boundaries — DuckDB is C++, Polars/Craton Bolt are Rust).
 
+// Multipliers of the deterministic generators; shared with the DuckDB SQL
+// generator so both produce byte-identical columns.
+const ID1_MULT: u64 = 2_654_435_761;
+const ID2_MULT: u64 = 40_503;
+const ID3_MULT: u64 = 11_400_714_819_323_198_485;
+
 fn id1(i: usize) -> i32 {
-    ((i.wrapping_mul(2_654_435_761)) as i32).rem_euclid(ID1_CARD)
+    ((i.wrapping_mul(ID1_MULT as usize)) as i32).rem_euclid(ID1_CARD)
 }
 fn id2(i: usize) -> i32 {
-    ((i.wrapping_mul(40_503)) as i32).rem_euclid(ID2_CARD)
+    ((i.wrapping_mul(ID2_MULT as usize)) as i32).rem_euclid(ID2_CARD)
 }
 fn id3(i: usize) -> i32 {
-    ((i.wrapping_mul(11_400_714_819_323_198_485_u64 as usize)) as i32).rem_euclid(ID3_CARD)
+    ((i.wrapping_mul(ID3_MULT as usize)) as i32).rem_euclid(id3_card())
 }
 fn v1(i: usize) -> f64 {
     ((i.wrapping_mul(7) as i32).rem_euclid(5) + 1) as f64
@@ -197,6 +214,50 @@ fn duckdb_conn(n: usize) -> duckdb::Connection {
         app.flush().expect("flush");
     }
     conn
+}
+
+/// The same table as [`duckdb_conn`], generated inside DuckDB from `range(n)`
+/// with the identical integer formulas — seconds instead of hours at 1e9 rows
+/// (the appender is row-at-a-time). `verify_duckdb_sql_generator` proves the
+/// two loaders produce the same rows.
+fn duckdb_conn_sql(n: usize) -> duckdb::Connection {
+    let conn = duckdb::Connection::open_in_memory().expect("duckdb open");
+    conn.execute_batch(&duckdb_generate_sql("x", n)).expect("generate x");
+    conn
+}
+
+fn duckdb_generate_sql(table: &str, n: usize) -> String {
+    use knobs::duck_rem_euclid_i32 as r;
+    format!(
+        "CREATE TABLE {table} AS SELECT \
+            {}::INTEGER AS id1, {}::INTEGER AS id2, {}::INTEGER AS id3, \
+            ({} + 1)::DOUBLE AS v1, ({} + 1)::DOUBLE AS v2, \
+            ({})::DOUBLE / 100.0 AS v3 \
+         FROM range({n}) t(i);",
+        r(ID1_MULT, ID1_CARD as i64),
+        r(ID2_MULT, ID2_CARD as i64),
+        r(ID3_MULT, id3_card() as i64),
+        r(7, 5),
+        r(13, 15),
+        r(17, 10_000),
+    )
+}
+
+/// The SQL-generated table must equal the appender-built one row for row.
+fn verify_duckdb_sql_generator() {
+    let conn = duckdb_conn(VERIFY_ROWS);
+    conn.execute_batch(&duckdb_generate_sql("y", VERIFY_ROWS))
+        .expect("generate y");
+    let diff: i64 = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM (SELECT * FROM x EXCEPT ALL SELECT * FROM y)) \
+                  + (SELECT COUNT(*) FROM (SELECT * FROM y EXCEPT ALL SELECT * FROM x))",
+            [],
+            |r| r.get(0),
+        )
+        .expect("diff");
+    assert_eq!(diff, 0, "DuckDB SQL generator diverges from the Rust generator");
+    eprintln!("[h2o-bench] DuckDB SQL generator matches the Rust generator");
 }
 
 // --- Per-engine, per-query executors --------------------------------------
@@ -481,6 +542,7 @@ fn assert_results_match(label: &str, expected: &QueryResult, actual: &QueryResul
 /// timed runs.
 fn verify_polars_vs_duckdb() {
     eprintln!("[h2o-bench] verifying Polars ⇄ DuckDB equivalence on {VERIFY_ROWS}-row fixture…");
+    verify_duckdb_sql_generator();
     let polars = polars_df(VERIFY_ROWS);
     let duck = duckdb_conn(VERIFY_ROWS);
     for (name, sql) in QUERIES {
@@ -495,11 +557,16 @@ fn verify_polars_vs_duckdb() {
 // --- Criterion groups -----------------------------------------------------
 
 fn bench_polars_group(c: &mut Criterion) {
-    eprintln!("[h2o-bench] loading {BENCH_ROWS} rows into Polars…");
-    let df = polars_df(BENCH_ROWS);
+    if !knobs::engine_on("polars") {
+        return;
+    }
+    let rows = bench_rows();
+    eprintln!("[h2o-bench] loading {rows} rows into Polars…");
+    let df = polars_df(rows);
     let mut g = c.benchmark_group("polars");
-    g.throughput(Throughput::Elements(BENCH_ROWS as u64));
-    g.measurement_time(Duration::from_secs(MEASUREMENT_SECS));
+    g.throughput(Throughput::Elements(rows as u64));
+    g.measurement_time(Duration::from_secs(knobs::measurement_secs()));
+    g.sample_size(knobs::sample_size());
     for (name, sql) in QUERIES {
         g.bench_function(*name, |b| b.iter(|| black_box(polars_q(&df, sql))));
     }
@@ -507,12 +574,17 @@ fn bench_polars_group(c: &mut Criterion) {
 }
 
 fn bench_duckdb_group(c: &mut Criterion) {
-    eprintln!("[h2o-bench] loading {BENCH_ROWS} rows into DuckDB (slow first-time)…");
-    let conn = duckdb_conn(BENCH_ROWS);
+    if !knobs::engine_on("duckdb") {
+        return;
+    }
+    let rows = bench_rows();
+    eprintln!("[h2o-bench] generating {rows} rows inside DuckDB…");
+    let conn = duckdb_conn_sql(rows);
     eprintln!("[h2o-bench] DuckDB load complete");
     let mut g = c.benchmark_group("duckdb");
-    g.throughput(Throughput::Elements(BENCH_ROWS as u64));
-    g.measurement_time(Duration::from_secs(MEASUREMENT_SECS));
+    g.throughput(Throughput::Elements(rows as u64));
+    g.measurement_time(Duration::from_secs(knobs::measurement_secs()));
+    g.sample_size(knobs::sample_size());
     for (name, sql) in QUERIES {
         g.bench_function(*name, |b| b.iter(|| black_box(duckdb_q(&conn, sql))));
     }
@@ -520,6 +592,9 @@ fn bench_duckdb_group(c: &mut Criterion) {
 }
 
 fn bench_bolt_group(c: &mut Criterion) {
+    if !knobs::engine_on("bolt") {
+        return;
+    }
     if std::env::var("BOLT_BENCH_GPU").ok().as_deref() != Some("1") {
         eprintln!("[h2o-bench] skipping craton-bolt (set BOLT_BENCH_GPU=1 to enable)");
         return;
@@ -527,7 +602,7 @@ fn bench_bolt_group(c: &mut Criterion) {
     let mut engine = match craton_bolt::Engine::new() {
         Ok(e) => e,
         Err(err) => {
-            eprintln!("[h2o-bench] skipping craton-bolt: CUDA init failed: {err}");
+            eprintln!("[h2o-bench] skipping craton-bolt: GPU init failed: {err}");
             return;
         }
     };
@@ -554,17 +629,21 @@ fn bench_bolt_group(c: &mut Criterion) {
     }
     drop(verify_duck);
 
-    // Step 2 — swap in the BENCH_ROWS dataset via the new `replace_table`
+    // Step 2 — swap in the timed dataset via the new `replace_table`
     // entry point. This drops the old GpuTable's allocations back into the
     // memory pool (where the new upload can recycle them) and rebuilds
     // the dictionary registry / provider schema atomically.
-    eprintln!("[h2o-bench] loading {BENCH_ROWS} rows into Craton Bolt (one-time upload to GPU)…");
+    let rows = bench_rows();
+    eprintln!("[h2o-bench] loading {rows} rows into Craton Bolt (one-time upload to GPU)…");
+    let t0 = std::time::Instant::now();
     engine
-        .replace_table("x", arrow_batch(BENCH_ROWS))
+        .replace_table("x", arrow_batch(rows))
         .expect("replace bench");
+    eprintln!("[h2o-bench] craton-bolt load + upload took {:?}", t0.elapsed());
     let mut g = c.benchmark_group("craton-bolt");
-    g.throughput(Throughput::Elements(BENCH_ROWS as u64));
-    g.measurement_time(Duration::from_secs(MEASUREMENT_SECS));
+    g.throughput(Throughput::Elements(rows as u64));
+    g.measurement_time(Duration::from_secs(knobs::measurement_secs()));
+    g.sample_size(knobs::sample_size());
     for (name, sql) in QUERIES {
         g.bench_function(*name, |b| {
             b.iter_batched(
@@ -580,7 +659,9 @@ fn bench_bolt_group(c: &mut Criterion) {
 fn bench_entry(c: &mut Criterion) {
     use std::sync::Once;
     static VERIFY_ONCE: Once = Once::new();
-    VERIFY_ONCE.call_once(verify_polars_vs_duckdb);
+    if knobs::engine_on("polars") && knobs::engine_on("duckdb") {
+        VERIFY_ONCE.call_once(verify_polars_vs_duckdb);
+    }
     bench_polars_group(c);
     bench_duckdb_group(c);
     bench_bolt_group(c);
@@ -598,7 +679,15 @@ fn write_manifest(_: &mut Criterion) {
             },
             manifest::Axis {
                 name: "rows",
-                value: "10_000_000 timed / 100_000 verification".into(),
+                value: format!("{} timed / {VERIFY_ROWS} verification", bench_rows()),
+            },
+            manifest::Axis {
+                name: "id3_cardinality",
+                value: id3_card().to_string(),
+            },
+            manifest::Axis {
+                name: "engines",
+                value: std::env::var("BOLT_BENCH_ENGINES").unwrap_or_else(|_| "all".into()),
             },
             manifest::Axis {
                 name: "correctness_reference",

@@ -60,6 +60,12 @@ PTX-cache directory, are not configuration knobs and are omitted.)
 | `BOLT_NVRTC_LIB`                 | search `CUDA_PATH`   | file path   | `nvrtc-oracle` builds: path of the NVRTC library |
 | `BOLT_PTX_DUMP_DIR`              | unset                | dir path    | Write every PTX module that reaches the driver  |
 | `BOLT_PTX_CORPUS_DIR`            | unset                | dir path    | Unit tests: translate an external PTX corpus    |
+| `BOLT_OLAP_ROWS` / `BOLT_COMPUTE_ROWS` / `BOLT_QUERY_ROWS` | 10M / 10M / 50M | `1e8`, `1B` | Timed scale of the cross-engine benches |
+| `BOLT_OLAP_ID3_CARD`             | 1M                   | count       | h2o q5 key cardinality                          |
+| `BOLT_BENCH_SECS` / `BOLT_BENCH_SAMPLES` | 20 / 100     | integer     | Criterion window / samples, cross-engine benches |
+| `BOLT_BENCH_ENGINES`             | all                  | `duckdb`, `bolt` … | Engines a cross-engine bench process runs |
+| `BOLT_HIPRTC_TEST_ARCHS`         | unset                | `gfx90a,gfx942` | Unit tests: hiprtc-compile the PTX corpus for these AMD targets |
+| `BOLT_HIP_PREWARM_DIR` / `BOLT_HIP_PREWARM_ARCH` / `BOLT_HIP_PREWARM_SHARD` | unset | dir / `gfx942` / `i/n` | Unit test: pre-compile a PTX corpus into the hiprtc code-object cache |
 | `BOLT_GPU_SORT`                  | planner heuristic    | `1` / `0`   | Force a GPU attempt / force host for `ORDER BY` |
 | `BOLT_GPU_DISTINCT`              | on                   | `0`/`false`/`no` | Force the single-primitive-key `DISTINCT` dedup to its host mirror |
 | `BOLT_GPU_STRING`                | on                   | `0`/`false`/`no` | Force validated GPU string shapes to their host mirrors |
@@ -451,6 +457,38 @@ same PTX → HIP C++ translator on NVIDIA hardware. See `docs/AMD_GPU.md`.
   directory of dumped `.ptx` files (see `BOLT_PTX_DUMP_DIR`) so a full harvest
   can be checked, not only the committed corpus.
 
+### `BOLT_HIPRTC_TEST_ARCHS`
+- **Default**: unset (the test is a no-op)
+- **Type**: comma-separated hiprtc targets, e.g. `gfx90a,gfx942,gfx1100`
+- **What**: `--features hip` unit test `hiprtc_compiles_committed_corpus`
+  compiles every module in `tests/ptx_corpus/` with hiprtc for each target.
+  Needs only libhiprtc (no AMD GPU), so it is the HIP-dialect compile gate on
+  machines without AMD hardware. Set `BOLT_HIP_CACHE_DIR=off` with it so the
+  gate really compiles.
+
+### `BOLT_HIP_PREWARM_DIR`
+- **Default**: unset (the test is a no-op)
+- **Type**: directory of `.ptx` files (see `BOLT_PTX_DUMP_DIR`)
+- **What**: `--features hip` unit test `hiprtc_prewarm_cache` compiles
+  every module in the directory into the code-object cache
+  (`BOLT_HIP_CACHE_DIR`), keyed exactly as the runtime loader keys them.
+  Bolt's PTX is device-independent, so a corpus dumped from a GPU test run
+  on any machine removes the per-module hiprtc cost from an AMD box's first
+  run.
+
+### `BOLT_HIP_PREWARM_SHARD`
+- **Default**: unset (one process compiles every file)
+- **Type**: `i/n`
+- **What**: Makes `hiprtc_prewarm_cache` compile only every n-th file
+  starting at i. hiprtc serialises compiles inside a process, so
+  `scripts/amd/remote.sh` runs n shard processes in parallel.
+
+### `BOLT_HIP_PREWARM_ARCH`
+- **Default**: the current device's target
+- **Type**: hiprtc target ID
+- **What**: Target for `hiprtc_prewarm_cache` when no AMD device is
+  present (or to warm a cache for another one).
+
 ## Benchmark gates
 
 ### `BOLT_BENCH_GPU`
@@ -464,6 +502,55 @@ same PTX → HIP C++ translator on NVIDIA hardware. See `docs/AMD_GPU.md`.
   working GPU + CUDA toolkit.
 - **Source**: `benches/olap_benchmarks.rs` (line 531) and
   `benches/query_benchmarks.rs` (line 305).
+
+### `BOLT_OLAP_ROWS`
+- **Default**: `10_000_000` (h2o.ai "small")
+- **Type**: row count; accepts `100000000`, `1e8`, `100M`, `1B`
+- **What**: Timed scale of `benches/olap_benchmarks.rs` (the h2o.ai
+  GROUP BY subset). `1e8` / `1e9` are h2o's "medium" / "big" scales — the
+  large-VRAM runs in `docs/AMD_GPU.md`. Above the default, DuckDB's table is
+  generated in SQL from `range(n)` with the same formulas (checked against
+  the Rust generator at start-up) instead of the row-at-a-time appender.
+
+### `BOLT_OLAP_ID3_CARD`
+- **Default**: `1_000_000`
+- **Type**: count (same syntax as `BOLT_OLAP_ROWS`)
+- **What**: Cardinality of `id3` (the q5 high-cardinality key). Keep the
+  default to stay comparable with the published table; set `N/100` to follow
+  h2o's own N/K shape at larger N.
+
+### `BOLT_COMPUTE_ROWS`
+- **Default**: `10_000_000`
+- **Type**: row count (same syntax as `BOLT_OLAP_ROWS`)
+- **What**: Timed scale of `benches/compute_benchmarks.rs` (scalar
+  compute-bound aggregates over four `Float64` columns, 32 bytes/row).
+
+### `BOLT_QUERY_ROWS`
+- **Default**: `50_000_000`
+- **Type**: row count (same syntax as `BOLT_OLAP_ROWS`)
+- **What**: Timed scale of the data-bearing groups of
+  `benches/query_benchmarks.rs` (the heavy-arithmetic table).
+
+### `BOLT_BENCH_SECS`
+- **Default**: `20`
+- **Type**: seconds > 0
+- **What**: Criterion measurement window per query in the cross-engine
+  benches (olap, compute, query).
+
+### `BOLT_BENCH_SAMPLES`
+- **Default**: `100` (minimum `10`)
+- **Type**: integer
+- **What**: Criterion sample count per query in the cross-engine benches.
+  Use `10` at 1e9 rows, where one CPU-engine iteration takes seconds.
+
+### `BOLT_BENCH_ENGINES`
+- **Default**: unset (all engines)
+- **Type**: comma list of `polars`, `duckdb`, `bolt`
+- **What**: Engines the olap / compute benches load and time in this
+  process. Large-scale runs use one engine per process so the host never
+  holds three copies of a 1e9-row table. The Polars ⇄ DuckDB start-up
+  cross-check runs only when both are selected; the Bolt group always checks
+  itself against DuckDB on the 100K-row fixture.
 
 ### `BOLT_BENCH_THRESHOLD`
 - **Default**: off (treats unset / empty / `"0"` as disabled)

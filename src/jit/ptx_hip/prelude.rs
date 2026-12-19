@@ -171,6 +171,7 @@ BOLT_INL bool bolt_vote_uni(bool p) { return bolt_vote_all(p) || !bolt_vote_any(
 /// HIP (AMD, hiprtc) intrinsics. 32-lane groups inside any wavefront width.
 pub const HIP: &str = r#"
 #pragma clang fp contract(off)
+#define BOLT_GLOBAL __attribute__((address_space(1)))
 __device__ __forceinline__ unsigned int bolt_hw_lane() { return (unsigned int)__lane_id(); }
 __device__ __forceinline__ unsigned int bolt_laneid() { return bolt_hw_lane() & 31u; }
 __device__ __forceinline__ unsigned int bolt_ballot(bool p) {
@@ -187,6 +188,7 @@ __device__ __forceinline__ void bolt_syncwarp() { __builtin_amdgcn_wave_barrier(
 
 /// CUDA (NVRTC oracle) intrinsics.
 pub const CUDA: &str = r#"
+#define BOLT_GLOBAL
 __device__ __forceinline__ unsigned int bolt_laneid() { unsigned int r; asm volatile("mov.u32 %0, %%laneid;" : "=r"(r)); return r; }
 __device__ __forceinline__ unsigned int bolt_ballot(bool p) { return __ballot_sync(0xffffffffu, p); }
 __device__ __forceinline__ unsigned int bolt_activemask() { return __activemask(); }

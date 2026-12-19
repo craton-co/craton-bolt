@@ -19,6 +19,8 @@
 //! `measurement_time` per benchmark, criterion collects enough samples for
 //! a tight (<5 % CI) reported median.
 
+#[path = "support/knobs.rs"]
+mod knobs;
 #[path = "support/manifest.rs"]
 mod manifest;
 
@@ -36,11 +38,12 @@ use craton_bolt::plan::{
 
 /// Row count for the data-bearing benchmarks. Sized so a heavy arithmetic
 /// query takes hundreds of ms per iteration even on a Polars/CPU baseline.
-const BENCH_ROWS: usize = 50_000_000;
+/// `BOLT_QUERY_ROWS` overrides it.
+fn bench_rows() -> usize {
+    knobs::rows("BOLT_QUERY_ROWS", 50_000_000)
+}
 
-/// Criterion measurement window per data-bearing benchmark. Long enough to
-/// average over ~10–50 iterations at this workload size.
-const MEASUREMENT_SECS: u64 = 20;
+
 
 // ---- Fixtures --------------------------------------------------------------
 
@@ -197,7 +200,8 @@ fn bench_ptx_gen(c: &mut Criterion) {
 /// CPU reference baseline — measures the same heavy arithmetic in plain Rust.
 /// Single-threaded, written as a tight loop the optimiser can autovectorise.
 fn bench_cpu_reference(c: &mut Criterion) {
-    let batch = batch(BENCH_ROWS);
+    let n = bench_rows();
+    let batch = batch(n);
     let price = batch
         .column(1)
         .as_any()
@@ -212,15 +216,15 @@ fn bench_cpu_reference(c: &mut Criterion) {
         .clone();
 
     let mut g = c.benchmark_group("cpu_reference");
-    g.throughput(Throughput::Elements(BENCH_ROWS as u64));
-    g.measurement_time(Duration::from_secs(MEASUREMENT_SECS));
+    g.throughput(Throughput::Elements(bench_rows() as u64));
+    g.measurement_time(Duration::from_secs(knobs::measurement_secs()));
 
     g.bench_function("heavy_arith", |b| {
         b.iter(|| {
-            let mut out: Vec<f64> = Vec::with_capacity(BENCH_ROWS);
+            let mut out: Vec<f64> = Vec::with_capacity(n);
             let prices = price.values();
             let taxes = tax.values();
-            for i in 0..BENCH_ROWS {
+            for i in 0..n {
                 let p = prices[i];
                 let t = taxes[i];
                 let v = p * t + p * 0.01 + t * 0.02 + p * 1.001 - t * 0.999 + p * 1.05 - t * 0.05
@@ -241,11 +245,11 @@ fn bench_cpu_reference(c: &mut Criterion) {
 /// expressed in Polars' lazy DataFrame API. Multi-threaded by default.
 fn bench_polars(c: &mut Criterion) {
     use polars::prelude::*;
-    let df = polars_df(BENCH_ROWS);
+    let df = polars_df(bench_rows());
 
     let mut g = c.benchmark_group("polars");
-    g.throughput(Throughput::Elements(BENCH_ROWS as u64));
-    g.measurement_time(Duration::from_secs(MEASUREMENT_SECS));
+    g.throughput(Throughput::Elements(bench_rows() as u64));
+    g.measurement_time(Duration::from_secs(knobs::measurement_secs()));
 
     // Query 1: SELECT price FROM sales  (passthrough)
     g.bench_function("proj", |b| {
@@ -321,12 +325,12 @@ fn bench_engine_execute(c: &mut Criterion) {
             return;
         }
     };
-    let b = batch(BENCH_ROWS);
+    let b = batch(bench_rows());
     engine.register_table("sales", b).unwrap();
 
     let mut g = c.benchmark_group("engine_execute");
-    g.throughput(Throughput::Elements(BENCH_ROWS as u64));
-    g.measurement_time(Duration::from_secs(MEASUREMENT_SECS));
+    g.throughput(Throughput::Elements(bench_rows() as u64));
+    g.measurement_time(Duration::from_secs(knobs::measurement_secs()));
 
     for (name, sql) in [
         ("proj", Q_PROJ_HEAVY),

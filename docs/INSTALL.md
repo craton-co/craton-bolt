@@ -167,6 +167,22 @@ At runtime every FFI call in stub mode returns `CUDA_ERROR_STUB`, surfaced as
 `#[ignore]`-marked tests that genuinely launch kernels need a real GPU; run
 them on a CUDA-equipped host *without* `cuda-stub` so the real driver links.
 
+## AMD GPUs (ROCm / HIP)
+
+The experimental AMD backend needs nothing from ROCm at build time:
+
+```bash
+cargo build --release --no-default-features --features hip,storage
+```
+
+At run time it loads `libamdhip64.so` and `libhiprtc.so` (ROCm 6.x or 7.x)
+from the loader path, `$ROCM_PATH/lib`, `$HIP_PATH/lib` or `/opt/rocm/lib`
+(`BOLT_HIP_LIB` / `BOLT_HIPRTC_LIB` override). `hip` cannot be combined with
+`cudarc`. Compiled kernels are cached under `~/.cache/craton-bolt/hip`. The
+design, validation status and known gaps are in [`AMD_GPU.md`](./AMD_GPU.md);
+the test/benchmark runbook for an AMD host is
+[`scripts/amd/README.md`](../scripts/amd/README.md).
+
 ## Troubleshooting
 
 ### `cannot open input file 'cuda.lib'` / `cannot find -lcuda`

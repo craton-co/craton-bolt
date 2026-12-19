@@ -4,6 +4,41 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+### Added
+- **AMD GPU backend (experimental, `--features hip`).** Every PTX kernel Bolt
+  generates is translated to HIP C++ (`jit::ptx_hip`: PTX parsed into a small
+  typed IR, rendered with PTX semantics spelled out, warp primitives scoped to
+  32-lane groups so 64-wide CDNA wavefronts behave like two warps), compiled
+  by hiprtc for the device's gfx target and cached on disk. The CUDA Driver
+  API surface is served by `cuda::hip_sys` over a lazily opened
+  `libamdhip64`, so the backend builds without ROCm and fails cleanly without
+  it. See `docs/AMD_GPU.md`; not yet run on AMD hardware.
+- **Translator oracle (`--features nvrtc-oracle`, `BOLT_KERNEL_DIALECT=hip-cpp`).**
+  On NVIDIA builds every kernel can be routed through the same translation
+  and NVRTC instead of ptxas. The full GPU suite passes identically both ways
+  (3407 / 147, the 147 pre-existing) on an RTX 2060.
+- **`tests/ptx_corpus/`** (127 modules covering every opcode form a full GPU
+  run emits) and the golden snapshots are translated in host-only CI; with
+  `BOLT_HIPRTC_TEST_ARCHS` they are also compiled by hiprtc (passes for
+  gfx90a, gfx942 and gfx1100 with ROCm 7.2.4).
+- **`BOLT_PTX_DUMP_DIR`** writes every PTX module that reaches the driver.
+- **Bench scale knobs**: `BOLT_OLAP_ROWS`, `BOLT_OLAP_ID3_CARD`,
+  `BOLT_COMPUTE_ROWS`, `BOLT_QUERY_ROWS`, `BOLT_BENCH_SECS`,
+  `BOLT_BENCH_SAMPLES`, `BOLT_BENCH_ENGINES`; DuckDB tables at scale are
+  generated in SQL (checked against the Rust generator). The bench manifest
+  records AMD GPUs via `rocm-smi` / `rocminfo`.
+- **`scripts/amd/`**: push / run / fetch kit for testing and benchmarking on a
+  remote AMD host.
+
+### Fixed
+- **Spill-path float `MIN`/`MAX` kernels did not assemble.** The `_spill`
+  variants of the Tier-2 float min/max partition-reduce kernel used
+  `%nstime` without declaring it, so ptxas rejected the module.
+- **Tier-2 slot claims published behind a divergent branch.** The winning
+  thread now stores its key, fences and publishes `set:=2` before branching
+  away from same-warp losers that spin on it — required on GPUs without
+  independent thread scheduling (AMD), unchanged in effect on NVIDIA.
+
 ## [0.15.0] - 2026-12-16
 
 ### Added
