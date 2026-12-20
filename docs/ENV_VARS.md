@@ -55,6 +55,7 @@ PTX-cache directory, are not configuration knobs and are omitted.)
 | `BOLT_HIP_CACHE_DIR`             | `~/.cache/craton-bolt/hip` | dir / `off` | `hip` backend: compiled code-object cache |
 | `BOLT_HIPRTC_FLAGS`              | unset                | options     | `hip` backend: extra hiprtc compile options     |
 | `BOLT_HIP_SAFE_FP_ATOMICS`       | off                  | `1`         | `hip` backend: CAS-loop float atomics instead of hardware ones |
+| `BOLT_HIP_POOL_MB`              | 24576 (24 GiB)       | integer (MiB) / `0` | `hip` backend: size-class allocation cache cap |
 | `BOLT_HIP_DUMP_DIR`              | unset                | dir path    | Write every PTX→C++ translated kernel source     |
 | `BOLT_KERNEL_DIALECT`            | `ptx`                | `hip-cpp`   | `nvrtc-oracle` builds: run kernels via the PTX→C++ translator + NVRTC |
 | `BOLT_NVRTC_LIB`                 | search `CUDA_PATH`   | file path   | `nvrtc-oracle` builds: path of the NVRTC library |
@@ -421,6 +422,13 @@ same PTX → HIP C++ translator on NVIDIA hardware. See `docs/AMD_GPU.md`.
   (coarse-grained), where the hardware instructions are exact apart from
   denormal flushing on some CDNA parts; set this to rule them out when
   bisecting a float-aggregate difference.
+
+### `BOLT_HIP_POOL_MB`
+- **Default**: 24576 (24 GiB)
+- **Type**: integer (MiB), `0` disables
+- **What**: Cap on cached device allocations in `hipMalloc`. Large buffers of
+  1 MiB or more are kept by size class and device to avoid driver allocation
+  latency on repeated queries.
 
 ### `BOLT_HIP_DUMP_DIR`
 - **Default**: unset

@@ -1,3 +1,8 @@
+<!--
+applies-to: main
+owner: maintainers
+-->
+
 # 100 million rows, three group-by aggregations, 1.7 seconds: a GPU inside DuckDB
 
 *Measured with `duckdb-bolt-extension` (craton-bolt v0.11.0) on NVIDIA GeForce RTX 2060. Every number below is copied from the benchmark JSON next to this file.*

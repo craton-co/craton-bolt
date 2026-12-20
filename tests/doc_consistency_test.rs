@@ -762,6 +762,8 @@ fn living_docs_have_no_version_applicability_markers() {
         "docs/PATH_TO_1.0.md",
         "docs/BENCHMARKS.md",
         "docs/GROUPBY_PERF.md",
+        "docs/ARTICLE_GPU_DUCKDB.md",
+        "docs/ARTICLE_HEAVY_ARITHMETIC.md",
     ];
     let mut docs: Vec<PathBuf> = vec![root.join("README.md"), root.join("CONTRIBUTING.md")];
     for entry in fs::read_dir(root.join("docs")).expect("read docs") {

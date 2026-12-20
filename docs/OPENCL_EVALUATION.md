@@ -1,3 +1,8 @@
+<!--
+applies-to: main
+owner: maintainers
+-->
+
 # OpenCL backend for AMD devices: evaluation
 
 **Recommendation: do not build it now.** The HIP backend already reaches every AMD GPU that has a

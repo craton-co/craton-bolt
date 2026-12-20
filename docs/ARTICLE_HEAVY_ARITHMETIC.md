@@ -1,3 +1,8 @@
+<!--
+applies-to: main
+owner: maintainers
+-->
+
 # A billion rows of arithmetic in a quarter of a second, and you never pick the device
 
 *Craton Bolt on an AMD Instinct MI300X, measured against DuckDB and Polars on the same machine. Every number is copied from `docs/article-data/mi300x/compute_1e9.json` (criterion medians) and the logs next to it.*
