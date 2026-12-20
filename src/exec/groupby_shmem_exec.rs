@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Per-block shared-memory pre-aggregation **executor** (Tier 1 fast path).
 //!

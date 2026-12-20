@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Per-block shared-memory pre-aggregation **executor** with multiple SUM
 //! aggregates folded into a single kernel launch (Tier-1 extension).

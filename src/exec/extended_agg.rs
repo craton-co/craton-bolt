@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Host-side aggregate execution for the dtypes the GPU reduction kernels
 //! don't cover: `Bool` (any aggregate) and `Utf8` (COUNT/MIN/MAX only).

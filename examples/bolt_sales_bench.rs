@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Benchmark Craton Bolt (GPU) on prebuilt `sales_{1m,10m,100m}.parquet`
 //! across the 5 realistic analytical queries (Q1 from postgres-bolt-speedup.mdx + Q2..Q5).
 

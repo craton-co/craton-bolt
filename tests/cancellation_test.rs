@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Query cancellation and statement timeouts (`CancellationToken`): a
 //! cancelled or timed-out statement stops promptly with

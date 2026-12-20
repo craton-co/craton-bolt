@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Cost-model benchmark suite: turns the engine's runtime decisions into
 //! measurable response surfaces instead of a handful of fixed workloads.

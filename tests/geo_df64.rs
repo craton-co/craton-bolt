@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! PERF-011 (`q6_geo_distance_agg`): Float32-promoted-to-Float64 arithmetic
 //! evaluated via double-float (`f32`-pair) + VEC4 `pred_shared_ops` register reuse

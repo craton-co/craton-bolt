@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! **Two-key multi-AVG at Tier 2.1** — high-cardinality
 //! `SELECT a, b, AVG(v1), AVG(v2), … FROM x GROUP BY a, b` executor.

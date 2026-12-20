@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Regression and performance-path tests for PERF-012 (`q7_decimal_settlement`
 //! and wider `Decimal128` / resident PTX execution).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! `ASOF JOIN` execution (see [`AsOfJoinPlan`]).
 //!
 //! The right relation's rows are grouped by their equality keys and sorted

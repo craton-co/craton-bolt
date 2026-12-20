@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! PERF-010 (`q5_customer_ltv`): resident GROUP BY over encoded (narrow / fixed-point)
 //! columns must return exactly the host-computed groups. Regression for the VEC4

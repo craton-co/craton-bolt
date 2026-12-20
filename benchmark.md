@@ -1,6 +1,6 @@
 # Craton Bolt Benchmarks (NVIDIA L40S, 12-vCPU AMD EPYC 9224)
 
-**License:** `AGPL-3.0-only` | **Engine:** `craton-bolt` `0.15.0` (`dev` @ `81297fa`)
+**License:** `Apache-2.0` | **Engine:** `craton-bolt` `0.15.0` (`dev` @ `81297fa`)
 
 All L40S measurements below were run on an **idle** host (one contender active at a time):
 - **GPU:** NVIDIA L40S (49,140 MiB VRAM, CUDA 12.6, Driver 595.91.07)

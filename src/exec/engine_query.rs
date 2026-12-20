@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! The SQL / DataFrame query front door of [`Engine`]: `sql`, `explain_sql`,
 //! `run_logical_plan` and the internal `run_subplan`, plus the single

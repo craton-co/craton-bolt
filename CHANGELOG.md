@@ -4,6 +4,15 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-23
+
+### Changed
+- **Relicensed to `Apache-2.0`.** Replaced `AGPL-3.0-only` with `Apache-2.0`
+  across `LICENSE`, `Cargo.toml`, `deny.toml`, SPDX source headers, and project
+  documentation to align the open-core engine with the rest of the Apache-2.0
+  ecosystem (`duckdb-bolt-extension`, `craton-spark`, `craton-spark-jni`, and
+  `bolt-core-spi`).
+
 ## [0.16.0] - 2026-12-20
 
 ### Added

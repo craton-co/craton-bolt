@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! v0.5 ergonomics: `SELECT SUM(x) AS total FROM t` and friends.
 //!

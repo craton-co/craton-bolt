@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Regression and end-to-end CUDA GPU tests for multi-column `GROUP BY` with
 //! pre-aggregation (`agg pre+groupby`), wider key/aggregate dtypes, sentinel

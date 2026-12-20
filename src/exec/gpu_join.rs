@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! GPU hash join (INNER, LEFT / RIGHT / FULL OUTER, CROSS): build a hash
 //! table on the GPU from the smaller (build) side, probe it with the larger

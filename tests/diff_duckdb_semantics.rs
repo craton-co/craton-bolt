@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Differential harness **extension**: Craton Bolt vs DuckDB for the
 //! semantics gaps called out in `reviews/tests.md` (items 1–4):

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Executor helpers for the GPU variable-width string projection
 //! ([`crate::plan::physical_plan::PhysicalPlan::StringProject`]) — currently

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! SQL shapes that failed before the analytical-database round and were
 //! found by the DuckDB differential lane: ORDER BY a column the SELECT list

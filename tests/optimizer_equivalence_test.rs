@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Optimizer-equivalence guard: does running the built-in logical optimizer
 //! over a query preserve the query's meaning?

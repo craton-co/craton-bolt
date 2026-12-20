@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Integration tests for `I32Narrow` (`U8`/`U16`) and `F64Dict` (`DictU8`/`DictU16`)
 //! resident VRAM column compression across `Engine::sql`, `Engine::execute_sql`,
 //! `GROUP BY`, scalar aggregates, filtered/unfiltered projections, and `register_batch`.

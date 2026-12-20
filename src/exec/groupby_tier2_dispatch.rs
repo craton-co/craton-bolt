@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Tier-2 GROUP BY dispatch (v2): pick between the existing global-atomic
 //! kernel, the Tier-1 per-block shared-memory pre-aggregation kernel, and

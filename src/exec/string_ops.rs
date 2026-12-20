@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Dictionary-aware string operations: `UPPER`, `LOWER`, `LENGTH`, and
 //! literal-equality on `DictionaryColumn`.

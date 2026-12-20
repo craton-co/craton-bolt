@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! **Two-key MIN / MAX at Tier 2.1** вЂ” high-cardinality executor for
 //! `SELECT a, b, {MIN,MAX}(v) FROM x GROUP BY a, b` over **integer** value

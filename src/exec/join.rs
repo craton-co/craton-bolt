@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! JOIN executor — host-side hash join over equi-join predicates, with
 //! INNER / LEFT / RIGHT / FULL / CROSS support.

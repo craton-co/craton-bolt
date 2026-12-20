@@ -293,7 +293,7 @@ Open an issue with the [`question`] label. Include the query, the API call, and 
 
 ## Licensing
 
-Craton Bolt is AGPL-3.0-only-licensed. See [`../LICENSE`](../LICENSE) for the
+Craton Bolt is Apache-2.0-licensed. See [`../LICENSE`](../LICENSE) for the
 canonical text and [`../NOTICE`](../NOTICE) for third-party attribution.
 
 Two practical implications for day-to-day work:
@@ -301,7 +301,7 @@ Two practical implications for day-to-day work:
 1. **Every new `.rs` file needs an SPDX header.** Put it on line 1:
 
    ```rust
-   // SPDX-License-Identifier: AGPL-3.0-only
+   // SPDX-License-Identifier: Apache-2.0
    ```
 
    Then a blank line, then your module's existing first line (`//!` docs,
@@ -311,9 +311,9 @@ Two practical implications for day-to-day work:
 2. **Vendoring third-party code requires a NOTICE update.** If you copy
    in code from another project, add an entry to
    [`../NOTICE`](../NOTICE) crediting the upstream. If the third-party
-   project is under a different license, check AGPL-3.0-only compatibility
+   project is under a different license, check Apache-2.0 compatibility
    first (most permissive licenses — MIT, BSD-2 / -3, ISC, Zlib — are
-   fine; other copyleft licenses need maintainer review; GPL-2.0-only and AGPL-incompatible terms are not allowed).
+   fine; other copyleft licenses need maintainer review; GPL/AGPL-only and Apache-2.0-incompatible terms are not allowed).
 
 3. **Dev-dependencies don't need NOTICE entries** unless they're shipped
    in the published artifact. Criterion and Polars (both dev-only) are

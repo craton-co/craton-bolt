@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! PERF-009 (`q4_scalar_audit`): a filtered scalar reduction over a fused
 //! Float64 expression must execute on the resident PTX path and stay exact.

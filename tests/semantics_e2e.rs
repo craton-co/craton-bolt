@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! End-to-end correctness tests for SQL semantics that the coverage-gap audit
 //! (`reviews/tests.md`) flagged as untested or weakly tested. The sibling

@@ -39,11 +39,10 @@ exclude = []
 
 [licenses]
 # Apache-2.0 + MIT is the standard Rust-ecosystem permissive set. We add
-# AGPL-3.0-only for craton-bolt itself, and BSD-2-Clause, BSD-3-Clause, ISC,
-# Unicode-DFS-2016 because common transitive deps ship under them.
+# BSD-2-Clause, BSD-3-Clause, ISC, Unicode-DFS-2016 because common transitive
+# deps ship under them. craton-bolt itself is licensed under Apache-2.0.
 version = 2
 allow = [
-    "AGPL-3.0-only",
     "Apache-2.0",
     "MIT",
     "BSD-2-Clause",

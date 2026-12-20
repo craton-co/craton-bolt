@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! `DELETE`, `UPDATE`, `MERGE`, `ALTER TABLE`, `BEGIN` / `COMMIT` /
 //! `ROLLBACK` and savepoints, over in-memory and catalog tables, and

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Materialized views: incremental refresh from appended catalog files,
 //! scheduled refresh, and answering queries from fresh views.

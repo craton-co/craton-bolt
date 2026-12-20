@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Extended column types ([`DataType::Extended`]): what each one is stored
 //! as, which operations it supports, and the plan rewrite that runs a query

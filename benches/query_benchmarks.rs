@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Craton Bolt micro-benchmarks. Measures plan + codegen latency on CPU; gated
 //! end-to-end GPU execution behind `BOLT_BENCH_GPU=1`.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! CPU reference model + regression hook for Tier-2 hash-partitioned GROUP BY
 //! with **N SUM aggregates** (1..=4).

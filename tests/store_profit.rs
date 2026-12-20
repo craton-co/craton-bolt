@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Regression tests for PERF-008 (`q3_store_profit`, `F64Fixed` narrow fixed-point
 //! columns, `Int32`/`Int64` fixed-point rewrites including `WHERE` predicates,
 //! split 32-bit `atom.shared.add.u32`, and 4x vectorized `VEC4_LOOP` + tail).

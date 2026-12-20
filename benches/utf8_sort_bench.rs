@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! High-cardinality threshold microbench for `ORDER BY <utf8>`.
 //!

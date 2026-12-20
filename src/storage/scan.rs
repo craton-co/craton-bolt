@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Scan requests and zone-map pruning.
 //!
 //! A [`ScanRequest`] tells a [`StorageTable`](crate::storage::StorageTable)

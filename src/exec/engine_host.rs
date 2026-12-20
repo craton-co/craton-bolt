@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! The host execution tier chosen by the cost model (see
 //! [`crate::exec::cost`]): row-wise statements and scalar aggregates over one
 //! table, evaluated with the host expression evaluator.

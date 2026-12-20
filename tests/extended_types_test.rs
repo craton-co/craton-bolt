@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Extended column types (W1-D-007): tables holding `Time32/Time64`,
 //! `Duration`, `Binary` / `LargeBinary` / `FixedSizeBinary`, `Interval`,

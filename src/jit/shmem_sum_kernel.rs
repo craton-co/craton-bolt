@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Per-block shared-memory GROUP BY SUM kernel (Tier 1 of the GROUP BY perf
 //! plan).

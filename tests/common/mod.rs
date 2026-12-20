@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Shared test helpers. Integration tests under `tests/<name>.rs` include
 //! this via `mod common;`. Not part of the published crate.

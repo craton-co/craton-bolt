@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! `SUM` / `AVG` / `VAR_*` / `STDDEV_*` over a `FLOAT` (Float32) column
 //! accumulate in double precision (W8-B-007). `SUM(Float32)` still returns

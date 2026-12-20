@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Parser + type-check tests for the v0.5 SQL string scalar functions:
 //! `UPPER`, `LOWER`, `LENGTH`, `SUBSTRING`, `CONCAT`.

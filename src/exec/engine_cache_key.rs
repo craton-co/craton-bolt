@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Module-cache key + host-revision snapshot types lifted out of
 //! `exec::engine` (pure reorganization; no behavior change).

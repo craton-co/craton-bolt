@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Spill files and hash partitioning for out-of-core execution.
 //!
 //! Spill files are Arrow IPC files in the engine's spill directory, deleted

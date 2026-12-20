@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Raw FFI bindings and thin safe wrappers around the CUDA Driver API.
 //!

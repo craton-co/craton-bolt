@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! GROUP BY execution for "wide" composite keys — those whose total bit
 //! width exceeds 64 (e.g. `GROUP BY (a, b)` where both are `Int64`, or any

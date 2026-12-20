@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Single-source-of-truth conversions between the plan-layer `DataType` /
 //! `Schema` and Arrow's `DataType` / `Schema`.
 //!
