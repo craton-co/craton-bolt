@@ -23,7 +23,14 @@ use super::ptx_hip::{self, Dialect};
 pub const NVRTC_LIB_ENV: &str = "BOLT_NVRTC_LIB";
 
 type Prog = *mut c_void;
-type CreateFn = unsafe extern "C" fn(*mut Prog, *const c_char, *const c_char, c_int, *const *const c_char, *const *const c_char) -> c_int;
+type CreateFn = unsafe extern "C" fn(
+    *mut Prog,
+    *const c_char,
+    *const c_char,
+    c_int,
+    *const *const c_char,
+    *const *const c_char,
+) -> c_int;
 type CompileFn = unsafe extern "C" fn(Prog, c_int, *const *const c_char) -> c_int;
 type SizeFn = unsafe extern "C" fn(Prog, *mut usize) -> c_int;
 type GetFn = unsafe extern "C" fn(Prog, *mut c_char) -> c_int;
@@ -49,7 +56,11 @@ fn candidates() -> Vec<std::path::PathBuf> {
     }
     #[cfg(windows)]
     {
-        let names = ["nvrtc64_130_0.dll", "nvrtc64_120_0.dll", "nvrtc64_112_0.dll"];
+        let names = [
+            "nvrtc64_130_0.dll",
+            "nvrtc64_120_0.dll",
+            "nvrtc64_112_0.dll",
+        ];
         if let Some(root) = std::env::var_os("CUDA_PATH") {
             let root = std::path::PathBuf::from(root);
             for sub in ["bin\\x64", "bin"] {
@@ -105,7 +116,8 @@ fn nvrtc() -> BoltResult<&'static Nvrtc> {
             unsafe {
                 macro_rules! sym {
                     ($n:literal) => {
-                        *lib.get($n).map_err(|e| format!("NVRTC symbol missing: {e}"))?
+                        *lib.get($n)
+                            .map_err(|e| format!("NVRTC symbol missing: {e}"))?
                     };
                 }
                 let n = Nvrtc {
@@ -122,7 +134,10 @@ fn nvrtc() -> BoltResult<&'static Nvrtc> {
                 return Ok(n);
             }
         }
-        Err(format!("NVRTC library not found (set {NVRTC_LIB_ENV}); tried: {}", tried.join("; ")))
+        Err(format!(
+            "NVRTC library not found (set {NVRTC_LIB_ENV}); tried: {}",
+            tried.join("; ")
+        ))
     })
     .as_ref()
     .map_err(|e| BoltError::Cuda(e.clone()))
@@ -169,9 +184,19 @@ pub(crate) fn compile_via_cpp(ptx: &str) -> BoltResult<String> {
     // SAFETY: NVRTC C API used per its documented contract; every buffer is
     // sized from the matching *Size query.
     unsafe {
-        let rc = (api.create)(&mut prog, src.as_ptr(), pname.as_ptr(), 0, std::ptr::null(), std::ptr::null());
+        let rc = (api.create)(
+            &mut prog,
+            src.as_ptr(),
+            pname.as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
         if rc != 0 {
-            return Err(BoltError::Cuda(format!("nvrtcCreateProgram: {}", err_str(api, rc))));
+            return Err(BoltError::Cuda(format!(
+                "nvrtcCreateProgram: {}",
+                err_str(api, rc)
+            )));
         }
         let rc = (api.compile)(prog, opt_ptrs.len() as c_int, opt_ptrs.as_ptr());
         if rc != 0 {
@@ -180,7 +205,9 @@ pub(crate) fn compile_via_cpp(ptx: &str) -> BoltResult<String> {
             let mut log = vec![0u8; n.max(1)];
             (api.log)(prog, log.as_mut_ptr() as *mut c_char);
             (api.destroy)(&mut prog);
-            let log = String::from_utf8_lossy(&log).trim_end_matches('\0').to_string();
+            let log = String::from_utf8_lossy(&log)
+                .trim_end_matches('\0')
+                .to_string();
             return Err(BoltError::Cuda(format!(
                 "NVRTC compile of translated {name} failed ({}): {log}",
                 err_str(api, rc)

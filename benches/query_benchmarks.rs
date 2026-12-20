@@ -43,8 +43,6 @@ fn bench_rows() -> usize {
     knobs::rows("BOLT_QUERY_ROWS", 50_000_000)
 }
 
-
-
 // ---- Fixtures --------------------------------------------------------------
 
 fn schema() -> Schema {

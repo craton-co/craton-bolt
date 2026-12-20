@@ -76,9 +76,7 @@ const ID2_CARD: i32 = 10_000;
 /// `BOLT_OLAP_ROWS=1e9`. Read once so every engine sees the same data.
 fn id3_card() -> i32 {
     static CARD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *CARD.get_or_init(|| {
-        knobs::rows("BOLT_OLAP_ID3_CARD", 1_000_000).min(i32::MAX as usize) as i32
-    })
+    *CARD.get_or_init(|| knobs::rows("BOLT_OLAP_ID3_CARD", 1_000_000).min(i32::MAX as usize) as i32)
 }
 
 // --- The five queries we benchmark ----------------------------------------
@@ -222,7 +220,8 @@ fn duckdb_conn(n: usize) -> duckdb::Connection {
 /// two loaders produce the same rows.
 fn duckdb_conn_sql(n: usize) -> duckdb::Connection {
     let conn = duckdb::Connection::open_in_memory().expect("duckdb open");
-    conn.execute_batch(&duckdb_generate_sql("x", n)).expect("generate x");
+    conn.execute_batch(&duckdb_generate_sql("x", n))
+        .expect("generate x");
     conn
 }
 
@@ -256,7 +255,10 @@ fn verify_duckdb_sql_generator() {
             |r| r.get(0),
         )
         .expect("diff");
-    assert_eq!(diff, 0, "DuckDB SQL generator diverges from the Rust generator");
+    assert_eq!(
+        diff, 0,
+        "DuckDB SQL generator diverges from the Rust generator"
+    );
     eprintln!("[h2o-bench] DuckDB SQL generator matches the Rust generator");
 }
 
@@ -639,7 +641,10 @@ fn bench_bolt_group(c: &mut Criterion) {
     engine
         .replace_table("x", arrow_batch(rows))
         .expect("replace bench");
-    eprintln!("[h2o-bench] craton-bolt load + upload took {:?}", t0.elapsed());
+    eprintln!(
+        "[h2o-bench] craton-bolt load + upload took {:?}",
+        t0.elapsed()
+    );
     let mut g = c.benchmark_group("craton-bolt");
     g.throughput(Throughput::Elements(rows as u64));
     g.measurement_time(Duration::from_secs(knobs::measurement_secs()));

@@ -256,16 +256,6 @@ impl<T: Pod> GpuBuffer<T> {
         })
     }
 
-    /// Allocate `len` uninitialized elements on the device without zeroing.
-    ///
-    /// # Safety
-    /// The caller must ensure that all elements are written before being read.
-    pub unsafe fn uninit(len: usize) -> BoltResult<Self> {
-        let mut buf = Self::with_capacity(len)?;
-        buf.len = len;
-        Ok(buf)
-    }
-
     /// Allocate `len` elements and zero them via `cuMemsetD8`.
     pub fn zeros(len: usize) -> BoltResult<Self> {
         let mut buf = Self::with_capacity(len)?;

@@ -92,8 +92,14 @@ fn amd_gpu() -> Option<Vec<Option<String>>> {
         capture("rocm-smi", &["--showmeminfo", "vram"]),
         "Total Memory (B)",
     );
-    let driver = first_line_value(capture("rocm-smi", &["--showdriverversion"]), "Driver version");
-    let power = first_line_value(capture("rocm-smi", &["--showmaxpower"]), "Max Graphics Package Power");
+    let driver = first_line_value(
+        capture("rocm-smi", &["--showdriverversion"]),
+        "Driver version",
+    );
+    let power = first_line_value(
+        capture("rocm-smi", &["--showmaxpower"]),
+        "Max Graphics Package Power",
+    );
     if model.is_none() && arch.is_none() {
         return None;
     }

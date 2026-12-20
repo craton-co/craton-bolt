@@ -94,9 +94,10 @@ PROBE_TOP:
 	add.s64 %rd{30}, %rd{1}, %rd{29};
 	atom.shared.cas.b32 %r{10}, [%rd{26}], 0, 1;
 	setp.eq.s32 %p{3}, %r{10}, 0;
-	@%p{3} st.shared.u64 [%rd{28}], %rd{21};
+	@%p{3} st.volatile.shared.u64 [%rd{28}], %rd{21};
 	membar.cta;
-	@%p{3} st.shared.u32 [%rd{26}], 2;
+	@%p{3} st.volatile.shared.u32 [%rd{26}], 2;
+	membar.cta;
 	@%p{3} bra CLAIM;
 PUBLISH_WAIT:
 	ld.volatile.shared.u32 %r{11}, [%rd{26}];

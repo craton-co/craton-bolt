@@ -93,14 +93,6 @@ pub const CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: CUresult = 712;
 /// mmap/sub-sliced ranges).
 pub const CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
 
-/// `CU_DEVICE_ATTRIBUTE_INTEGRATED` (18): 1 if device is an integrated (shared-DRAM) GPU.
-pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: CUdevice_attribute = 18;
-/// `CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY` (19): 1 if device can map host memory.
-pub const CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY: CUdevice_attribute = 19;
-/// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR` (75).
-pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: CUdevice_attribute = 75;
-/// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR` (76).
-pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: CUdevice_attribute = 76;
 /// `CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS` (88): 1 if device can coherently access pageable memory.
 pub const CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS: CUdevice_attribute = 88;
 /// `CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES` (100): 1 if ATS / HMM shares host page tables.

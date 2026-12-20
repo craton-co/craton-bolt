@@ -59,9 +59,10 @@ pub fn sample_size() -> usize {
 /// `BOLT_BENCH_ENGINES` is a comma list; unset means all of them.
 pub fn engine_on(name: &str) -> bool {
     match std::env::var("BOLT_BENCH_ENGINES") {
-        Ok(v) if !v.trim().is_empty() => v
-            .split(',')
-            .any(|e| e.trim().eq_ignore_ascii_case(name) || (name == "bolt" && e.trim().eq_ignore_ascii_case("craton-bolt"))),
+        Ok(v) if !v.trim().is_empty() => v.split(',').any(|e| {
+            e.trim().eq_ignore_ascii_case(name)
+                || (name == "bolt" && e.trim().eq_ignore_ascii_case("craton-bolt"))
+        }),
         _ => true,
     }
 }

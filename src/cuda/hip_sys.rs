@@ -40,8 +40,8 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::sync::OnceLock;
 
 use super::cuda_sys::{
-    CUcontext, CUdevice, CUdevice_attribute, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec,
-    CUmodule, CUresult, CUstream, CUDA_SUCCESS,
+    CUcontext, CUdevice, CUdevice_attribute, CUdeviceptr, CUevent, CUfunction, CUgraph,
+    CUgraphExec, CUmodule, CUresult, CUstream, CUDA_SUCCESS,
 };
 use crate::error::{BoltError, BoltResult};
 use crate::jit::ptx_hip::{self, Dialect};
@@ -166,7 +166,14 @@ const OPTIONAL: &[&str] = &[
 
 struct Rtc {
     _lib: libloading::Library,
-    create: unsafe extern "C" fn(*mut Prog, *const c_char, *const c_char, c_int, *const *const c_char, *const *const c_char) -> Hrtc,
+    create: unsafe extern "C" fn(
+        *mut Prog,
+        *const c_char,
+        *const c_char,
+        c_int,
+        *const *const c_char,
+        *const *const c_char,
+    ) -> Hrtc,
     compile: unsafe extern "C" fn(Prog, c_int, *const *const c_char) -> Hrtc,
     log_size: unsafe extern "C" fn(Prog, *mut usize) -> Hrtc,
     log: unsafe extern "C" fn(Prog, *mut c_char) -> Hrtc,
@@ -225,7 +232,11 @@ fn lib_candidates(env: &str, stems: &[&str]) -> Vec<std::path::PathBuf> {
             }
         }
         #[cfg(not(windows))]
-        let names = [format!("lib{stem}.so"), format!("lib{stem}.so.7"), format!("lib{stem}.so.6")];
+        let names = [
+            format!("lib{stem}.so"),
+            format!("lib{stem}.so.7"),
+            format!("lib{stem}.so.6"),
+        ];
         for n in &names {
             v.push(n.into());
             for r in &roots {
@@ -280,13 +291,15 @@ fn api() -> Result<&'static Api, CUresult> {
 fn rtc() -> BoltResult<&'static Rtc> {
     static RTC: OnceLock<Result<Rtc, String>> = OnceLock::new();
     RTC.get_or_init(|| {
-        let lib = open_first(&lib_candidates(HIPRTC_LIB_ENV, &["hiprtc"]))
-            .map_err(|e| format!("hiprtc not found — install ROCm or set {HIPRTC_LIB_ENV}. Tried: {e}"))?;
+        let lib = open_first(&lib_candidates(HIPRTC_LIB_ENV, &["hiprtc"])).map_err(|e| {
+            format!("hiprtc not found — install ROCm or set {HIPRTC_LIB_ENV}. Tried: {e}")
+        })?;
         // SAFETY: symbols bound with their documented `hiprtc.h` signatures.
         unsafe {
             macro_rules! sym {
                 ($n:literal) => {
-                    *lib.get($n).map_err(|e| format!("hiprtc symbol missing: {e}"))?
+                    *lib.get($n)
+                        .map_err(|e| format!("hiprtc symbol missing: {e}"))?
                 };
             }
             Ok(Rtc {
@@ -332,26 +345,26 @@ fn ctx_handle(dev: c_int) -> CUcontext {
 /// numbering). Unknown attributes are refused rather than guessed.
 fn map_attribute(cu: CUdevice_attribute) -> Option<c_int> {
     Some(match cu {
-        1 => 56,   // MAX_THREADS_PER_BLOCK
-        2 => 26,   // MAX_BLOCK_DIM_X
-        5 => 29,   // MAX_GRID_DIM_X
-        8 => 74,   // MAX_SHARED_MEMORY_PER_BLOCK
-        9 => 83,   // TOTAL_CONSTANT_MEMORY
-        10 => 87,  // WARP_SIZE
-        12 => 71,  // MAX_REGISTERS_PER_BLOCK
-        13 => 5,   // CLOCK_RATE
-        16 => 63,  // MULTIPROCESSOR_COUNT
-        18 => 16,  // INTEGRATED
-        19 => 3,   // CAN_MAP_HOST_MEMORY
-        36 => 60,  // MEMORY_CLOCK_RATE
-        38 => 19,  // L2_CACHE_SIZE
-        39 => 57,  // MAX_THREADS_PER_MULTIPROCESSOR
-        41 => 85,  // UNIFIED_ADDRESSING
-        75 => 23,  // COMPUTE_CAPABILITY_MAJOR
-        76 => 61,  // COMPUTE_CAPABILITY_MINOR
+        1 => 56,     // MAX_THREADS_PER_BLOCK
+        2 => 26,     // MAX_BLOCK_DIM_X
+        5 => 29,     // MAX_GRID_DIM_X
+        8 => 74,     // MAX_SHARED_MEMORY_PER_BLOCK
+        9 => 83,     // TOTAL_CONSTANT_MEMORY
+        10 => 87,    // WARP_SIZE
+        12 => 71,    // MAX_REGISTERS_PER_BLOCK
+        13 => 5,     // CLOCK_RATE
+        16 => 63,    // MULTIPROCESSOR_COUNT
+        18 => 16,    // INTEGRATED
+        19 => 3,     // CAN_MAP_HOST_MEMORY
+        36 => 60,    // MEMORY_CLOCK_RATE
+        38 => 19,    // L2_CACHE_SIZE
+        39 => 57,    // MAX_THREADS_PER_MULTIPROCESSOR
+        41 => 85,    // UNIFIED_ADDRESSING
+        75 => 23,    // COMPUTE_CAPABILITY_MAJOR
+        76 => 61,    // COMPUTE_CAPABILITY_MINOR
         81 => 10002, // MAX_SHARED_MEMORY_PER_MULTIPROCESSOR (AMD-specific range)
-        87 => 4,   // CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM
-        97 => 75,  // MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
+        87 => 4,     // CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM
+        97 => 75,    // MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
         _ => return None,
     })
 }
@@ -382,13 +395,17 @@ mod pool {
     static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 
     fn pool() -> std::sync::MutexGuard<'static, Pool> {
-        POOL.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+        POOL.get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn cap() -> usize {
         static CAP: OnceLock<usize> = OnceLock::new();
         *CAP.get_or_init(|| {
-            let mb = std::env::var("BOLT_HIP_POOL_MB").ok().and_then(|v| v.parse::<usize>().ok());
+            let mb = std::env::var("BOLT_HIP_POOL_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok());
             mb.unwrap_or(24 * 1024) << 20
         })
     }
@@ -428,7 +445,9 @@ mod pool {
             return false;
         }
         let mut g = pool();
-        let Some((dev, c)) = g.live.remove(&ptr) else { return false };
+        let Some((dev, c)) = g.live.remove(&ptr) else {
+            return false;
+        };
         if g.cached + c > cap() {
             // over the cap: drop it for real, but remember nothing
             return false;
@@ -465,7 +484,11 @@ pub mod shims {
     pub unsafe fn cuDeviceGetName(name: *mut c_char, len: c_int, dev: CUdevice) -> CUresult {
         call!(device_get_name(name, len, dev))
     }
-    pub unsafe fn cuDeviceGetAttribute(pi: *mut c_int, attrib: CUdevice_attribute, dev: CUdevice) -> CUresult {
+    pub unsafe fn cuDeviceGetAttribute(
+        pi: *mut c_int,
+        attrib: CUdevice_attribute,
+        dev: CUdevice,
+    ) -> CUresult {
         match map_attribute(attrib) {
             Some(h) => call!(device_get_attribute(pi, h, dev)),
             None => CUDA_ERROR_INVALID_VALUE,
@@ -525,7 +548,11 @@ pub mod shims {
             None => {
                 let mut d: c_int = 0;
                 let rc = call!(get_device(&mut d));
-                *pctx = if rc == CUDA_SUCCESS { ctx_handle(d) } else { std::ptr::null_mut() };
+                *pctx = if rc == CUDA_SUCCESS {
+                    ctx_handle(d)
+                } else {
+                    std::ptr::null_mut()
+                };
                 CUDA_SUCCESS
             }
         }
@@ -550,7 +577,11 @@ pub mod shims {
             return CUDA_SUCCESS;
         }
         // Large buffers are allocated at their size class so a later, slightly different size can reuse them.
-        let n = if pool::should_cache(bytesize) { pool::class_of(bytesize) } else { bytesize };
+        let n = if pool::should_cache(bytesize) {
+            pool::class_of(bytesize)
+        } else {
+            bytesize
+        };
         let mut p: *mut c_void = std::ptr::null_mut();
         let mut rc = call!(malloc(&mut p, n));
         if rc != CUDA_SUCCESS {
@@ -626,16 +657,41 @@ pub mod shims {
     pub unsafe fn cuMemcpyDtoD_v2(dst: CUdeviceptr, src: CUdeviceptr, bytes: usize) -> CUresult {
         call!(memcpy_dtod(dst as *mut c_void, src as *mut c_void, bytes))
     }
-    pub unsafe fn cuMemcpyHtoDAsync_v2(dst: CUdeviceptr, src: *const c_void, bytecount: usize, stream: CUstream) -> CUresult {
-        call!(memcpy_htod_async(dst as *mut c_void, src as *mut c_void, bytecount, stream))
+    pub unsafe fn cuMemcpyHtoDAsync_v2(
+        dst: CUdeviceptr,
+        src: *const c_void,
+        bytecount: usize,
+        stream: CUstream,
+    ) -> CUresult {
+        call!(memcpy_htod_async(
+            dst as *mut c_void,
+            src as *mut c_void,
+            bytecount,
+            stream
+        ))
     }
-    pub unsafe fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: CUdeviceptr, bytecount: usize, stream: CUstream) -> CUresult {
-        call!(memcpy_dtoh_async(dst, src as *mut c_void, bytecount, stream))
+    pub unsafe fn cuMemcpyDtoHAsync_v2(
+        dst: *mut c_void,
+        src: CUdeviceptr,
+        bytecount: usize,
+        stream: CUstream,
+    ) -> CUresult {
+        call!(memcpy_dtoh_async(
+            dst,
+            src as *mut c_void,
+            bytecount,
+            stream
+        ))
     }
     pub unsafe fn cuMemsetD8_v2(dst: CUdeviceptr, value: u8, count: usize) -> CUresult {
         call!(memset_d8(dst as *mut c_void, value, count))
     }
-    pub unsafe fn cuMemsetD8Async(dst: CUdeviceptr, value: u8, count: usize, stream: CUstream) -> CUresult {
+    pub unsafe fn cuMemsetD8Async(
+        dst: CUdeviceptr,
+        value: u8,
+        count: usize,
+        stream: CUstream,
+    ) -> CUresult {
         call!(memset_d8_async(dst as *mut c_void, value, count, stream))
     }
     pub unsafe fn cuGetErrorName(error: CUresult, str: *mut *const c_char) -> CUresult {
@@ -685,7 +741,11 @@ pub mod shims {
     pub unsafe fn cuModuleUnload(module: CUmodule) -> CUresult {
         call!(module_unload(module))
     }
-    pub unsafe fn cuModuleGetFunction(func: *mut CUfunction, module: CUmodule, name: *const c_char) -> CUresult {
+    pub unsafe fn cuModuleGetFunction(
+        func: *mut CUfunction,
+        module: CUmodule,
+        name: *const c_char,
+    ) -> CUresult {
         call!(module_get_function(func, module, name))
     }
     pub unsafe fn cuStreamCreate(stream: *mut CUstream, flags: c_uint) -> CUresult {
@@ -769,7 +829,13 @@ pub mod shims {
         log_buffer: *mut c_char,
         buffer_size: usize,
     ) -> CUresult {
-        call!(graph_instantiate(graph_exec_out, graph, error_node, log_buffer, buffer_size))
+        call!(graph_instantiate(
+            graph_exec_out,
+            graph,
+            error_node,
+            log_buffer,
+            buffer_size
+        ))
     }
     pub unsafe fn cuGraphLaunch(graph_exec: CUgraphExec, stream: CUstream) -> CUresult {
         call!(graph_launch(graph_exec, stream))
@@ -783,7 +849,9 @@ pub mod shims {
 }
 
 unsafe fn error_text(error: CUresult, name: bool) -> *const c_char {
-    static OWNED: OnceLock<parking_lot::Mutex<std::collections::HashMap<(CUresult, bool), CString>>> = OnceLock::new();
+    static OWNED: OnceLock<
+        parking_lot::Mutex<std::collections::HashMap<(CUresult, bool), CString>>,
+    > = OnceLock::new();
     let owned = |s: String| -> *const c_char {
         let mut m = OWNED.get_or_init(Default::default).lock();
         m.entry((error, name))
@@ -795,7 +863,12 @@ unsafe fn error_text(error: CUresult, name: bool) -> *const c_char {
             if name {
                 owned("HIP_ERROR_LIBRARY_MISSING".into())
             } else {
-                owned(LOAD_ERROR.get().cloned().unwrap_or_else(|| "HIP runtime unavailable".into()))
+                owned(
+                    LOAD_ERROR
+                        .get()
+                        .cloned()
+                        .unwrap_or_else(|| "HIP runtime unavailable".into()),
+                )
             }
         }
         HIP_ERROR_SYMBOL_MISSING => owned(if name {
@@ -809,7 +882,13 @@ unsafe fn error_text(error: CUresult, name: bool) -> *const c_char {
             "PTX -> HIP translation or hiprtc compilation failed".into()
         }),
         _ => {
-            let f = api().ok().and_then(|a| if name { a.get_error_name } else { a.get_error_string });
+            let f = api().ok().and_then(|a| {
+                if name {
+                    a.get_error_name
+                } else {
+                    a.get_error_string
+                }
+            });
             match f {
                 Some(f) => {
                     let p = f(error);
@@ -849,10 +928,15 @@ fn scan_gfx(buf: &[u8]) -> Option<String> {
     // the only NUL-terminated string in it that starts "gfx<digit>".
     let mut i = 0;
     while i + 4 < buf.len() {
-        if &buf[i..i + 3] == b"gfx" && buf[i + 3].is_ascii_alphanumeric() && (i == 0 || buf[i - 1] == 0) {
+        if &buf[i..i + 3] == b"gfx"
+            && buf[i + 3].is_ascii_alphanumeric()
+            && (i == 0 || buf[i - 1] == 0)
+        {
             let end = buf[i..].iter().position(|&b| b == 0).map(|e| i + e)?;
             let s = std::str::from_utf8(&buf[i..end]).ok()?;
-            if s.chars().all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '+' || c == '-') {
+            if s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '+' || c == '-')
+            {
                 return Some(s.to_string());
             }
         }
@@ -948,14 +1032,18 @@ pub fn runtime_version() -> i32 {
 
 /// Device info for the calling thread's current device (cached per ordinal).
 pub fn device_info() -> BoltResult<HipDeviceInfo> {
-    static CACHE: OnceLock<parking_lot::Mutex<std::collections::HashMap<i32, HipDeviceInfo>>> = OnceLock::new();
+    static CACHE: OnceLock<parking_lot::Mutex<std::collections::HashMap<i32, HipDeviceInfo>>> =
+        OnceLock::new();
     let mut d: c_int = 0;
     // SAFETY: integer out-parameter.
     let rc = unsafe { call!(get_device(&mut d)) };
     if rc != CUDA_SUCCESS {
         return Err(BoltError::CudaWithCode {
             code: rc,
-            message: LOAD_ERROR.get().cloned().unwrap_or_else(|| "hipGetDevice failed".into()),
+            message: LOAD_ERROR
+                .get()
+                .cloned()
+                .unwrap_or_else(|| "hipGetDevice failed".into()),
         });
     }
     let cache = CACHE.get_or_init(Default::default);
@@ -1008,7 +1096,9 @@ fn cache_dir() -> Option<std::path::PathBuf> {
         let base = std::env::var_os("XDG_CACHE_HOME")
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache"))
+            })
             .or_else(|| std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from))?;
         Some(base.join("craton-bolt").join("hip"))
     })
@@ -1047,14 +1137,26 @@ fn hiprtc_compile(src: &str, name: &str, opts: &[String]) -> BoltResult<Vec<u8>>
     let r = rtc()?;
     let csrc = CString::new(src).map_err(|e| BoltError::Cuda(e.to_string()))?;
     let cname = CString::new(format!("{name}.hip")).unwrap_or_default();
-    let copts: Vec<CString> = opts.iter().map(|s| CString::new(s.as_str()).unwrap_or_default()).collect();
+    let copts: Vec<CString> = opts
+        .iter()
+        .map(|s| CString::new(s.as_str()).unwrap_or_default())
+        .collect();
     let ptrs: Vec<*const c_char> = copts.iter().map(|c| c.as_ptr()).collect();
     let mut prog: Prog = std::ptr::null_mut();
     // SAFETY: hiprtc C API per `hiprtc.h`; buffers sized from *Size queries.
     unsafe {
-        let rc = (r.create)(&mut prog, csrc.as_ptr(), cname.as_ptr(), 0, std::ptr::null(), std::ptr::null());
+        let rc = (r.create)(
+            &mut prog,
+            csrc.as_ptr(),
+            cname.as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
         if rc != 0 {
-            return Err(BoltError::Cuda(format!("hiprtcCreateProgram failed ({rc})")));
+            return Err(BoltError::Cuda(format!(
+                "hiprtcCreateProgram failed ({rc})"
+            )));
         }
         let rc = (r.compile)(prog, ptrs.len() as c_int, ptrs.as_ptr());
         let mut n = 0usize;
@@ -1062,7 +1164,10 @@ fn hiprtc_compile(src: &str, name: &str, opts: &[String]) -> BoltResult<Vec<u8>>
         let log = if n > 1 {
             let mut buf = vec![0u8; n];
             (r.log)(prog, buf.as_mut_ptr() as *mut c_char);
-            String::from_utf8_lossy(&buf).trim_end_matches('\0').trim().to_string()
+            String::from_utf8_lossy(&buf)
+                .trim_end_matches('\0')
+                .trim()
+                .to_string()
         } else {
             String::new()
         };
@@ -1070,7 +1175,9 @@ fn hiprtc_compile(src: &str, name: &str, opts: &[String]) -> BoltResult<Vec<u8>>
             (r.destroy)(&mut prog);
             return Err(BoltError::CudaWithCode {
                 code: HIP_ERROR_KERNEL_BUILD,
-                message: format!("hiprtc failed to compile translated kernel {name} (hiprtc {rc}): {log}"),
+                message: format!(
+                    "hiprtc failed to compile translated kernel {name} (hiprtc {rc}): {log}"
+                ),
             });
         }
         let mut sz = 0usize;
@@ -1079,7 +1186,9 @@ fn hiprtc_compile(src: &str, name: &str, opts: &[String]) -> BoltResult<Vec<u8>>
         (r.code)(prog, code.as_mut_ptr() as *mut c_char);
         (r.destroy)(&mut prog);
         if code.is_empty() {
-            return Err(BoltError::Cuda(format!("hiprtc produced an empty code object for {name}")));
+            return Err(BoltError::Cuda(format!(
+                "hiprtc produced an empty code object for {name}"
+            )));
         }
         Ok(code)
     }
@@ -1098,7 +1207,11 @@ pub fn build_code_object(
         code: HIP_ERROR_KERNEL_BUILD,
         message: format!("PTX -> HIP translation failed: {e}"),
     })?;
-    let name = rendered.kernels.first().cloned().unwrap_or_else(|| "kernel".into());
+    let name = rendered
+        .kernels
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "kernel".into());
     crate::jit::kernel_dialect::dump_translated(&name, &rendered.source);
     let opts = hiprtc_options(arch);
     let mut rtc_ver = String::new();
@@ -1118,7 +1231,11 @@ pub fn build_code_object(
         runtime_version.to_string().as_bytes(),
     ]);
     let path = cache_dir().map(|d| d.join(format!("{name}-{key:032x}.co")));
-    if let Some(c) = path.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|c| !c.is_empty()) {
+    if let Some(c) = path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .filter(|c| !c.is_empty())
+    {
         return Ok((name, c, path));
     }
     let t0 = std::time::Instant::now();
@@ -1144,7 +1261,12 @@ pub fn load_module_from_ptx(ptx: &str) -> BoltResult<CUmodule> {
     let (name, code, path) = build_code_object(ptx, &info.arch, info.runtime_version)?;
     let mut module: *mut c_void = std::ptr::null_mut();
     // SAFETY: `code` is a complete code object produced by hiprtc.
-    let rc = unsafe { call!(module_load_data(&mut module, code.as_ptr() as *const c_void)) };
+    let rc = unsafe {
+        call!(module_load_data(
+            &mut module,
+            code.as_ptr() as *const c_void
+        ))
+    };
     if rc != CUDA_SUCCESS {
         if let Some(p) = &path {
             let _ = std::fs::remove_file(p);
@@ -1170,7 +1292,9 @@ mod tests {
         let Ok(archs) = std::env::var("BOLT_HIPRTC_TEST_ARCHS") else {
             return;
         };
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("ptx_corpus");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("ptx_corpus");
         let mut files: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -1223,9 +1347,16 @@ mod tests {
         // lock), so parallelism comes from processes: `BOLT_HIP_PREWARM_SHARD=i/n`
         // keeps every n-th file starting at i, and the caller runs n of them.
         if let Ok(shard) = std::env::var("BOLT_HIP_PREWARM_SHARD") {
-            let (i, n) = shard.split_once('/').expect("BOLT_HIP_PREWARM_SHARD is i/n");
+            let (i, n) = shard
+                .split_once('/')
+                .expect("BOLT_HIP_PREWARM_SHARD is i/n");
             let (i, n): (usize, usize) = (i.parse().unwrap(), n.parse().unwrap());
-            files = files.into_iter().enumerate().filter(|(k, _)| k % n == i).map(|(_, f)| f).collect();
+            files = files
+                .into_iter()
+                .enumerate()
+                .filter(|(k, _)| k % n == i)
+                .map(|(_, f)| f)
+                .collect();
         }
         let threads = 2;
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1249,7 +1380,12 @@ mod tests {
             t0.elapsed()
         );
         let failed = failed.into_inner();
-        assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n\n"));
+        assert!(
+            failed.is_empty(),
+            "{} failed:\n{}",
+            failed.len(),
+            failed.join("\n\n")
+        );
     }
 
     #[test]
@@ -1259,7 +1395,10 @@ mod tests {
             assert!(c >= n && c as f64 <= n as f64 * 1.26, "{n} -> {c}");
         }
         // sizes within one class share it
-        assert_eq!(pool::class_of(900 << 20), pool::class_of((900 << 20) + 4096));
+        assert_eq!(
+            pool::class_of(900 << 20),
+            pool::class_of((900 << 20) + 4096)
+        );
     }
 
     #[test]
@@ -1291,9 +1430,9 @@ mod tests {
         assert_eq!(map_attribute(10), Some(87));
         assert_eq!(map_attribute(16), Some(63));
         assert_eq!(map_attribute(18), Some(16)); // INTEGRATED
-        assert_eq!(map_attribute(19), Some(3));  // CAN_MAP_HOST_MEMORY
+        assert_eq!(map_attribute(19), Some(3)); // CAN_MAP_HOST_MEMORY
         assert_eq!(map_attribute(41), Some(85)); // UNIFIED_ADDRESSING
-        assert_eq!(map_attribute(87), Some(4));  // CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM
+        assert_eq!(map_attribute(87), Some(4)); // CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM
         assert_eq!(map_attribute(12345), None);
     }
 
@@ -1345,10 +1484,25 @@ mod tests {
         let src = include_str!("hip_sys.rs");
         let launch = src.split("pub unsafe fn cuLaunchKernel(").nth(1).unwrap();
         let call = launch.split("call!(module_launch_kernel(").nth(1).unwrap();
-        let args: Vec<&str> = call.split(')').next().unwrap().split(',').map(str::trim).collect();
+        let args: Vec<&str> = call
+            .split(')')
+            .next()
+            .unwrap()
+            .split(',')
+            .map(str::trim)
+            .collect();
         assert_eq!(
             &args[..8],
-            &["f", "grid_dim_x", "grid_dim_y", "grid_dim_z", "block_dim_x", "block_dim_y", "block_dim_z", "shared_mem_bytes"]
+            &[
+                "f",
+                "grid_dim_x",
+                "grid_dim_y",
+                "grid_dim_z",
+                "block_dim_x",
+                "block_dim_y",
+                "block_dim_z",
+                "shared_mem_bytes"
+            ]
         );
     }
 }

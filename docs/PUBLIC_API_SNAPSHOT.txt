@@ -86,11 +86,25 @@ pub const craton_bolt::cuda::cuda_sys::CUDA_ERROR_NOT_SUPPORTED: craton_bolt::cu
 pub const craton_bolt::cuda::cuda_sys::CUDA_ERROR_STUB: craton_bolt::cuda::cuda_sys::CUresult
 pub const craton_bolt::cuda::cuda_sys::CUDA_SUCCESS: craton_bolt::cuda::cuda_sys::CUresult
 pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_CLOCK_RATE: craton_bolt::cuda::cuda_sys::CUdevice_attribute
 pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: craton_bolt::cuda::cuda_sys::CUdevice_attribute
 pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: craton_bolt::cuda::cuda_sys::CUdevice_attribute
 pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_INTEGRATED: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: craton_bolt::cuda::cuda_sys::CUdevice_attribute
 pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS: craton_bolt::cuda::cuda_sys::CUdevice_attribute
 pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_SHARED_MEMORY_PER_BLOCK: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING: craton_bolt::cuda::cuda_sys::CUdevice_attribute
+pub const craton_bolt::cuda::cuda_sys::CU_DEVICE_ATTRIBUTE_WARP_SIZE: craton_bolt::cuda::cuda_sys::CUdevice_attribute
 pub const craton_bolt::cuda::cuda_sys::CU_EVENT_DISABLE_TIMING: core::ffi::primitives::c_uint
 pub const craton_bolt::cuda::cuda_sys::CU_MEMHOSTALLOC_DEVICEMAP: core::ffi::primitives::c_uint
 pub const craton_bolt::cuda::cuda_sys::CU_MEMHOSTALLOC_PORTABLE: core::ffi::primitives::c_uint
@@ -1572,6 +1586,7 @@ pub const craton_bolt::jit::jit_compiler::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: cr
 pub const craton_bolt::jit::jit_compiler::CU_JIT_INFO_LOG_BUFFER: craton_bolt::jit::jit_compiler::CUjit_option
 pub const craton_bolt::jit::jit_compiler::CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES: craton_bolt::jit::jit_compiler::CUjit_option
 pub const craton_bolt::jit::jit_compiler::PTX_CACHE_CAP_ENV: &str
+pub const craton_bolt::jit::jit_compiler::PTX_DUMP_DIR_ENV: &str
 pub fn craton_bolt::jit::jit_compiler::compile_and_load(&str) -> craton_bolt::BoltResult<craton_bolt::jit::jit_compiler::CudaModule>
 pub fn craton_bolt::jit::jit_compiler::parse_cap(core::option::Option<&str>, usize) -> usize
 pub fn craton_bolt::jit::jit_compiler::ptx_cache_stats() -> (usize, usize, usize)
