@@ -4,6 +4,8 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-20
+
 ### Added
 - **AMD GPU backend (experimental, `--features hip`).** Every PTX kernel Bolt
   generates is translated to HIP C++ (`jit::ptx_hip`: PTX parsed into a small

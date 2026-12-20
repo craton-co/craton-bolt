@@ -60,16 +60,6 @@ impl<T: Pod> GpuVec<T> {
         })
     }
 
-    /// Allocate `len` uninitialized elements on the device without zeroing.
-    ///
-    /// # Safety
-    /// The caller must ensure that all elements are written before being read.
-    pub unsafe fn uninit(len: usize) -> BoltResult<Self> {
-        Ok(Self {
-            buffer: GpuBuffer::<T>::uninit(len)?,
-        })
-    }
-
     /// Allocate room for `cap` elements with logical length zero.
     pub fn with_capacity(cap: usize) -> BoltResult<Self> {
         Ok(Self {

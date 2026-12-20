@@ -681,10 +681,7 @@ fn golden_partition_reduce_fences_set_key_race() {
     let cas = ptx
         .find("atom.shared.cas.b32")
         .expect("missing slot-claim CAS");
-    let window_end = cas
-        + ptx[cas..]
-            .find("bra CLAIM;")
-            .expect("missing claim branch");
+    let window_end = cas + ptx[cas..].find("bra CLAIM;").expect("missing claim branch");
     let window = &ptx[cas..window_end];
     let key_store = window
         .find("st.volatile.shared.u32")
@@ -704,7 +701,10 @@ fn golden_partition_reduce_fences_set_key_race() {
         ptx[claim_label..].contains("atom.shared.add.f64"),
         "CLAIM must accumulate with the f64 val atomic:\n{ptx}"
     );
-    assert!(window_end < claim_label, "the publish must precede CLAIM:\n{ptx}");
+    assert!(
+        window_end < claim_label,
+        "the publish must precede CLAIM:\n{ptx}"
+    );
 
     // (2) LOSER acquire: the PUBLISH_WAIT spin re-reads the set flag via
     //     ld.volatile.shared.u32 until it observes the published value 2 — this

@@ -48,7 +48,9 @@ compile_error!(
      `--no-default-features --features hip,storage`, not alongside `cudarc`"
 );
 #[cfg(all(feature = "hip", feature = "nvrtc-oracle"))]
-compile_error!("`nvrtc-oracle` checks the HIP translator on NVIDIA builds; it cannot be combined with `hip`");
+compile_error!(
+    "`nvrtc-oracle` checks the HIP translator on NVIDIA builds; it cannot be combined with `hip`"
+);
 
 pub mod cuda;
 pub mod exec;

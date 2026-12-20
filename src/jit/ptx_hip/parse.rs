@@ -71,7 +71,8 @@ fn lex(src: &str) -> Result<Vec<T>, String> {
             i += 1;
             continue;
         }
-        let is_word_start = |c: u8| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$' | b'.' | b'%');
+        let is_word_start =
+            |c: u8| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$' | b'.' | b'%');
         let is_word_cont = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'.');
         if is_word_start(c) {
             let start = i;
@@ -542,7 +543,10 @@ pub fn parse_module(src: &str) -> Result<Module, String> {
             if let Stmt::Inst(i) = s {
                 if let Some((g, _)) = &i.guard {
                     if !declared.contains(g.as_str()) {
-                        return Err(format!("line {}: guard {g} is not a declared register", i.line));
+                        return Err(format!(
+                            "line {}: guard {g} is not a declared register",
+                            i.line
+                        ));
                     }
                 }
             }

@@ -103,9 +103,10 @@ PROBE_TOP:
 	mul.wide.u32 %rd{28}, %r{8}, 8;
 	atom.shared.cas.b32 %r{10}, [%rd{26}], 0, 1;
 	setp.eq.s32 %p{3}, %r{10}, 0;
-	@%p{3} st.shared.u32 [%rd{27}], %r{7};
+	@%p{3} st.volatile.shared.u32 [%rd{27}], %r{7};
 	membar.cta;
-	@%p{3} st.shared.u32 [%rd{26}], 2;
+	@%p{3} st.volatile.shared.u32 [%rd{26}], 2;
+	membar.cta;
 	@%p{3} bra CLAIM;
 PUBLISH_WAIT:
 	ld.volatile.shared.u32 %r{11}, [%rd{26}];

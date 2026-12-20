@@ -191,7 +191,10 @@ pub enum Operand {
     Imm(Imm),
     /// A label, shared variable or parameter name.
     Sym(String),
-    Addr { base: AddrBase, offset: i64 },
+    Addr {
+        base: AddrBase,
+        offset: i64,
+    },
     /// `{%r1, %r2}` vector / pack operand.
     Vec(Vec<Operand>),
     /// `%r1|%p1` dual destination (`shfl`, `setp`).

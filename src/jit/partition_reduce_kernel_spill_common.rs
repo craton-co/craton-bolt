@@ -675,14 +675,20 @@ mod tests {
             multi::compile_partition_reduce_kernel_multi(3).unwrap(),
         ];
         for ptx in kernels {
-            let cas = ptx.find("atom.shared.cas.b32 %r34").expect("slot claim CAS");
+            let cas = ptx
+                .find("atom.shared.cas.b32 %r34")
+                .expect("slot claim CAS");
             let bra = cas + ptx[cas..].find("@%p3 bra CLAIM;").expect("claim branch");
             let between = &ptx[cas..bra];
             assert!(
-                between.contains("@%p3 st.volatile.shared.u32 [%rd3") || between.contains("@%p3 st.volatile.shared.u32 [%rd9"),
+                between.contains("@%p3 st.volatile.shared.u32 [%rd3")
+                    || between.contains("@%p3 st.volatile.shared.u32 [%rd9"),
                 "set:=2 must be published before the branch:\n{ptx}"
             );
-            assert!(between.contains("membar.cta"), "fence before the branch:\n{ptx}");
+            assert!(
+                between.contains("membar.cta"),
+                "fence before the branch:\n{ptx}"
+            );
             let claim = ptx.find("CLAIM:").expect("CLAIM label");
             let after = &ptx[claim..];
             let block_end = after.find("bra LOOP_NEXT;").unwrap_or(after.len());

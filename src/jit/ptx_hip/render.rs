@@ -353,9 +353,7 @@ impl<'a> Ctx<'a> {
             AddrBase::Sym(s) => {
                 if let Some(o) = self.shared_off.get(s) {
                     if !shared {
-                        return Err(format!(
-                            "shared variable {s} used as a non-shared address"
-                        ));
+                        return Err(format!("shared variable {s} used as a non-shared address"));
                     }
                     format!("{o}ull")
                 } else {
@@ -372,7 +370,14 @@ impl<'a> Ctx<'a> {
     }
 
     /// Pointer expression `(CT*)` for a memory access in `space`.
-    fn ptr(&self, op: &Operand, space: &str, ct: &str, vol: bool, extra: i64) -> Result<String, String> {
+    fn ptr(
+        &self,
+        op: &Operand,
+        space: &str,
+        ct: &str,
+        vol: bool,
+        extra: i64,
+    ) -> Result<String, String> {
         let q = if vol { "volatile " } else { "" };
         match space {
             "shared" => {
@@ -421,10 +426,14 @@ impl<'a> Ctx<'a> {
     }
 
     fn last_ty(&self, i: &Inst) -> Result<Ty, String> {
-        i.types()
-            .last()
-            .copied()
-            .ok_or_else(|| format!("kernel {} line {}: `{}` has no type", self.kernel.name, i.line, i.text()))
+        i.types().last().copied().ok_or_else(|| {
+            format!(
+                "kernel {} line {}: `{}` has no type",
+                self.kernel.name,
+                i.line,
+                i.text()
+            )
+        })
     }
 
     fn opnd<'b>(&self, i: &'b Inst, k: usize) -> Result<&'b Operand, String> {
@@ -447,7 +456,9 @@ impl<'a> Ctx<'a> {
             "st" => self.st(i),
             "cvta" => self.cvta(i),
             "add" | "sub" | "addc" | "subc" if i.has("cc") || root.ends_with('c') => self.carry(i),
-            "add" | "sub" | "mul" | "div" | "rem" | "min" | "max" | "and" | "or" | "xor" => self.binary(i),
+            "add" | "sub" | "mul" | "div" | "rem" | "min" | "max" | "and" | "or" | "xor" => {
+                self.binary(i)
+            }
             "mad" => self.mad(i),
             "fma" => {
                 let t = self.last_ty(i)?;
@@ -466,7 +477,11 @@ impl<'a> Ctx<'a> {
             "copysign" => {
                 let t = self.last_ty(i)?;
                 let (a, b) = (self.rd(self.opnd(i, 1)?, t)?, self.rd(self.opnd(i, 2)?, t)?);
-                let f = if t == Ty::F32 { "copysignf" } else { "copysign" };
+                let f = if t == Ty::F32 {
+                    "copysignf"
+                } else {
+                    "copysign"
+                };
                 self.wr(self.opnd(i, 0)?, t, &format!("{f}({b}, {a})"))
             }
             "shl" | "shr" => self.shift(i),
@@ -490,7 +505,11 @@ impl<'a> Ctx<'a> {
                 let b = self.rd(self.opnd(i, 2)?, t)?;
                 let pos = self.rd(self.opnd(i, 3)?, Ty::U32)?;
                 let len = self.rd(self.opnd(i, 4)?, Ty::U32)?;
-                let f = if t.bits() == 64 { "bolt_bfi_b64" } else { "bolt_bfi_b32" };
+                let f = if t.bits() == 64 {
+                    "bolt_bfi_b64"
+                } else {
+                    "bolt_bfi_b32"
+                };
                 self.wr(self.opnd(i, 0)?, t, &format!("{f}({a}, {b}, {pos}, {len})"))
             }
             "testp" => {
@@ -604,7 +623,11 @@ impl<'a> Ctx<'a> {
             (Operand::Vec(parts), src) => {
                 let pb = t.bits() / parts.len() as u32;
                 let tmp = self.fresh();
-                let mut s = format!("{{ {} {tmp} = {}; ", uty(t.bits()), self.rd(src, uty_ty(t.bits()))?);
+                let mut s = format!(
+                    "{{ {} {tmp} = {}; ",
+                    uty(t.bits()),
+                    self.rd(src, uty_ty(t.bits()))?
+                );
                 for (k, p) in parts.iter().enumerate() {
                     let e = format!("(({})({tmp} >> {}))", uty(pb), k as u32 * pb);
                     s.push_str(&self.wr(p, uty_ty(pb), &e)?);
@@ -640,14 +663,21 @@ impl<'a> Ctx<'a> {
         let a = self.opnd(i, 1)?;
         if space == "param" {
             let name = match a {
-                Operand::Addr { base: AddrBase::Sym(s), offset: 0 } => s,
+                Operand::Addr {
+                    base: AddrBase::Sym(s),
+                    offset: 0,
+                } => s,
                 _ => return self.err(i, "unsupported .param address"),
             };
             let e = self.rd(&Operand::Reg(name.clone()), t)?;
             return self.wr(d, t, &e);
         }
         let vol = i.has("volatile") || i.has("relaxed") || i.has("acquire");
-        let fence = if i.has("acquire") { " __threadfence();" } else { "" };
+        let fence = if i.has("acquire") {
+            " __threadfence();"
+        } else {
+            ""
+        };
         let ct = cty(t);
         let size = (t.bits() / 8) as i64;
         match d {
@@ -663,9 +693,15 @@ impl<'a> Ctx<'a> {
                 Ok(s)
             }
             _ => {
-                let ptr = self.ptr(a, space, ct, vol, 0).map_err(|e| format!("line {}: {e}", i.line))?;
+                let ptr = self
+                    .ptr(a, space, ct, vol, 0)
+                    .map_err(|e| format!("line {}: {e}", i.line))?;
                 let w = self.wr(d, t, &format!("(*{ptr})"))?;
-                Ok(if fence.is_empty() { w } else { format!("{{ {w}{fence} }}") })
+                Ok(if fence.is_empty() {
+                    w
+                } else {
+                    format!("{{ {w}{fence} }}")
+                })
             }
         }
     }
@@ -676,7 +712,11 @@ impl<'a> Ctx<'a> {
         let a = self.opnd(i, 0)?;
         let v = self.opnd(i, 1)?;
         let vol = i.has("volatile") || i.has("relaxed") || i.has("release");
-        let fence = if i.has("release") { "__threadfence(); " } else { "" };
+        let fence = if i.has("release") {
+            "__threadfence(); "
+        } else {
+            ""
+        };
         let ct = cty(t);
         let size = (t.bits() / 8) as i64;
         let mut s = format!("{{ {fence}");
@@ -698,7 +738,10 @@ impl<'a> Ctx<'a> {
         let a = self.rd(self.opnd(i, 1)?, Ty::U64)?;
         let e = if i.has("shared") {
             if self.shared_off.is_empty() {
-                return self.err(i, "cvta of a shared address in a kernel with no shared memory");
+                return self.err(
+                    i,
+                    "cvta of a shared address in a kernel with no shared memory",
+                );
             }
             if i.has("to") {
                 format!("((bu64)((bu64)({a}) - (bu64)(bolt_smem)))")
@@ -726,21 +769,39 @@ impl<'a> Ctx<'a> {
         let mut s = format!("{{ {u} {ta} = {a}; {u} {tb} = {b}; ");
         match root {
             "add" => {
-                let _ = write!(s, "{u} {tr} = ({u})({ta} + {tb}); bolt_cc = ({tr} < {ta}) ? 1u : 0u; ");
+                let _ = write!(
+                    s,
+                    "{u} {tr} = ({u})({ta} + {tb}); bolt_cc = ({tr} < {ta}) ? 1u : 0u; "
+                );
             }
             "addc" => {
-                let _ = write!(s, "{u} {tr}s = ({u})({ta} + {tb}); {u} {tr} = ({u})({tr}s + ({u})bolt_cc); ");
+                let _ = write!(
+                    s,
+                    "{u} {tr}s = ({u})({ta} + {tb}); {u} {tr} = ({u})({tr}s + ({u})bolt_cc); "
+                );
                 if sets {
-                    let _ = write!(s, "bolt_cc = (({tr}s < {ta}) || ({tr} < {tr}s)) ? 1u : 0u; ");
+                    let _ = write!(
+                        s,
+                        "bolt_cc = (({tr}s < {ta}) || ({tr} < {tr}s)) ? 1u : 0u; "
+                    );
                 }
             }
             "sub" => {
-                let _ = write!(s, "{u} {tr} = ({u})({ta} - {tb}); bolt_cc = ({ta} < {tb}) ? 1u : 0u; ");
+                let _ = write!(
+                    s,
+                    "{u} {tr} = ({u})({ta} - {tb}); bolt_cc = ({ta} < {tb}) ? 1u : 0u; "
+                );
             }
             "subc" => {
-                let _ = write!(s, "{u} {tr}s = ({u})({ta} - {tb}); {u} {tr} = ({u})({tr}s - ({u})bolt_cc); ");
+                let _ = write!(
+                    s,
+                    "{u} {tr}s = ({u})({ta} - {tb}); {u} {tr} = ({u})({tr}s - ({u})bolt_cc); "
+                );
                 if sets {
-                    let _ = write!(s, "bolt_cc = (({ta} < {tb}) || ({tr}s < ({u})bolt_cc)) ? 1u : 0u; ");
+                    let _ = write!(
+                        s,
+                        "bolt_cc = (({ta} < {tb}) || ({tr}s < ({u})bolt_cc)) ? 1u : 0u; "
+                    );
                 }
             }
             _ => return self.err(i, "unsupported carry op"),
@@ -844,7 +905,17 @@ impl<'a> Ctx<'a> {
                 self.wr(d, ut, &format!("(({u})(({w}){a} {op} ({w}){b}))"))
             }
             "div" | "rem" => {
-                let at = if signed { if bits == 64 { Ty::S64 } else { Ty::S32 } } else if bits == 64 { Ty::U64 } else { Ty::U32 };
+                let at = if signed {
+                    if bits == 64 {
+                        Ty::S64
+                    } else {
+                        Ty::S32
+                    }
+                } else if bits == 64 {
+                    Ty::U64
+                } else {
+                    Ty::U32
+                };
                 if bits < 32 {
                     return self.err(i, "sub-32-bit div/rem is not supported");
                 }
@@ -902,10 +973,26 @@ impl<'a> Ctx<'a> {
         }
         if i.has("hi") {
             let e = match t {
-                Ty::U32 => format!("__umulhi({}, {})", self.rd(self.opnd(i, 1)?, Ty::U32)?, self.rd(self.opnd(i, 2)?, Ty::U32)?),
-                Ty::S32 => format!("((bu32)__mulhi({}, {}))", self.rd(self.opnd(i, 1)?, Ty::S32)?, self.rd(self.opnd(i, 2)?, Ty::S32)?),
-                Ty::U64 => format!("__umul64hi({}, {})", self.rd(self.opnd(i, 1)?, Ty::U64)?, self.rd(self.opnd(i, 2)?, Ty::U64)?),
-                Ty::S64 => format!("((bu64)__mul64hi({}, {}))", self.rd(self.opnd(i, 1)?, Ty::S64)?, self.rd(self.opnd(i, 2)?, Ty::S64)?),
+                Ty::U32 => format!(
+                    "__umulhi({}, {})",
+                    self.rd(self.opnd(i, 1)?, Ty::U32)?,
+                    self.rd(self.opnd(i, 2)?, Ty::U32)?
+                ),
+                Ty::S32 => format!(
+                    "((bu32)__mulhi({}, {}))",
+                    self.rd(self.opnd(i, 1)?, Ty::S32)?,
+                    self.rd(self.opnd(i, 2)?, Ty::S32)?
+                ),
+                Ty::U64 => format!(
+                    "__umul64hi({}, {})",
+                    self.rd(self.opnd(i, 1)?, Ty::U64)?,
+                    self.rd(self.opnd(i, 2)?, Ty::U64)?
+                ),
+                Ty::S64 => format!(
+                    "((bu64)__mul64hi({}, {}))",
+                    self.rd(self.opnd(i, 1)?, Ty::S64)?,
+                    self.rd(self.opnd(i, 2)?, Ty::S64)?
+                ),
                 _ => return self.err(i, "unsupported mad.hi type"),
             };
             let ut = uty_ty(bits);
@@ -966,7 +1053,11 @@ impl<'a> Ctx<'a> {
             "abs" => {
                 let a = self.rd(self.opnd(i, 1)?, t)?;
                 let ua = self.rd(self.opnd(i, 1)?, ut)?;
-                self.wr(d, ut, &format!("(({u})({a} < 0 ? ({w})0 - ({w}){ua} : ({w}){ua}))"))
+                self.wr(
+                    d,
+                    ut,
+                    &format!("(({u})({a} < 0 ? ({w})0 - ({w}){ua} : ({w}){ua}))"),
+                )
             }
             "neg" => {
                 let ua = self.rd(self.opnd(i, 1)?, ut)?;
@@ -1014,7 +1105,11 @@ impl<'a> Ctx<'a> {
         let d = self.opnd(i, 0)?;
         if i.root() == "shl" {
             let a = self.rd(self.opnd(i, 1)?, ut)?;
-            return self.wr(d, ut, &format!("(({b}) >= {bits}u ? ({u})0 : ({u})(({w}){a} << ({b})))"));
+            return self.wr(
+                d,
+                ut,
+                &format!("(({b}) >= {bits}u ? ({u})0 : ({u})(({w}){a} << ({b})))"),
+            );
         }
         if t.is_signed() {
             let st = match bits {
@@ -1029,17 +1124,26 @@ impl<'a> Ctx<'a> {
             return self.wr(
                 d,
                 st,
-                &format!("(({b}) >= {bits}u ? ({s})({a} < 0 ? -1 : 0) : ({s})(({sw}){a} >> ({b})))"),
+                &format!(
+                    "(({b}) >= {bits}u ? ({s})({a} < 0 ? -1 : 0) : ({s})(({sw}){a} >> ({b})))"
+                ),
             );
         }
         let a = self.rd(self.opnd(i, 1)?, ut)?;
-        self.wr(d, ut, &format!("(({b}) >= {bits}u ? ({u})0 : ({u})({a} >> ({b})))"))
+        self.wr(
+            d,
+            ut,
+            &format!("(({b}) >= {bits}u ? ({u})0 : ({u})({a} >> ({b})))"),
+        )
     }
 
     fn setp(&mut self, i: &Inst) -> Result<String, String> {
         let t = self.last_ty(i)?;
         let cmp = i.op.get(1).cloned().unwrap_or_default();
-        let boolop = i.op.iter().find(|m| matches!(m.as_str(), "and" | "or" | "xor")).cloned();
+        let boolop =
+            i.op.iter()
+                .find(|m| matches!(m.as_str(), "and" | "or" | "xor"))
+                .cloned();
         let a = self.rd(self.opnd(i, 1)?, t)?;
         let b = self.rd(self.opnd(i, 2)?, t)?;
         let e = if t.is_float() {
@@ -1065,7 +1169,10 @@ impl<'a> Ctx<'a> {
             let (a, b) = if t.is_signed() || t == Ty::Pred {
                 (a, b)
             } else {
-                (self.rd(self.opnd(i, 1)?, uty_ty(t.bits()))?, self.rd(self.opnd(i, 2)?, uty_ty(t.bits()))?)
+                (
+                    self.rd(self.opnd(i, 1)?, uty_ty(t.bits()))?,
+                    self.rd(self.opnd(i, 2)?, uty_ty(t.bits()))?,
+                )
             };
             let op = match cmp.as_str() {
                 "eq" => "==",
@@ -1208,10 +1315,12 @@ impl<'a> Ctx<'a> {
             "global" | "generic" => "generic",
             other => return self.err(i, format!("atomics on .{other} are not supported")),
         };
-        let op = ["add", "min", "max", "cas", "exch", "and", "or", "xor", "inc", "dec"]
-            .into_iter()
-            .find(|m| i.has(m))
-            .ok_or_else(|| format!("line {}: unknown atomic op", i.line))?;
+        let op = [
+            "add", "min", "max", "cas", "exch", "and", "or", "xor", "inc", "dec",
+        ]
+        .into_iter()
+        .find(|m| i.has(m))
+        .ok_or_else(|| format!("line {}: unknown atomic op", i.line))?;
         let (ct, vt) = match (op, t) {
             ("add", Ty::F32) | ("exch", Ty::F32) => ("float", Ty::F32),
             ("add", Ty::F64) => ("double", Ty::F64),
@@ -1245,9 +1354,21 @@ impl<'a> Ctx<'a> {
         } else {
             format!("{f}({ptr}, ({ct}){b})")
         };
-        let pre = if i.has("release") || i.has("acq_rel") { "__threadfence(); " } else { "" };
-        let post = if i.has("acquire") || i.has("acq_rel") { " __threadfence();" } else { "" };
-        let sys = if i.has("sys") { " __threadfence_system();" } else { "" };
+        let pre = if i.has("release") || i.has("acq_rel") {
+            "__threadfence(); "
+        } else {
+            ""
+        };
+        let post = if i.has("acquire") || i.has("acq_rel") {
+            " __threadfence();"
+        } else {
+            ""
+        };
+        let sys = if i.has("sys") {
+            " __threadfence_system();"
+        } else {
+            ""
+        };
         let body = if is_red {
             format!("(void){call};")
         } else {
@@ -1333,7 +1454,10 @@ fn render_kernel(m: &Module, k: &Kernel, dialect: Dialect, out: &mut String) -> 
         max_align = max_align.max(al);
         total = total.div_ceil(al) * al;
         if shared_off.insert(v.name.clone(), total).is_some() {
-            return Err(format!("kernel {}: shared variable {} declared twice", k.name, v.name));
+            return Err(format!(
+                "kernel {}: shared variable {} declared twice",
+                k.name, v.name
+            ));
         }
         total += v.bytes;
     }
@@ -1343,7 +1467,10 @@ fn render_kernel(m: &Module, k: &Kernel, dialect: Dialect, out: &mut String) -> 
     for p in &k.params {
         let c = sanitize("a_", &p.name);
         if !taken.insert(c.clone()) {
-            return Err(format!("kernel {}: parameter name collision on {c}", k.name));
+            return Err(format!(
+                "kernel {}: parameter name collision on {c}",
+                k.name
+            ));
         }
         cvars.insert(p.name.clone(), (c, p.ty.storage()));
     }
@@ -1384,7 +1511,11 @@ fn render_kernel(m: &Module, k: &Kernel, dialect: Dialect, out: &mut String) -> 
                 match &i.guard {
                     Some((g, neg)) => {
                         let (gc, gs) = cx.var(g)?.clone();
-                        let cond = if gs == Storage::Pred { gc } else { format!("({gc} != 0)") };
+                        let cond = if gs == Storage::Pred {
+                            gc
+                        } else {
+                            format!("({gc} != 0)")
+                        };
                         let bang = if *neg { "!" } else { "" };
                         let _ = writeln!(body, "    if ({bang}{cond}) {{ {stmt} }}");
                     }
@@ -1405,7 +1536,12 @@ fn render_kernel(m: &Module, k: &Kernel, dialect: Dialect, out: &mut String) -> 
         (Some(n), _) => format!("__launch_bounds__({n}) "),
         (None, _) => String::new(),
     };
-    let _ = writeln!(out, "extern \"C\" __global__ void {bounds}{}({}) {{", k.name, params.join(", "));
+    let _ = writeln!(
+        out,
+        "extern \"C\" __global__ void {bounds}{}({}) {{",
+        k.name,
+        params.join(", ")
+    );
     if total > 0 {
         let _ = writeln!(
             out,
