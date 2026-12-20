@@ -125,6 +125,7 @@ hip_api! {
     memset_d8: fn(*mut c_void, u8, usize) -> HipErr = "hipMemsetD8";
     memset_d8_async: fn(*mut c_void, u8, usize, *mut c_void) -> HipErr = "hipMemsetD8Async";
     mem_get_info: fn(*mut usize, *mut usize) -> HipErr = "hipMemGetInfo";
+    host_get_device_pointer: fn(*mut *mut c_void, *mut c_void, c_uint) -> HipErr = "hipHostGetDevicePointer";
     get_error_name: fn(HipErr) -> *const c_char = "hipGetErrorName";
     get_error_string: fn(HipErr) -> *const c_char = "hipGetErrorString";
     module_load_data: fn(*mut *mut c_void, *const c_void) -> HipErr = "hipModuleLoadData";
@@ -152,6 +153,7 @@ const OPTIONAL: &[&str] = &[
     "hipGetDevicePropertiesR0600",
     "hipGetDeviceProperties",
     "hipRuntimeGetVersion",
+    "hipHostGetDevicePointer",
     "hipStreamBeginCapture",
     "hipStreamEndCapture",
     "hipGraphInstantiate",
@@ -180,15 +182,48 @@ fn lib_candidates(env: &str, stems: &[&str]) -> Vec<std::path::PathBuf> {
         v.push(p.into());
     }
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    for var in ["ROCM_PATH", "HIP_PATH"] {
+    for var in ["ROCM_PATH", "HIP_PATH", "HIP_DIR"] {
         if let Some(r) = std::env::var_os(var).filter(|p| !p.is_empty()) {
             roots.push(r.into());
         }
     }
+    #[cfg(windows)]
+    {
+        for p in [
+            r"C:\Program Files\AMD\ROCm",
+            r"C:\hip",
+            r"C:\Program Files\HIP SDK",
+        ] {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_dir() {
+                // If it contains versioned subdirectories (e.g. 6.2, 6.1, 6.0), add them
+                if let Ok(entries) = std::fs::read_dir(&pb) {
+                    for entry in entries.flatten() {
+                        if entry.path().is_dir() {
+                            roots.push(entry.path());
+                        }
+                    }
+                }
+                roots.push(pb);
+            }
+        }
+    }
+    #[cfg(not(windows))]
     roots.push("/opt/rocm".into());
     for stem in stems {
         #[cfg(windows)]
-        let names = [format!("{stem}.dll"), format!("{stem}_7.dll"), format!("{stem}_6.dll")];
+        let mut names = vec![
+            format!("{stem}.dll"),
+            format!("{stem}_7.dll"),
+            format!("{stem}_6.dll"),
+            format!("{stem}64.dll"),
+        ];
+        #[cfg(windows)]
+        if *stem == "hiprtc" {
+            for ver in ["0603", "0602", "0601", "0600", "0507", "0506"] {
+                names.push(format!("hiprtc{ver}.dll"));
+            }
+        }
         #[cfg(not(windows))]
         let names = [format!("lib{stem}.so"), format!("lib{stem}.so.7"), format!("lib{stem}.so.6")];
         for n in &names {
@@ -306,12 +341,16 @@ fn map_attribute(cu: CUdevice_attribute) -> Option<c_int> {
         12 => 71,  // MAX_REGISTERS_PER_BLOCK
         13 => 5,   // CLOCK_RATE
         16 => 63,  // MULTIPROCESSOR_COUNT
+        18 => 16,  // INTEGRATED
+        19 => 3,   // CAN_MAP_HOST_MEMORY
         36 => 60,  // MEMORY_CLOCK_RATE
         38 => 19,  // L2_CACHE_SIZE
         39 => 57,  // MAX_THREADS_PER_MULTIPROCESSOR
+        41 => 85,  // UNIFIED_ADDRESSING
         75 => 23,  // COMPUTE_CAPABILITY_MAJOR
         76 => 61,  // COMPUTE_CAPABILITY_MINOR
         81 => 10002, // MAX_SHARED_MEMORY_PER_MULTIPROCESSOR (AMD-specific range)
+        87 => 4,   // CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM
         97 => 75,  // MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
         _ => return None,
     })
@@ -544,6 +583,40 @@ pub mod shims {
     pub unsafe fn cuMemFreeHost(p: *mut c_void) -> CUresult {
         call!(host_free(p))
     }
+    pub unsafe fn cuMemHostGetDevicePointer_v2(
+        pdptr: *mut CUdeviceptr,
+        p: *mut c_void,
+        flags: c_uint,
+    ) -> CUresult {
+        if pdptr.is_null() || p.is_null() {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        match api() {
+            Err(code) => code,
+            Ok(a) => match a.host_get_device_pointer {
+                Some(f) => {
+                    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+                    let rc = f(&mut dev_ptr, p, flags);
+                    if rc == CUDA_SUCCESS {
+                        *pdptr = dev_ptr as CUdeviceptr;
+                    }
+                    rc
+                }
+                None => {
+                    // Under unified addressing / UMA, host and device pointers share the same virtual space.
+                    *pdptr = p as CUdeviceptr;
+                    CUDA_SUCCESS
+                }
+            },
+        }
+    }
+    pub unsafe fn cuMemHostGetDevicePointer(
+        pdptr: *mut CUdeviceptr,
+        p: *mut c_void,
+        flags: c_uint,
+    ) -> CUresult {
+        cuMemHostGetDevicePointer_v2(pdptr, p, flags)
+    }
     pub unsafe fn cuMemcpyHtoD_v2(dst: CUdeviceptr, src: *const c_void, bytes: usize) -> CUresult {
         call!(memcpy_htod(dst as *mut c_void, src as *mut c_void, bytes))
     }
@@ -767,6 +840,8 @@ pub struct HipDeviceInfo {
     pub compute_units: i32,
     pub total_mem: usize,
     pub runtime_version: i32,
+    /// True if the device is an integrated GPU (APU) sharing host physical RAM.
+    pub is_integrated: bool,
 }
 
 fn scan_gfx(buf: &[u8]) -> Option<String> {
@@ -828,6 +903,18 @@ fn query_device(ordinal: i32) -> Result<HipDeviceInfo, String> {
             // gfx9 (GCN/CDNA) is wave64; gfx10+ (RDNA) defaults to wave32.
             wavefront = if arch.starts_with("gfx9") { 64 } else { 32 };
         }
+        let is_integrated = attr(16) != 0
+            || attr(18) != 0
+            || arch.starts_with("gfx1103")
+            || arch.starts_with("gfx115")
+            || arch.starts_with("gfx1035")
+            || arch.starts_with("gfx1036")
+            || arch.starts_with("gfx1033")
+            || arch.starts_with("gfx902")
+            || arch.starts_with("gfx909")
+            || arch.starts_with("gfx90c")
+            || name.contains("Radeon Graphics")
+            || name.contains("Radeon(TM) Graphics");
         Ok(HipDeviceInfo {
             ordinal,
             name,
@@ -836,8 +923,14 @@ fn query_device(ordinal: i32) -> Result<HipDeviceInfo, String> {
             compute_units,
             total_mem,
             runtime_version,
+            is_integrated,
         })
     }
+}
+
+/// True if the current device is an integrated GPU (APU) sharing host physical memory.
+pub fn is_integrated_gpu() -> bool {
+    device_info().map(|d| d.is_integrated).unwrap_or(false)
 }
 
 /// `hipRuntimeGetVersion`, or 0 when unavailable. Part of the code-object
@@ -871,13 +964,14 @@ pub fn device_info() -> BoltResult<HipDeviceInfo> {
     }
     let info = query_device(d).map_err(BoltError::Cuda)?;
     log::info!(
-        "craton-bolt HIP backend: device {} '{}' arch {} wave{} CUs {} mem {} GiB runtime {}",
+        "craton-bolt HIP backend: device {} '{}' arch {} wave{} CUs {} mem {} GiB (integrated: {}) runtime {}",
         info.ordinal,
         info.name,
         info.arch,
         info.wavefront,
         info.compute_units,
         info.total_mem >> 30,
+        info.is_integrated,
         info.runtime_version
     );
     cache.lock().insert(d, info.clone());
@@ -937,7 +1031,11 @@ fn hiprtc_options(arch: &str) -> Vec<String> {
         // Bolt's buffers are hipMalloc'd (coarse-grained), where hardware FP
         // atomics are exact; without this flag every float atomicAdd/Min/Max
         // becomes a CAS loop.
-        o.push("-munsafe-fp-atomics".to_string());
+        // NOTE: -munsafe-fp-atomics is supported on CDNA (gfx9). On RDNA (gfx10/gfx11)
+        // or APUs, clang/hiprtc rejects or does not support this flag.
+        if arch.starts_with("gfx9") {
+            o.push("-munsafe-fp-atomics".to_string());
+        }
     }
     if let Ok(extra) = std::env::var(HIPRTC_FLAGS_ENV) {
         o.extend(extra.split_whitespace().map(str::to_string));
@@ -1192,7 +1290,29 @@ mod tests {
         assert_eq!(map_attribute(76), Some(61));
         assert_eq!(map_attribute(10), Some(87));
         assert_eq!(map_attribute(16), Some(63));
+        assert_eq!(map_attribute(18), Some(16)); // INTEGRATED
+        assert_eq!(map_attribute(19), Some(3));  // CAN_MAP_HOST_MEMORY
+        assert_eq!(map_attribute(41), Some(85)); // UNIFIED_ADDRESSING
+        assert_eq!(map_attribute(87), Some(4));  // CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM
         assert_eq!(map_attribute(12345), None);
+    }
+
+    #[test]
+    fn hiprtc_options_guard_fp_atomics_by_arch() {
+        let cdna = hiprtc_options("gfx942");
+        assert!(cdna.contains(&"-munsafe-fp-atomics".to_string()));
+
+        let rdna3 = hiprtc_options("gfx1100");
+        assert!(!rdna3.contains(&"-munsafe-fp-atomics".to_string()));
+
+        let apu = hiprtc_options("gfx1103");
+        assert!(!apu.contains(&"-munsafe-fp-atomics".to_string()));
+    }
+
+    #[test]
+    fn apu_target_scan_matches() {
+        assert!(scan_gfx(b"gfx1103\0").is_some());
+        assert!(scan_gfx(b"gfx1150\0").is_some());
     }
 
     #[test]

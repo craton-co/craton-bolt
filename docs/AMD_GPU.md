@@ -42,9 +42,10 @@ cargo build --release --no-default-features --features hip,storage
 first use, so the crate builds on any host and an engine created without ROCm
 fails with `HIP_ERROR_LIBRARY_MISSING` and a message naming what was tried.
 Runtime requirement: ROCm 6.x or 7.x with a supported Instinct (CDNA, wave64)
-or Radeon (RDNA, wave32) GPU. Libraries are searched on the loader path and
-under `$ROCM_PATH`, `$HIP_PATH` and `/opt/rocm`; `BOLT_HIP_LIB` /
-`BOLT_HIPRTC_LIB` override.
+or Radeon (RDNA, wave32) GPU. Libraries are searched on the loader path,
+under `$ROCM_PATH`, `$HIP_PATH`, `$HIP_DIR`, `/opt/rocm`, and standard Windows
+SDK install locations (`C:\Program Files\AMD\ROCm`, `C:\hip`, `C:\Program Files\HIP SDK`);
+`BOLT_HIP_LIB` / `BOLT_HIPRTC_LIB` override.
 
 Device selection follows HIP: `HIP_VISIBLE_DEVICES` (or `ROCR_VISIBLE_DEVICES`)
 picks the cards a process sees; Bolt uses ordinal 0 of those.
@@ -112,12 +113,27 @@ scheduling.
 
 * No contraction (`-ffp-contract=off`); correctly rounded `/` and `sqrt`
   (hiprtc defaults).
-* Float atomics use the hardware instructions (`-munsafe-fp-atomics`). Bolt's
-  buffers are `hipMalloc`'d (coarse-grained), where those instructions are
-  exact; some CDNA parts flush denormals inside the atomic.
-  `BOLT_HIP_SAFE_FP_ATOMICS=1` compiles them as CAS loops instead.
+* Float atomics use hardware instructions (`-munsafe-fp-atomics`) on CDNA (`gfx9`).
+  Bolt's buffers are `hipMalloc`'d (coarse-grained), where those instructions are
+  exact; some CDNA parts flush denormals inside the atomic. On RDNA / APU targets
+  (`gfx10`, `gfx11`), `-munsafe-fp-atomics` is omitted so hiprtc / clang does not
+  reject unsupported flags. `BOLT_HIP_SAFE_FP_ATOMICS=1` compiles them as CAS loops.
 * GPU float aggregates are order-nondeterministic on both vendors; the test
   suites compare with the shared relative tolerance.
+
+### APUs and Unified Memory Architecture (Ryzen AI / Phoenix / Strix Point)
+
+Bolt detects integrated AMD GPUs (APUs) sharing physical host RAM:
+* **Detection:** `is_integrated_gpu()` inspects `hipDeviceAttributeIntegrated` /
+  `hipDeviceProp_t.integrated` (ROCm 6.2+) and identifies APU targets (`gfx1103`,
+  `gfx1150`, `gfx1035`, `gfx1036`, `gfx1033`, `gfx902`, etc.) or "Radeon Graphics"
+  identifiers.
+* **Unified Memory & Pointers:** Device attribute mappings expose
+  `CU_DEVICE_ATTRIBUTE_INTEGRATED` (18), `CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY` (19),
+  `CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING` (41), and `CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM` (87).
+* **Mapped Host Memory:** `cuMemHostGetDevicePointer_v2` / `cuMemHostGetDevicePointer`
+  resolve mapped host pointers for zero-copy access without requiring separate
+  device buffer allocation.
 
 ## The NVRTC oracle
 
@@ -156,8 +172,10 @@ holds what a 12 GB card cannot.
   shuffle tree uses half the wavefront per step.
 * **CUDA graphs** (`BOLT_SORT_USE_GRAPH=1`, off by default) map onto HIP's
   graph API untested.
-* **Windows:** the HIP SDK's runtime is `amdhip64_6.dll` / `amdhip64_7.dll`;
-  both names are searched, but no Windows AMD configuration has been run.
+* **Windows:** Windows HIP SDK candidate locations (`C:\Program Files\AMD\ROCm`,
+  `C:\hip`, `C:\Program Files\HIP SDK`) and versioned DLL names (`amdhip64_*.dll`,
+  `hiprtc06*.dll`) are auto-discovered; tested via stub/offline check, but full
+  end-to-end execution on Windows AMD hardware remains to be exercised on a physical rig.
 * One process uses one device; multi-GPU placement is out of scope, as on
   NVIDIA.
 
