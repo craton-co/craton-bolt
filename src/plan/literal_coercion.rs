@@ -263,8 +263,56 @@ fn instant_ns(lit: &Literal) -> Option<i128> {
     match lit {
         Literal::Timestamp(t, unit, _) => Some(*t as i128 * ns_per_tick(*unit)),
         Literal::Date32(d) => Some(*d as i128 * NS_PER_DAY),
+        Literal::Utf8(s) => parse_temporal_utf8_ns(s),
         _ => None,
     }
+}
+
+fn parse_temporal_utf8_ns(s: &str) -> Option<i128> {
+    let s = s.trim();
+    let (date_part, time_part) = match s.find([' ', 'T']) {
+        Some(idx) => (&s[..idx], Some(s[idx + 1..].trim())),
+        None => (s, None),
+    };
+    let mut dp = date_part.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Howard Hinnant's civil-to-days since 1970-01-01.
+    let y_adj = y - i64::from(m <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let mut ns = days as i128 * NS_PER_DAY;
+    if let Some(tp) = time_part {
+        let tp = tp.strip_suffix('Z').unwrap_or(tp);
+        let mut tparts = tp.split(':');
+        let hh: u64 = tparts.next()?.parse().ok()?;
+        let mm: u64 = tparts.next()?.parse().ok()?;
+        let ss_str = tparts.next().unwrap_or("0");
+        if tparts.next().is_some() || hh >= 24 || mm >= 60 {
+            return None;
+        }
+        let (sec_s, frac_s) = ss_str.split_once('.').unwrap_or((ss_str, ""));
+        let ss: u64 = sec_s.parse().ok()?;
+        if ss >= 60 {
+            return None;
+        }
+        let mut frac_ns: u64 = 0;
+        if !frac_s.is_empty() {
+            let trimmed = &frac_s[..frac_s.len().min(9)];
+            let v: u64 = trimmed.parse().ok()?;
+            frac_ns = v * 10u64.pow((9 - trimmed.len()) as u32);
+        }
+        ns += ((hh * 3600 + mm * 60 + ss) as i128) * 1_000_000_000 + frac_ns as i128;
+    }
+    Some(ns)
 }
 
 /// `c op x` for `x op c`.

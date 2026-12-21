@@ -490,8 +490,15 @@ fn build_node(
             let mut here: Vec<(Expr, Expr)> = Vec::new();
             let mut keep: Vec<(Expr, Expr)> = Vec::new();
             for (l, r) in remaining.drain(..) {
-                if pair_spans(&l, &r, &left_cols, &right_cols) {
+                let l_in_left = expr_cols_within(&l, &left_cols);
+                let l_in_right = expr_cols_within(&l, &right_cols);
+                let r_in_left = expr_cols_within(&r, &left_cols);
+                let r_in_right = expr_cols_within(&r, &right_cols);
+                if l_in_left && r_in_right {
                     here.push((l, r));
+                } else if l_in_right && r_in_left {
+                    // Orient pair so left key belongs to left_plan and right key to right_plan.
+                    here.push((r, l));
                 } else {
                     keep.push((l, r));
                 }
@@ -514,21 +521,6 @@ fn build_node(
             Some((node, scope))
         }
     }
-}
-
-/// True if the two sides of an equi-pair resolve across the boundary: one side
-/// in `left_scope`, the other in `right_cols` (in either orientation).
-fn pair_spans(
-    l: &Expr,
-    r: &Expr,
-    left_scope: &HashSet<String>,
-    right_cols: &HashSet<String>,
-) -> bool {
-    let l_in_left = expr_cols_within(l, left_scope);
-    let l_in_right = expr_cols_within(l, right_cols);
-    let r_in_left = expr_cols_within(r, left_scope);
-    let r_in_right = expr_cols_within(r, right_cols);
-    (l_in_left && r_in_right) || (l_in_right && r_in_left)
 }
 
 /// True if every column referenced by `expr` is contained in `scope`.
