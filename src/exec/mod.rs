@@ -56,6 +56,7 @@ pub mod module_cache;
 pub(crate) mod schema_convert;
 pub mod session;
 pub(crate) mod spill;
+pub(crate) mod star_join_agg;
 pub mod string_col;
 /// NULL / validity propagation audit matrix + shared validity helpers
 /// (Arrow-LE packed-bit bitmap construction). See the module docs for the
