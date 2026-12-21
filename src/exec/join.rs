@@ -1420,9 +1420,9 @@ fn try_gpu_inner_join(
     // JIT-compile + h2d round trip.
     let n_build = build_batch.num_rows();
     let n_probe = probe_batch.num_rows();
-    if n_build < crate::exec::gpu_join::GPU_JOIN_MIN_ROWS
-        || n_probe < crate::exec::gpu_join::GPU_JOIN_MIN_ROWS
-    {
+    // Star-schema joins have small filtered dimension build sides (e.g. 7-365 rows)
+    // against huge fact probes (60M rows); only gate on non-empty build and large probe.
+    if n_build == 0 || n_probe < crate::exec::gpu_join::GPU_JOIN_MIN_ROWS {
         return Ok(None);
     }
 
@@ -1618,9 +1618,9 @@ fn try_gpu_outer_join(
 
     let n_build = build_batch.num_rows();
     let n_probe = probe_batch.num_rows();
-    if n_build < crate::exec::gpu_join::GPU_JOIN_MIN_ROWS
-        || n_probe < crate::exec::gpu_join::GPU_JOIN_MIN_ROWS
-    {
+    // Star-schema joins have small filtered dimension build sides (e.g. 7-365 rows)
+    // against huge fact probes (60M rows); only gate on non-empty build and large probe.
+    if n_build == 0 || n_probe < crate::exec::gpu_join::GPU_JOIN_MIN_ROWS {
         return Ok(None);
     }
 
