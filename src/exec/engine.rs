@@ -3080,6 +3080,14 @@ impl Engine {
         aggregate: &PhysicalPlan,
     ) -> BoltResult<QueryHandle> {
         use crate::exec::streaming::TableSource;
+        // Fused GPU star-schema join + aggregate: scans resident fact VRAM
+        // directly, probes compact dimension tables, and aggregates in shared
+        // memory with zero intermediate join materialisation.
+        if let Some(handle) =
+            crate::exec::star_join_agg::try_execute_star_join_agg(self, input, input_schema, aggregate)?
+        {
+            return Ok(handle);
+        }
         // A joined input that can stay on the device feeds the aggregate
         // kernels in place.
         if crate::exec::device_pipeline::device_eligible(input)
