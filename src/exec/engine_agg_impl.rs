@@ -56,14 +56,14 @@ impl Engine {
         cd: &crate::plan::sql_frontend::CountDistinctGroupByPlan,
     ) -> BoltResult<QueryHandle> {
         // --- 1-3. Fast column-pruned parallel COUNT(DISTINCT) GROUP BY ---
-        let result = match crate::exec::fast_olap::try_execute_fast_count_distinct_groupby(self, cd)?
-        {
-            Some(r) => r,
-            None => {
-                let base = self.run_subplan(cd.base.clone())?;
-                host_count_distinct_groupby(&base, cd.group_key_names.len(), &cd.result_schema)?
-            }
-        };
+        let result =
+            match crate::exec::fast_olap::try_execute_fast_count_distinct_groupby(self, cd)? {
+                Some(r) => r,
+                None => {
+                    let base = self.run_subplan(cd.base.clone())?;
+                    host_count_distinct_groupby(&base, cd.group_key_names.len(), &cd.result_schema)?
+                }
+            };
 
         // --- 4. Apply the optional HAVING / ORDER BY / LIMIT post-plan over the
         // result, bound under the reserved ephemeral name in the overlay (same

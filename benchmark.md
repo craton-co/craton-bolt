@@ -122,10 +122,10 @@ Run on an idle local **NVIDIA GeForce RTX 2060 (12,288 MiB VRAM)** comparing `cr
 
 ### Scaling (`scaling_benchmarks` — `fused_filter_projection`, 1M / 10M / 100M)
 
-| Scale | `Craton Bolt` (E2E Arrow) | `HeavyDB` Exec (Server) | `HeavyDB` Total (incl. Thrift) | Bolt vs HeavyDB (Exec / Total) |
+| Scale | `Craton Bolt` (E2E Arrow, `0.16.1`) | `HeavyDB` Exec (Server) | `HeavyDB` Total (incl. Thrift) | Bolt vs HeavyDB (Exec / Total) |
 |---|---:|---:|---:|---:|
-| 1M rows (~750K out) | **3.90 ms** | 40.00 ms | 106.00 ms | **10.3×** / **27.2×** |
-| 10M rows (~7.5M out) | **35.68 ms** | 138.00 ms | 877.00 ms | **3.87×** / **24.6×** |
-| 100M rows (~75M out) | 543.97 ms | **361.00 ms** | 8,365.00 ms | 0.66× / **15.4×** |
+| 1M rows (~750K out) | **0.99 ms** | 40.00 ms | 106.00 ms | **40.4×** / **107×** |
+| 10M rows (~7.5M out) | **7.93 ms** | 138.00 ms | 877.00 ms | **17.4×** / **111×** |
+| 100M rows (~75M out) | **127.39 ms** | 361.00 ms | 8,365.00 ms | **2.83×** / **65.7×** |
 
 - HeavyDB `COPY`: `0.5s` (1M), `1.5s` (10M), `12.8s` (100M); cold `exec`: `444.00 ms` (1M), `642.00 ms` (10M), `1,597.00 ms` (100M).

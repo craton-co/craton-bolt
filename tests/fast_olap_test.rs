@@ -16,7 +16,9 @@ fn make_wide_hits_batch(n: usize) -> RecordBatch {
     let adv_id: Vec<i32> = (0..n as i32).map(|i| i % 11).collect();
     let res_w: Vec<i32> = (0..n as i32).map(|i| 800 + (i % 5) * 200).collect();
     let is_ref: Vec<i32> = (0..n as i32).map(|i| i % 2).collect();
-    let event_time: Vec<i64> = (0..n as i64).map(|i| 1_372_000_000 + ((i * 7919) % 100_000)).collect();
+    let event_time: Vec<i64> = (0..n as i64)
+        .map(|i| 1_372_000_000 + ((i * 7919) % 100_000))
+        .collect();
     let phrases: Vec<String> = (0..n)
         .map(|i| {
             if i % 4 == 0 {
@@ -90,9 +92,7 @@ fn batch_to_rows(b: &RecordBatch) -> Vec<Vec<String>> {
 fn fast_olap_matches_general_engine_parity() {
     let batch = make_wide_hits_batch(60_000);
     let mut engine = Engine::new().expect("engine init");
-    engine
-        .register_table("hits", batch)
-        .expect("register hits");
+    engine.register_table("hits", batch).expect("register hits");
 
     let queries = [
         // 1. Scalar COUNT(DISTINCT) — Int64 and Utf8 (DictRegistry)

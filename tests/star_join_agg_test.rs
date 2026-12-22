@@ -96,8 +96,16 @@ fn star_join_scalar_and_grouped_match_fallback() {
         std::env::set_var("BOLT_STAR_JOIN", "0");
         let slow = engine.sql(sql).unwrap().into_record_batch();
         std::env::remove_var("BOLT_STAR_JOIN");
-        assert_eq!(fast.num_rows(), slow.num_rows(), "row count mismatch on {sql}");
-        assert_eq!(fast.num_columns(), slow.num_columns(), "col count mismatch on {sql}");
+        assert_eq!(
+            fast.num_rows(),
+            slow.num_rows(),
+            "row count mismatch on {sql}"
+        );
+        assert_eq!(
+            fast.num_columns(),
+            slow.num_columns(),
+            "col count mismatch on {sql}"
+        );
         for c in 0..fast.num_columns() {
             assert_eq!(
                 fast.column(c).as_ref(),
