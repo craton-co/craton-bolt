@@ -3088,6 +3088,11 @@ impl Engine {
         {
             return Ok(handle);
         }
+        if let Some(handle) =
+            crate::exec::fast_olap::try_execute_fast_table_agg(self, input, input_schema, aggregate)?
+        {
+            return Ok(handle);
+        }
         // A joined input that can stay on the device feeds the aggregate
         // kernels in place.
         if crate::exec::device_pipeline::device_eligible(input)
@@ -4621,6 +4626,14 @@ impl Engine {
                 pre,
                 aggregate,
             } => {
+                if let Some(handle) = crate::exec::fast_olap::try_execute_fast_highcard_agg(
+                    self,
+                    table,
+                    pre.as_ref(),
+                    aggregate,
+                )? {
+                    return Ok(handle);
+                }
                 // GROUP BY VAR_POP / VAR_SAMP / STDDEV_POP /
                 // STDDEV_SAMP are lowered to a per-group Welford pass in
                 // the downstream executors (`crate::exec::groupby`,
@@ -4776,6 +4789,13 @@ impl Engine {
                 input,
                 output_schema,
             } => {
+                if let Some(handle) = crate::exec::fast_olap::try_execute_fast_count_distinct_scalar(
+                    self,
+                    input,
+                    output_schema,
+                )? {
+                    return Ok(handle);
+                }
                 // Scalar `COUNT(...)` over a non-scan-chain child (notably
                 // `COUNT(DISTINCT col)`, where `input` is a `Distinct`). The
                 // fused scalar-aggregate executor can't fold a Distinct, so the
@@ -4804,6 +4824,11 @@ impl Engine {
                 limit,
                 offset,
             } => {
+                if let Some(handle) =
+                    crate::exec::fast_olap::try_execute_fast_top_k(self, input, *limit, *offset)?
+                {
+                    return Ok(handle);
+                }
                 let h = self.execute(input)?;
                 crate::exec::limit::execute_limit(h, *limit, *offset)
             }
