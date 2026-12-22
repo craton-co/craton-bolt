@@ -701,6 +701,23 @@ path in every case.
 - **Source**: `src/exec/gpu_sort.rs::sort_uses_graph`
   (env-var-name constant BOLT_SORT_USE_GRAPH_ENV).
 
+### `BOLT_FAST_OLAP`
+- **Default**: on (any value other than `"0"`, including unset)
+- **Type**: `"0"` disables; anything else enables
+- **What**: Kill-switch for the column-pruned parallel OLAP fast paths in
+  `src/exec/fast_olap.rs` (wide-table `COUNT(DISTINCT)`, multi-agg `GROUP BY`,
+  fused `Limit(Sort(...))` Top-K, parallel `GROUP BY`, and GPU dictionary-code
+  histograms). Set to `"0"` to force the general executor path for parity testing.
+- **Source**: `src/exec/fast_olap.rs::enabled`.
+
+### `BOLT_STAR_JOIN`
+- **Default**: on (any value other than `"0"`, including unset)
+- **Type**: `"0"` disables; anything else enables
+- **What**: Kill-switch for the fused GPU star-schema join + dense aggregate
+  executor in `src/exec/star_join_agg.rs`. Set to `"0"` to force the general
+  multi-stage join + aggregate path for parity testing.
+- **Source**: `src/exec/star_join_agg.rs::try_execute_star_join_agg`.
+
 ## Query planning and execution limits
 
 ### `CRATON_DISTINCT_HOST_MAX_ROWS`

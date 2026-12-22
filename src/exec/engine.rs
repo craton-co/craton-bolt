@@ -3083,14 +3083,20 @@ impl Engine {
         // Fused GPU star-schema join + aggregate: scans resident fact VRAM
         // directly, probes compact dimension tables, and aggregates in shared
         // memory with zero intermediate join materialisation.
-        if let Some(handle) =
-            crate::exec::star_join_agg::try_execute_star_join_agg(self, input, input_schema, aggregate)?
-        {
+        if let Some(handle) = crate::exec::star_join_agg::try_execute_star_join_agg(
+            self,
+            input,
+            input_schema,
+            aggregate,
+        )? {
             return Ok(handle);
         }
-        if let Some(handle) =
-            crate::exec::fast_olap::try_execute_fast_table_agg(self, input, input_schema, aggregate)?
-        {
+        if let Some(handle) = crate::exec::fast_olap::try_execute_fast_table_agg(
+            self,
+            input,
+            input_schema,
+            aggregate,
+        )? {
             return Ok(handle);
         }
         // A joined input that can stay on the device feeds the aggregate
@@ -4789,11 +4795,13 @@ impl Engine {
                 input,
                 output_schema,
             } => {
-                if let Some(handle) = crate::exec::fast_olap::try_execute_fast_count_distinct_scalar(
-                    self,
-                    input,
-                    output_schema,
-                )? {
+                if let Some(handle) =
+                    crate::exec::fast_olap::try_execute_fast_count_distinct_scalar(
+                        self,
+                        input,
+                        output_schema,
+                    )?
+                {
                     return Ok(handle);
                 }
                 // Scalar `COUNT(...)` over a non-scan-chain child (notably

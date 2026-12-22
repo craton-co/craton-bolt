@@ -93,7 +93,9 @@ use crate::exec::engine::{Engine, QueryHandle};
 use crate::plan::logical_plan::{
     AggregateExpr, BinaryOp, DataType, Expr, Literal, LogicalPlan, ScalarFnKind, Schema, UnaryOp,
 };
-use crate::plan::physical_plan::{AggregateSpec, KernelSpec, Op, PhysicalPlan, StringProjectOutput};
+use crate::plan::physical_plan::{
+    AggregateSpec, KernelSpec, Op, PhysicalPlan, StringProjectOutput,
+};
 
 const NUM_PARTS: usize = 16;
 
@@ -133,15 +135,9 @@ impl<'a> RowPred<'a> {
         match self {
             RowPred::And(l, r) => l.eval(row) && r.eval(row),
             RowPred::Or(l, r) => l.eval(row) || r.eval(row),
-            RowPred::I32Cmp(a, op, v) => {
-                !a.is_null(row) && cmp_ord(a.value(row).cmp(v), *op)
-            }
-            RowPred::I64Cmp(a, op, v) => {
-                !a.is_null(row) && cmp_ord(a.value(row).cmp(v), *op)
-            }
-            RowPred::Date32Cmp(a, op, v) => {
-                !a.is_null(row) && cmp_ord(a.value(row).cmp(v), *op)
-            }
+            RowPred::I32Cmp(a, op, v) => !a.is_null(row) && cmp_ord(a.value(row).cmp(v), *op),
+            RowPred::I64Cmp(a, op, v) => !a.is_null(row) && cmp_ord(a.value(row).cmp(v), *op),
+            RowPred::Date32Cmp(a, op, v) => !a.is_null(row) && cmp_ord(a.value(row).cmp(v), *op),
             RowPred::Utf8Cmp(a, op, s) => {
                 !a.is_null(row) && cmp_ord(a.value(row).cmp(s.as_str()), *op)
             }
@@ -150,7 +146,11 @@ impl<'a> RowPred<'a> {
                     return false;
                 }
                 let found = a.value(row).contains(needle.as_str());
-                if *negated { !found } else { found }
+                if *negated {
+                    !found
+                } else {
+                    found
+                }
             }
             RowPred::IsNotNull(a) => !a.is_null(row),
         }
@@ -389,7 +389,10 @@ pub(crate) fn try_execute_fast_count_distinct_scalar(
                     op,
                     Op::LoadColumn { .. }
                         | Op::Store { .. }
-                        | Op::IsNullCheck { want_null: false, .. }
+                        | Op::IsNullCheck {
+                            want_null: false,
+                            ..
+                        }
                         | Op::Const { .. }
                 )
             });
@@ -415,10 +418,8 @@ pub(crate) fn try_execute_fast_count_distinct_scalar(
         if let Some(dcol) = reg.dictionary(table_name, col_name) {
             if dcol.n_rows() == batch.num_rows() {
                 let n_distinct = dcol.dictionary().len();
-                let out = crate::exec::engine_support::build_count_rows_batch(
-                    n_distinct,
-                    output_schema,
-                )?;
+                let out =
+                    crate::exec::engine_support::build_count_rows_batch(n_distinct, output_schema)?;
                 return Ok(Some(QueryHandle::from_record_batch(out)));
             }
         }
@@ -659,9 +660,8 @@ pub(crate) fn try_execute_fast_count_distinct_groupby(
             let pred_ref = pred.as_ref();
             let kc = &key_cols;
             handles.push(s.spawn(move || {
-                let mut buckets: Vec<Vec<(u32, i64)>> = (0..NUM_PARTS)
-                    .map(|_| Vec::new())
-                    .collect();
+                let mut buckets: Vec<Vec<(u32, i64)>> =
+                    (0..NUM_PARTS).map(|_| Vec::new()).collect();
                 let d_vals = d_arr.values();
                 for r in lo..hi {
                     if let Some(p) = pred_ref {
@@ -947,16 +947,8 @@ pub(crate) fn try_execute_fast_top_k(
         if let Some(batch) = single_batch(engine, table_name) {
             if batch.num_rows() >= 50_000 {
                 if let Some(res) = run_direct_topk(
-                    engine,
-                    table_name,
-                    batch,
-                    pred_spec,
-                    &sort_cols,
-                    descending,
-                    k_total,
-                    offset,
-                    outer_proj,
-                    sort_in,
+                    engine, table_name, batch, pred_spec, &sort_cols, descending, k_total, offset,
+                    outer_proj, sort_in,
                 )? {
                     return Ok(Some(QueryHandle::from_record_batch(res)));
                 }
@@ -972,7 +964,8 @@ pub(crate) fn try_execute_fast_top_k(
                 let col = child.column(sc_idx);
                 if col.null_count() == 0 {
                     let indices_opt: Option<Vec<u32>> = if let Some(a) = as_i64_like(col.as_ref()) {
-                        let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(k_total + 1);
+                        let mut heap: BinaryHeap<TopKEntry> =
+                            BinaryHeap::with_capacity(k_total + 1);
                         for r in 0..child.num_rows() {
                             let entry = TopKEntry {
                                 key: SortKeyVal::I64(a.value(r)),
@@ -990,7 +983,8 @@ pub(crate) fn try_execute_fast_top_k(
                         v.sort();
                         Some(v.into_iter().skip(offset).map(|e| e.row).collect())
                     } else if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
-                        let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(k_total + 1);
+                        let mut heap: BinaryHeap<TopKEntry> =
+                            BinaryHeap::with_capacity(k_total + 1);
                         for r in 0..child.num_rows() {
                             let entry = TopKEntry {
                                 key: SortKeyVal::I32(a.value(r)),
@@ -1014,9 +1008,11 @@ pub(crate) fn try_execute_fast_top_k(
                         let idx_arr = UInt32Array::from(idxs);
                         let mut out_cols: Vec<ArrayRef> = Vec::with_capacity(child.num_columns());
                         for c in child.columns() {
-                            out_cols.push(take(c.as_ref(), &idx_arr, None).map_err(|e| {
-                                BoltError::Other(format!("fast_topk take: {e}"))
-                            })?);
+                            out_cols.push(
+                                take(c.as_ref(), &idx_arr, None).map_err(|e| {
+                                    BoltError::Other(format!("fast_topk take: {e}"))
+                                })?,
+                            );
                         }
                         let taken = RecordBatch::try_new(child.schema(), out_cols)
                             .map_err(|e| BoltError::Other(format!("fast_topk batch: {e}")))?;
@@ -1027,10 +1023,8 @@ pub(crate) fn try_execute_fast_top_k(
             }
         }
         // Child was already executed; fall back to normal sort + limit on it.
-        let sorted = crate::exec::sort::execute_sort(
-            QueryHandle::from_record_batch(child),
-            sort_exprs,
-        )?;
+        let sorted =
+            crate::exec::sort::execute_sort(QueryHandle::from_record_batch(child), sort_exprs)?;
         let projected = apply_outer_col_proj(sorted.into_record_batch(), outer_proj)?;
         return crate::exec::limit::execute_limit(
             QueryHandle::from_record_batch(projected),
@@ -1817,19 +1811,11 @@ pub(crate) fn try_execute_fast_table_agg(
     {
         match fa {
             FastAgg::CountRow => {
-                fields.push(ArrowField::new(
-                    f.name.clone(),
-                    ArrowDataType::Int64,
-                    false,
-                ));
+                fields.push(ArrowField::new(f.name.clone(), ArrowDataType::Int64, false));
                 cols.push(Arc::new(Int64Array::from(grp_cnts.clone())));
             }
             FastAgg::SumI32(_) => {
-                fields.push(ArrowField::new(
-                    f.name.clone(),
-                    ArrowDataType::Int64,
-                    true,
-                ));
+                fields.push(ArrowField::new(f.name.clone(), ArrowDataType::Int64, true));
                 cols.push(Arc::new(Int64Array::from(std::mem::take(&mut agg_sums[j]))));
             }
             FastAgg::AvgI32(_) | FastAgg::AvgUtf8Len(_) => {
@@ -1941,8 +1927,11 @@ pub(crate) fn try_execute_fast_highcard_agg(
         let vs = sa.values();
         let va = aa.values();
 
+        type HighCardRow = (i64, i32, i32, i32);
+        type HighCardOut = (i64, i32, i64, i64, f64);
+
         // Partition (k0, k1, s, a) into 16 partitions in parallel.
-        let per_thread: Vec<Vec<Vec<(i64, i32, i32, i32)>>> = std::thread::scope(|s| {
+        let per_thread: Vec<Vec<Vec<HighCardRow>>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(n_t);
             for t in 0..n_t {
                 let lo = t * chunk;
@@ -1954,9 +1943,8 @@ pub(crate) fn try_execute_fast_highcard_agg(
                     } else {
                         (hi - lo) / NUM_PARTS + 64
                     };
-                    let mut buckets: Vec<Vec<(i64, i32, i32, i32)>> = (0..NUM_PARTS)
-                        .map(|_| Vec::with_capacity(cap))
-                        .collect();
+                    let mut buckets: Vec<Vec<(i64, i32, i32, i32)>> =
+                        (0..NUM_PARTS).map(|_| Vec::with_capacity(cap)).collect();
                     for r in lo..hi {
                         if let Some((fa, op, ts)) = sf {
                             if fa.is_null(r) || !cmp_ord(fa.value(r).cmp(ts.as_str()), *op) {
@@ -1974,14 +1962,13 @@ pub(crate) fn try_execute_fast_highcard_agg(
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
 
-        let part_outs: Vec<Vec<(i64, i32, i64, i64, f64)>> = std::thread::scope(|s| {
+        let part_outs: Vec<Vec<HighCardOut>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(NUM_PARTS);
             for p in 0..NUM_PARTS {
                 let pt = &per_thread;
                 handles.push(s.spawn(move || {
                     let est: usize = pt.iter().map(|b| b[p].len()).sum();
-                    let mut map: AHashMap<(i64, i32), (i64, i64, i64)> =
-                        fx_map_cap(est);
+                    let mut map: AHashMap<(i64, i32), (i64, i64, i64)> = fx_map_cap(est);
                     for b in pt {
                         for &(k0, k1, sv, av) in &b[p] {
                             let e = map.entry((k0, k1)).or_insert((0, 0, 0));
@@ -2119,18 +2106,30 @@ pub(crate) fn try_execute_fast_highcard_agg(
             match col_dt {
                 DataType::Int32 => {
                     let v: Vec<i32> = base_v.iter().map(|&x| x.wrapping_add(off as i32)).collect();
-                    fields.push(ArrowField::new(f[i].name.clone(), ArrowDataType::Int32, false));
+                    fields.push(ArrowField::new(
+                        f[i].name.clone(),
+                        ArrowDataType::Int32,
+                        false,
+                    ));
                     cols.push(Arc::new(Int32Array::from(v)));
                 }
                 DataType::Int64 => {
                     let v: Vec<i64> = base_v.iter().map(|&x| i64::from(x) + off).collect();
-                    fields.push(ArrowField::new(f[i].name.clone(), ArrowDataType::Int64, false));
+                    fields.push(ArrowField::new(
+                        f[i].name.clone(),
+                        ArrowDataType::Int64,
+                        false,
+                    ));
                     cols.push(Arc::new(Int64Array::from(v)));
                 }
                 _ => return Ok(None),
             }
         }
-        fields.push(ArrowField::new(f[4].name.clone(), ArrowDataType::Int64, false));
+        fields.push(ArrowField::new(
+            f[4].name.clone(),
+            ArrowDataType::Int64,
+            false,
+        ));
         cols.push(Arc::new(Int64Array::from(cnt_v)));
         let out = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), cols)
             .map_err(|e| BoltError::Other(format!("fast_highcard_agg q35 batch: {e}")))?;
@@ -2150,7 +2149,9 @@ fn extract_single_i32_linear_offsets(pre: &KernelSpec, group_by: &[usize]) -> Op
     let mut out_offs: AHashMap<usize, i64> = fx_map();
     for op in &pre.ops {
         match op {
-            Op::LoadColumn { dst, col_idx: 0, .. } => {
+            Op::LoadColumn {
+                dst, col_idx: 0, ..
+            } => {
                 regs.insert(dst.0, Lin::ColPlus(0));
             }
             Op::Const { dst, lit } => {
@@ -2266,11 +2267,17 @@ fn extract_pre_dict_filter<'a>(
                 };
                 if let (Some(&lv), Some(&rv)) = (regs.get(&lhs.0), regs.get(&rhs.0)) {
                     if let RegVal::Cmp(ci, op, code) = lv {
-                        if code > 0 && matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && is_not_null_guard(ci, rv) {
+                        if code > 0
+                            && matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+                            && is_not_null_guard(ci, rv)
+                        {
                             regs.insert(dst.0, lv);
                         }
                     } else if let RegVal::Cmp(ci, op, code) = rv {
-                        if code > 0 && matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && is_not_null_guard(ci, lv) {
+                        if code > 0
+                            && matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+                            && is_not_null_guard(ci, lv)
+                        {
                             regs.insert(dst.0, rv);
                         }
                     }
@@ -2474,8 +2481,8 @@ pub(crate) fn try_execute_fast_multi_agg_groupby(
             let pt = &per_thread;
             let aggs_ref = &ma_aggs;
             handles.push(s.spawn(move || {
-                let mut map: AHashMap<i32, (i64, Vec<i64>, Vec<i64>, Vec<AHashSet<i64>>)> =
-                    fx_map();
+                type MaState = (i64, Vec<i64>, Vec<i64>, Vec<AHashSet<i64>>);
+                let mut map: AHashMap<i32, MaState> = fx_map();
                 for tb in pt {
                     for &r_u32 in &tb[p] {
                         let r = r_u32 as usize;
@@ -2532,8 +2539,7 @@ pub(crate) fn try_execute_fast_multi_agg_groupby(
     });
 
     let groups: Vec<PartGroup> = part_outs.into_iter().flatten().collect();
-    let arrow_schema =
-        crate::exec::schema_convert::plan_schema_to_arrow_schema(&cd.result_schema)?;
+    let arrow_schema = crate::exec::schema_convert::plan_schema_to_arrow_schema(&cd.result_schema)?;
     let mut out_cols: Vec<ArrayRef> = Vec::with_capacity(cd.output_layout.len());
 
     for (out_idx, out) in cd.output_layout.iter().enumerate() {
@@ -2683,9 +2689,17 @@ fn try_gpu_dict_count_star(
             right,
         }) => {
             if let Some(k) = extract_excl(left) {
-                if is_null_guard(right) { k } else { return Ok(None); }
+                if is_null_guard(right) {
+                    k
+                } else {
+                    return Ok(None);
+                }
             } else if let Some(k) = extract_excl(right) {
-                if is_null_guard(left) { k } else { return Ok(None); }
+                if is_null_guard(left) {
+                    k
+                } else {
+                    return Ok(None);
+                }
             } else {
                 return Ok(None);
             }
@@ -2828,4 +2842,281 @@ L_DONE:\n\
     )
     .map_err(|e| BoltError::Other(format!("fast_gpu_dict_hist batch: {e}")))?;
     Ok(Some(QueryHandle::from_record_batch(out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::logical_plan::Field;
+    use crate::plan::physical_plan::{ColumnIO, Reg};
+
+    #[test]
+    fn fx_hasher_and_hash_bytes_cover_all_lengths() {
+        let mut h = FxHasher::default();
+        h.write(b"");
+        h.write(b"abc");
+        h.write(b"abcd");
+        h.write(b"abcdefgh");
+        h.write(b"abcdefghijklmnop123");
+        h.write_u32(42);
+        h.write_u64(99);
+        h.write_i32(-7);
+        h.write_i64(-123456);
+        assert_ne!(h.finish(), 0);
+
+        for sample in [
+            &b""[..],
+            b"a",
+            b"abcd",
+            b"abcdefgh",
+            b"https://example.com/search?q=bolt",
+        ] {
+            let a = hash_bytes(sample);
+            let b = hash_bytes(sample);
+            assert_eq!(a, b);
+        }
+        assert_ne!(hash_bytes(b"hello"), hash_bytes(b"world"));
+        assert_ne!(splitmix64(1), splitmix64(2));
+    }
+
+    #[test]
+    fn cmp_ord_and_row_pred_evaluate_all_variants() {
+        assert!(cmp_ord(Ordering::Equal, BinaryOp::Eq));
+        assert!(cmp_ord(Ordering::Less, BinaryOp::NotEq));
+        assert!(cmp_ord(Ordering::Less, BinaryOp::Lt));
+        assert!(cmp_ord(Ordering::Equal, BinaryOp::LtEq));
+        assert!(cmp_ord(Ordering::Greater, BinaryOp::Gt));
+        assert!(cmp_ord(Ordering::Equal, BinaryOp::GtEq));
+        assert!(!cmp_ord(Ordering::Equal, BinaryOp::Add));
+
+        let i32_arr = Int32Array::from(vec![Some(10), Some(20), None]);
+        let i64_arr = Int64Array::from(vec![Some(100), Some(200), None]);
+        let d32_arr = Date32Array::from(vec![Some(15_000), Some(16_000), None]);
+        let str_arr = StringArray::from(vec![Some("foo google bar"), Some("baz"), None]);
+
+        let p_i32 = RowPred::I32Cmp(&i32_arr, BinaryOp::Gt, 15);
+        assert!(!p_i32.eval(0));
+        assert!(p_i32.eval(1));
+        assert!(!p_i32.eval(2));
+
+        let p_i64 = RowPred::I64Cmp(&i64_arr, BinaryOp::LtEq, 100);
+        assert!(p_i64.eval(0));
+        assert!(!p_i64.eval(1));
+        assert!(!p_i64.eval(2));
+
+        let p_d32 = RowPred::Date32Cmp(&d32_arr, BinaryOp::Eq, 15_000);
+        assert!(p_d32.eval(0));
+        assert!(!p_d32.eval(1));
+
+        let p_str = RowPred::Utf8Cmp(&str_arr, BinaryOp::NotEq, "baz".to_string());
+        assert!(p_str.eval(0));
+        assert!(!p_str.eval(1));
+        assert!(!p_str.eval(2));
+
+        let p_like = RowPred::Utf8LikeSubstr(&str_arr, "google".to_string(), false);
+        assert!(p_like.eval(0));
+        assert!(!p_like.eval(1));
+        assert!(!p_like.eval(2));
+
+        let p_nlike = RowPred::Utf8LikeSubstr(&str_arr, "google".to_string(), true);
+        assert!(!p_nlike.eval(0));
+        assert!(p_nlike.eval(1));
+        assert!(!p_nlike.eval(2));
+
+        let p_nn = RowPred::IsNotNull(&str_arr);
+        assert!(p_nn.eval(0));
+        assert!(!p_nn.eval(2));
+
+        let p_and = RowPred::And(Box::new(p_d32), Box::new(p_like));
+        assert!(p_and.eval(0));
+        assert!(!p_and.eval(1));
+
+        let p_or = RowPred::Or(Box::new(p_i32), Box::new(p_i64));
+        assert!(p_or.eval(0));
+        assert!(p_or.eval(1));
+        assert!(!p_or.eval(2));
+    }
+
+    #[test]
+    fn topk_entry_and_i64_like_ordering() {
+        let mut asc = [
+            TopKEntry {
+                key: SortKeyVal::I64(30),
+                row: 0,
+                descending: false,
+            },
+            TopKEntry {
+                key: SortKeyVal::I64(10),
+                row: 1,
+                descending: false,
+            },
+            TopKEntry {
+                key: SortKeyVal::I64(20),
+                row: 2,
+                descending: false,
+            },
+        ];
+        asc.sort();
+        assert_eq!(asc.iter().map(|e| e.row).collect::<Vec<_>>(), vec![1, 2, 0]);
+
+        let mut desc = [
+            TopKEntry {
+                key: SortKeyVal::I32(1),
+                row: 0,
+                descending: true,
+            },
+            TopKEntry {
+                key: SortKeyVal::I32(3),
+                row: 1,
+                descending: true,
+            },
+        ];
+        desc.sort();
+        assert_eq!(desc[0].row, 1);
+
+        assert!(SortKeyVal::Str("a".into()) < SortKeyVal::Str("b".into()));
+        assert!(SortKeyVal::I64Str(1, "a".into()) < SortKeyVal::I64Str(1, "b".into()));
+
+        let a_i64 = Int64Array::from(vec![7, 8]);
+        let a_ns = TimestampNanosecondArray::from(vec![10, 20]);
+        let a_us = TimestampMicrosecondArray::from(vec![30, 40]);
+        let a_ms = TimestampMillisecondArray::from(vec![50, 60]);
+        let a_s = TimestampSecondArray::from(vec![70, 80]);
+        let a_i32 = Int32Array::from(vec![1, 2]);
+        for (arr, exp) in [
+            (&a_i64 as &dyn Array, 7),
+            (&a_ns as &dyn Array, 10),
+            (&a_us as &dyn Array, 30),
+            (&a_ms as &dyn Array, 50),
+            (&a_s as &dyn Array, 70),
+        ] {
+            let wrap = as_i64_like(arr).expect("i64-like");
+            assert_eq!(wrap.value(0), exp);
+            assert_eq!(wrap.null_count(), 0);
+        }
+        assert!(as_i64_like(&a_i32).is_none());
+    }
+
+    #[test]
+    fn unwrap_direct_scan_and_outer_proj_and_linear_offsets() {
+        let sp = PhysicalPlan::StringProject {
+            table: "hits".into(),
+            outputs: vec![StringProjectOutput::Passthrough {
+                source: "url".into(),
+            }],
+            output_schema: Schema {
+                fields: vec![Field {
+                    name: "url".into(),
+                    dtype: DataType::Utf8,
+                    nullable: false,
+                }],
+            },
+        };
+        let like_node = PhysicalPlan::StringLikeFilter {
+            input: Box::new(sp.clone()),
+            table: "hits".into(),
+            column: "url".into(),
+            literal: b"google".to_vec(),
+            mode: crate::jit::string_kernel::LikeMode::Contains,
+            negated: false,
+        };
+        let (tbl, pred) = unwrap_direct_scan_for_topk(&like_node).expect("unwrap like");
+        assert_eq!(tbl, "hits");
+        assert!(matches!(
+            pred,
+            Some(TopKPred::LikeContains { col: "url", .. })
+        ));
+
+        let filter_node = PhysicalPlan::Filter {
+            input: Box::new(sp),
+            predicate: Expr::Binary {
+                left: Box::new(Expr::Column("url".into())),
+                op: BinaryOp::NotEq,
+                right: Box::new(Expr::Literal(Literal::Utf8(String::new()))),
+            },
+        };
+        let (tbl2, pred2) = unwrap_direct_scan_for_topk(&filter_node).expect("unwrap filter");
+        assert_eq!(tbl2, "hits");
+        assert!(matches!(pred2, Some(TopKPred::Expr(_))));
+
+        // Outer column projection
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("a", ArrowDataType::Int32, false),
+                ArrowField::new("b", ArrowDataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+        let out_schema = Schema {
+            fields: vec![Field {
+                name: "b_alias".into(),
+                dtype: DataType::Int64,
+                nullable: true,
+            }],
+        };
+        let exprs = [Expr::Alias(
+            Box::new(Expr::Column("b".into())),
+            "b_alias".into(),
+        )];
+        let proj = apply_outer_col_proj(batch, Some((&exprs, &out_schema))).unwrap();
+        assert_eq!(proj.num_columns(), 1);
+        assert_eq!(proj.schema().field(0).name(), "b_alias");
+
+        // Linear offsets extraction (Q35 shape: c, c-1, c-2, c-3)
+        let pre = KernelSpec {
+            inputs: vec![ColumnIO {
+                name: "clientip".into(),
+                dtype: DataType::Int32,
+            }],
+            outputs: vec![
+                ColumnIO {
+                    name: "k0".into(),
+                    dtype: DataType::Int32,
+                },
+                ColumnIO {
+                    name: "k1".into(),
+                    dtype: DataType::Int32,
+                },
+            ],
+            ops: vec![
+                Op::LoadColumn {
+                    dst: Reg(0),
+                    col_idx: 0,
+                    dtype: DataType::Int32,
+                },
+                Op::Const {
+                    dst: Reg(1),
+                    lit: Literal::Int32(1),
+                },
+                Op::Binary {
+                    dst: Reg(2),
+                    op: BinaryOp::Sub,
+                    lhs: Reg(0),
+                    rhs: Reg(1),
+                    dtype: DataType::Int32,
+                    result_dtype: DataType::Int32,
+                },
+                Op::Store {
+                    src: Reg(0),
+                    col_idx: 0,
+                    dtype: DataType::Int32,
+                },
+                Op::Store {
+                    src: Reg(2),
+                    col_idx: 1,
+                    dtype: DataType::Int32,
+                },
+            ],
+            predicate: None,
+            register_count: 3,
+            input_has_validity: vec![false],
+            output_has_validity: vec![],
+        };
+        let offs = extract_single_i32_linear_offsets(&pre, &[0, 1]).expect("offsets");
+        assert_eq!(offs, vec![0, -1]);
+    }
 }

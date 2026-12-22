@@ -37,6 +37,7 @@ mod engine_streaming_impl;
 mod engine_string_impl;
 pub(crate) mod engine_txn;
 pub(crate) mod engine_views;
+pub(crate) mod fast_olap;
 /// Shared async-memcpy / pinned-host-buffer helpers for executors.
 /// Lifted out of `exec::aggregate` so filter, GROUP BY, joins
 /// and friends can adopt the same `(slice, &stream) -> GpuVec<T>` shape
@@ -55,7 +56,6 @@ pub mod module_cache;
 /// `plan_schema_to_arrow_schema` definitions across the executors.
 pub(crate) mod schema_convert;
 pub mod session;
-pub(crate) mod fast_olap;
 pub(crate) mod spill;
 pub(crate) mod star_join_agg;
 pub mod string_col;

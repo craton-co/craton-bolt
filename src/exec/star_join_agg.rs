@@ -72,7 +72,7 @@ pub(crate) fn try_execute_star_join_agg(
     #[cfg(feature = "cuda-stub")]
     {
         let _ = (engine, input, aggregate);
-        return Ok(None);
+        Ok(None)
     }
 
     #[cfg(not(feature = "cuda-stub"))]
@@ -397,7 +397,10 @@ fn eval_dim_cmp(
             dcol.dictionary().get((target_i64 - 1) as usize)?.clone()
         };
         let col_idx = batch.schema().index_of(orig_col).ok()?;
-        let a = batch.column(col_idx).as_any().downcast_ref::<StringArray>()?;
+        let a = batch
+            .column(col_idx)
+            .as_any()
+            .downcast_ref::<StringArray>()?;
         let mut out = vec![false; n];
         for (i, o) in out.iter_mut().enumerate() {
             if !a.is_null(i) {
@@ -1019,11 +1022,8 @@ fn execute_star_join_agg_gpu(
     let cache_key = format!(
         "v1|fl={fact_layouts:?}|fp={fact_preds:?}|d={dim_specs:?}|ae={agg_expr_indices:?}|gc={group_cards:?}|sh={use_shmem}"
     );
-    let module = crate::exec::module_cache::get_or_build_module(
-        "star_join_agg",
-        cache_key,
-        None,
-        || {
+    let module =
+        crate::exec::module_cache::get_or_build_module("star_join_agg", cache_key, None, || {
             Ok(emit_star_join_agg_ptx(
                 &fact_layouts,
                 &fact_preds,
@@ -1033,8 +1033,7 @@ fn execute_star_join_agg_gpu(
                 total_slots,
                 use_shmem,
             ))
-        },
-    )?;
+        })?;
     let func = module.function("bolt_star_join_agg")?;
 
     let g_sum = GpuVec::<i64>::zeros(total_slots)?;
@@ -1062,7 +1061,8 @@ fn execute_star_join_agg_gpu(
     let mut out_sum_ptr = g_sum.device_ptr();
     let mut out_cnt_ptr = g_cnt.device_ptr();
 
-    let mut params: Vec<*mut c_void> = Vec::with_capacity(3 + fact_ptrs.len() + built_dims.len() * 3);
+    let mut params: Vec<*mut c_void> =
+        Vec::with_capacity(3 + fact_ptrs.len() + built_dims.len() * 3);
     params.push(&mut n_u32 as *mut u32 as *mut c_void);
     for p in &mut fact_ptrs {
         params.push(p as *mut CUdeviceptr as *mut c_void);

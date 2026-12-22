@@ -274,6 +274,7 @@ Generated from each file's `//!` summary line by `tests/doc_consistency_test.rs`
 | `src/exec/expr_agg.rs` | Host-side expression evaluator for aggregate inputs. |
 | `src/exec/extended_agg.rs` | Host-side aggregate execution for the dtypes the GPU reduction kernels don't cover: `Bool` (any aggregate) and `Utf8` (COUNT/MIN/MAX only). |
 | `src/exec/extended_store.rs` | Storage form of extended columns (see [`crate::plan::extended_types`]). |
+| `src/exec/fast_olap.rs` | Column-pruned parallel OLAP fast paths for wide analytical tables. |
 | `src/exec/filter.rs` | Host-side post-aggregate filter executor. |
 | `src/exec/gpu_compact.rs` | GPU-side filter compaction: prefix-scan + gather, end-to-end. |
 | `src/exec/gpu_compact_multipass.rs` | Multi-pass prefix-scan compaction. |
@@ -326,6 +327,7 @@ Generated from each file's `//!` summary line by `tests/doc_consistency_test.rs`
 | `src/exec/setops.rs` | `EXCEPT` / `INTERSECT` executor — host-side multiset set operations. |
 | `src/exec/sort.rs` | ORDER BY executor — host-side sort of a RecordBatch. |
 | `src/exec/spill.rs` | Spill files and hash partitioning for out-of-core execution. |
+| `src/exec/star_join_agg.rs` | Fused GPU Star-Schema Join + Aggregate executor. |
 | `src/exec/streaming.rs` | Morsel / chunk streaming abstractions for bounded, larger-than-VRAM execution. |
 | `src/exec/string_col.rs` | Device columns for non-primitive dtypes: `Bool` and `Utf8`. |
 | `src/exec/string_length.rs` | Executor for the fully-GPU `SELECT LENGTH(<utf8_col>)` projection ([`crate::plan::physical_plan::PhysicalPlan::StringLength`]). |
