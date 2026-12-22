@@ -55,6 +55,7 @@ pub mod module_cache;
 /// `plan_schema_to_arrow_schema` definitions across the executors.
 pub(crate) mod schema_convert;
 pub mod session;
+pub(crate) mod fast_olap;
 pub(crate) mod spill;
 pub(crate) mod star_join_agg;
 pub mod string_col;

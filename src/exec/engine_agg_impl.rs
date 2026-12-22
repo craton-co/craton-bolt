@@ -55,12 +55,15 @@ impl Engine {
         &self,
         cd: &crate::plan::sql_frontend::CountDistinctGroupByPlan,
     ) -> BoltResult<QueryHandle> {
-        // --- 1. Run the base subplan: [group_keys..., distinct_col]. ---
-        let base = self.run_subplan(cd.base.clone())?;
-
-        // --- 2 + 3. Group host-side and build the count-result batch. ---
-        let result =
-            host_count_distinct_groupby(&base, cd.group_key_names.len(), &cd.result_schema)?;
+        // --- 1-3. Fast column-pruned parallel COUNT(DISTINCT) GROUP BY ---
+        let result = match crate::exec::fast_olap::try_execute_fast_count_distinct_groupby(self, cd)?
+        {
+            Some(r) => r,
+            None => {
+                let base = self.run_subplan(cd.base.clone())?;
+                host_count_distinct_groupby(&base, cd.group_key_names.len(), &cd.result_schema)?
+            }
+        };
 
         // --- 4. Apply the optional HAVING / ORDER BY / LIMIT post-plan over the
         // result, bound under the reserved ephemeral name in the overlay (same
@@ -266,17 +269,23 @@ impl Engine {
         &self,
         cd: &crate::plan::sql_frontend::MultiAggGroupByPlan,
     ) -> BoltResult<QueryHandle> {
-        // --- 1. Run the base subplan: [group_keys..., agg_inputs...]. ---
-        let base = self.run_subplan(cd.base.clone())?;
+        let result = if let Some(fast) =
+            crate::exec::fast_olap::try_execute_fast_multi_agg_groupby(self, cd)?
+        {
+            fast
+        } else {
+            // --- 1. Run the base subplan: [group_keys..., agg_inputs...]. ---
+            let base = self.run_subplan(cd.base.clone())?;
 
-        // --- 2 + 3. Group + compute every aggregate host-side. ---
-        let result = host_multi_agg_groupby(
-            &base,
-            cd.n_keys,
-            &cd.aggs,
-            &cd.output_layout,
-            &cd.result_schema,
-        )?;
+            // --- 2 + 3. Group + compute every aggregate host-side. ---
+            host_multi_agg_groupby(
+                &base,
+                cd.n_keys,
+                &cd.aggs,
+                &cd.output_layout,
+                &cd.result_schema,
+            )?
+        };
 
         // --- 4. Optional HAVING / ORDER BY / LIMIT post-plan over the result. ---
         let post = match &cd.post {
