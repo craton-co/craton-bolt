@@ -1,0 +1,22 @@
+[package]
+name = "bolt_bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+craton-bolt = { path = "../..", default-features = false, features = ["cudarc", "storage"] }
+arrow = "53"
+arrow-array = "53"
+parquet = { version = "53", default-features = false, features = ["arrow", "snap", "flate2", "zstd", "lz4", "brotli"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.devopt]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16

@@ -1,0 +1,17 @@
+services:
+  bench:
+    build:
+      context: ../..
+      dockerfile: benchmarks/docker/Dockerfile.bench
+    volumes:
+      - bench-data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  bench-data:
