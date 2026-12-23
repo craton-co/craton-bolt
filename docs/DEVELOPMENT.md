@@ -92,7 +92,8 @@ Generated from `.github/workflows/*.yml` by `tests/doc_consistency_test.rs`
 | `ci.yml` | push, pull_request, schedule, workflow_dispatch | `gpu-integration` | gpu integration (self-hosted NVIDIA GPU) | `[self-hosted, gpu]` |
 | `ci.yml` | push, pull_request, schedule, workflow_dispatch | `arm64-check` | build & test (ubuntu-24.04-arm, cuda-stub) | `ubuntu-24.04-arm` |
 | `dco.yml` | pull_request | `dco-check` | DCO Sign-off Check | `ubuntu-latest` |
-| `release.yml` | push | `release` | release (publish to crates.io and GitHub Releases) | `ubuntu-latest` |
+| `release.yml` | push, workflow_dispatch | `release` | release (publish craton-bolt to crates.io and GitHub Releases) | `ubuntu-latest` |
+| `release.yml` | push, workflow_dispatch | `promote-and-publish-extensions` | promote extensions and publish all to crates.io | `ubuntu-latest` |
 <!-- ci-matrix:end -->
 
 ### CI truth table
