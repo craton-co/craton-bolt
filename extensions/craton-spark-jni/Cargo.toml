@@ -1,0 +1,40 @@
+[package]
+name = "craton-spark-jni"
+version = "0.1.1"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["Craton Software Company <opensource@craton.com.ar>"]
+description = "JNI native bridge between Apache Spark / CratonVM and the Craton Bolt GPU SQL engine"
+repository = "https://github.com/craton-co/craton-spark-jni"
+homepage = "https://craton.com.ar"
+documentation = "https://docs.rs/craton-spark-jni"
+readme = "README.md"
+keywords = ["spark", "jni", "cuda", "arrow", "gpu"]
+categories = ["api-bindings", "database"]
+exclude = ["docs/internal/", "target-*/", "*.dll", "*.so", "*.dylib"]
+
+[lib]
+name = "craton_spark_jni"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["cuda"]
+cuda = ["craton-bolt/cudarc", "craton-bolt/storage"]
+cuda-stub = ["craton-bolt/cuda-stub", "craton-bolt/storage"]
+
+[dependencies]
+craton-bolt = { path = "../..", version = "0.16.2", default-features = false }
+arrow = { version = "53", features = ["ffi"] }
+arrow-array = "53"
+arrow-buffer = "53"
+arrow-schema = "53"
+arrow-select = "53"
+jni = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+parking_lot = "0.12"
+thiserror = "1"
+bytemuck = "1"
+libc = "0.2"
+log = "0.4"

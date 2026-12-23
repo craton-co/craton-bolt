@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Build & Test (cuda-stub)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout craton-spark
+        uses: actions/checkout@v4
+        with:
+          path: craton-spark
+
+      - name: Checkout craton-spark-jni
+        uses: actions/checkout@v4
+        with:
+          repository: craton-co/craton-spark-jni
+          path: craton-spark-jni
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            craton-spark-jni/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('craton-spark-jni/Cargo.lock', 'craton-spark-jni/Cargo.toml') }}
+
+      - name: Build craton-spark-jni (cuda-stub)
+        working-directory: craton-spark-jni
+        run: cargo build --release --no-default-features --features cuda-stub
+
+      - name: Run Maven tests (cuda-stub)
+        working-directory: craton-spark
+        run: mvn -B -Pcuda-stub test
+
+      - name: Package shaded plugin JAR
+        working-directory: craton-spark
+        run: mvn -B package -DskipTests

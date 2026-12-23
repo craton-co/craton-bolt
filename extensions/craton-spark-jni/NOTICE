@@ -1,0 +1,30 @@
+craton-spark-jni
+Copyright 2026 Craton Software Company (https://craton.com.ar)
+
+This product includes software developed at
+Craton Software Company (https://craton.com.ar).
+
+The `craton-spark-jni` source code in this repository is licensed under the
+Apache License, Version 2.0 (see LICENSE).
+
+-------------------------------------------------------------------------------
+Third-Party Dependencies and Licensing Notice
+-------------------------------------------------------------------------------
+
+Compiled artifacts and combined distributions of `craton-spark-jni` link
+against the following upstream projects:
+
+* Craton Bolt (`craton-bolt` 0.15.0)
+  Copyright 2025-2026 Craton Software Company (https://craton.com.ar)
+  Licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only).
+  Note: When building and distributing combined binaries (`libcraton_spark_jni`)
+  that statically or dynamically link `craton-bolt`, the terms of AGPL-3.0-only
+  apply to the combined work unless a separate commercial license has been
+  obtained from Craton Software Company.
+
+* Apache Arrow (`arrow`, `arrow-array`, `arrow-buffer`, `arrow-schema`, `arrow-select`)
+  Copyright 2016-2026 The Apache Software Foundation
+  Licensed under the Apache License, Version 2.0.
+
+* `jni` (jni-rs)
+  Licensed under the MIT License or the Apache License, Version 2.0.

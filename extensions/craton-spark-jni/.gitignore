@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+/target-*/
+lcov.info
+
+# Compiled shared / static libraries & debug symbols
+*.dll
+*.so
+*.so.*
+*.dylib
+*.pdb
+*.lib
+*.exp
+
+# IDE / Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Internal wave-review notes (excluded from public repo)
+/docs/internal/
+
+# OS
+.DS_Store
+Thumbs.db
