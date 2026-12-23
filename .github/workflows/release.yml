@@ -4,6 +4,17 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Extension version bump mode when craton-bolt version changes (auto|patch|minor)"
+        required: false
+        default: "auto"
+      dry_run:
+        description: "Run cargo publish --dry-run without publishing or pushing commits"
+        required: false
+        type: boolean
+        default: false
 
 # Pinned commit SHAs match repo hardening guards in tests/doc_consistency_test.rs.
 
@@ -12,10 +23,12 @@ env:
 
 jobs:
   release:
-    name: release (publish to crates.io and GitHub Releases)
+    name: release (publish craton-bolt to crates.io and GitHub Releases)
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      engine_version: ${{ steps.meta.outputs.engine_version }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -23,14 +36,107 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
 
-      - name: Publish to crates.io
+      - name: Read engine version
+        id: meta
+        run: |
+          ver="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          echo "engine_version=$ver" >> "$GITHUB_OUTPUT"
+          echo "craton-bolt version: $ver"
+
+      - name: Publish craton-bolt to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --no-default-features --features cuda-stub
+        run: |
+          ver="${{ steps.meta.outputs.engine_version }}"
+          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+            cargo publish --dry-run --no-default-features --features cuda-stub
+          elif curl -fsS "https://crates.io/api/v1/crates/craton-bolt/${ver}" >/dev/null 2>&1; then
+            echo "craton-bolt ${ver} is already published on crates.io; skipping."
+          else
+            cargo publish --no-default-features --features cuda-stub
+          fi
 
       - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
         env:
           GITHUB_TOKEN: ${{ secrets.CRATON_ORG_TOKEN }}
         run: |
           cargo package --no-default-features --features cuda-stub --no-verify
           gh release create "${{ github.ref_name }}" target/package/*.crate --title "${{ github.ref_name }}" --generate-notes
+
+  promote-and-publish-extensions:
+    name: promote extensions and publish all to crates.io
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          token: ${{ secrets.CRATON_ORG_TOKEN }}
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+
+      - name: Autopromote extension versions
+        run: |
+          bump_mode="${{ inputs.bump || 'auto' }}"
+          bash scripts/promote_extensions.sh --bump "$bump_mode"
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add extensions/
+            git commit -s -m "chore(release): promote extensions for craton-bolt ${{ needs.release.outputs.engine_version }}"
+            if [[ "${{ inputs.dry_run }}" != "true" ]]; then
+              git push origin HEAD:main
+            fi
+          fi
+
+      - name: Wait for craton-bolt on crates.io index
+        if: inputs.dry_run != true
+        run: |
+          ver="${{ needs.release.outputs.engine_version }}"
+          for i in $(seq 1 24); do
+            if curl -fsS "https://crates.io/api/v1/crates/craton-bolt/${ver}" >/dev/null 2>&1; then
+              echo "craton-bolt ${ver} is live on crates.io."
+              exit 0
+            fi
+            echo "Waiting for craton-bolt ${ver} on crates.io ($i/24)..."
+            sleep 5
+          done
+          echo "Timed out waiting for craton-bolt ${ver} on crates.io" >&2
+          exit 1
+
+      - name: Publish extension crates to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          publish_crate() {
+            local crate_name="$1"
+            local manifest="$2"
+            local extra_args="$3"
+            local ver
+            ver="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "${manifest}")"
+            if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+              echo ">>> Dry-run publishing ${crate_name} ${ver}"
+              cargo publish --dry-run --allow-dirty --manifest-path "${manifest}" ${extra_args}
+              return
+            fi
+            if curl -fsS "https://crates.io/api/v1/crates/${crate_name}/${ver}" >/dev/null 2>&1; then
+              echo ">>> ${crate_name} ${ver} already published on crates.io; skipping."
+              return
+            fi
+            echo ">>> Publishing ${crate_name} ${ver}"
+            cargo publish --allow-dirty --manifest-path "${manifest}" ${extra_args}
+          }
+
+          # Remove local monorepo [patch.crates-io] from duckdb-bolt during publish so crates.io resolves craton-bolt.
+          awk '/^\[patch\.crates-io\]/ { exit } { print }' extensions/duckdb-bolt/Cargo.toml > extensions/duckdb-bolt/Cargo.toml.pub
+          mv extensions/duckdb-bolt/Cargo.toml.pub extensions/duckdb-bolt/Cargo.toml
+
+          publish_crate "pg_bolt" "extensions/pg-bolt/Cargo.toml" "--no-default-features --features cuda-stub"
+          publish_crate "duckdb-bolt-core" "extensions/duckdb-bolt/Cargo.toml" "-p duckdb-bolt-core --no-default-features --features cuda-stub"
+          publish_crate "craton-spark-jni" "extensions/craton-spark-jni/Cargo.toml" "--no-default-features --features cuda-stub"
