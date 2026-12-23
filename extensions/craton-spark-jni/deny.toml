@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# deny.toml — cargo-deny configuration for craton-spark-jni.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "CC0-1.0",
+    "MPL-2.0",
+    "BSL-1.0",
+    # craton-bolt is licensed under AGPL-3.0-only.
+    "AGPL-3.0-only",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = []
+skip = []
+skip-tree = []
+
+[advisories]
+version = 2
+unmaintained = "all"
+yanked = "warn"
+ignore = [
+    # Transitive dependencies pinned by arrow/parquet 53.4.1 (via craton-bolt 0.15.0);
+    # craton-spark-jni does not invoke parquet/thrift/zstd streaming APIs directly.
+    "RUSTSEC-2024-0436", # paste unmaintained (parquet 53.4.1)
+    "RUSTSEC-2026-0543", # chrono unmaintained (arrow 53.4.1)
+    "RUSTSEC-2026-0435", # thrift 0.17.0 (parquet 53.4.1)
+    "RUSTSEC-2026-0391", # zstd 0.13.3 (parquet 53.4.1)
+    "RUSTSEC-2026-0403", # zstd-safe 7.2.1 (parquet 53.4.1)
+    "RUSTSEC-2026-0410", # zstd-sys 2.0.13 wasm32-only (parquet 53.4.1)
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

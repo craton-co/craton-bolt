@@ -4,6 +4,20 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-24
+
+### Performance
+- **Fused GPU Star-Schema Join + Aggregate (`exec::star_join_agg`)**: cuts SSB SF=10 geometric mean by **328×** (`5,521 ms` → `16.82 ms`, 13/13 verified against DuckDB).
+- **Column-Pruned Parallel OLAP Fast Paths + GPU Dict Histogram (`exec::fast_olap`)**: cuts ClickBench 5M geometric mean by **17.3×** (`186.13 ms` → `10.75 ms` across 33 passing queries), including fused `Limit(Sort(...))` GPU dictionary histograms (`Q12`, `Q33`), unordered `Limit(GROUP BY)` (`Q17`), and filtered high-cardinality `GROUP BY` (`Q31`, `Q32`).
+- **VRAM-Scaled `DeviceMemPool` Default Cap**: scales default device pool cap to 25% of GPU VRAM (`[512 MiB, 4 GiB]`), cutting 100M-row `scaling_benchmarks` to **`69.26 ms`** (`1.44 Gelem/s`, 5.2× faster than HeavyDB).
+- **Parallel `Utf8` Dictionary Encoding (`exec::dict_registry`, `cuda::dictionary`)**: removes redundant `estimate_distinct_count` pass, replaces per-key `Vec<i32>` buckets with borrowed `&str` `FxHasher`, and encodes `Utf8` columns in parallel across threads.
+
+### Fixed
+- Oriented reordered join keys in `join_reorder.rs`, relaxed GPU join build gate in `exec/join.rs`, and added ISO date/timestamp string literal coercion in `literal_coercion.rs`.
+
+### Repository
+- Added reproducible `benchmarks/` suite (SSB SF=10, ClickBench, DuckDB/Polars contenders, Docker GPU runner) and unified extensions (`extensions/pg-bolt`, `extensions/duckdb-bolt`, `extensions/craton-spark`, `extensions/craton-spark-jni`) into the monorepo with separate build workspaces.
+
 ## [0.16.1] - 2026-12-23
 
 ### Changed

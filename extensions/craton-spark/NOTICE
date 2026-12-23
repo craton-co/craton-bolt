@@ -1,0 +1,30 @@
+craton-spark
+Copyright 2026 Craton Software Company (https://craton.com.ar)
+
+This product includes software developed at
+Craton Software Company (https://craton.com.ar).
+
+The Scala and Java source code in `craton-spark` is licensed under the
+Apache License, Version 2.0 (see LICENSE).
+
+-------------------------------------------------------------------------------
+Third-Party Dependencies and Licensing Notice
+-------------------------------------------------------------------------------
+
+When packaged with or linked against `craton-spark-jni` (`libcraton_spark_jni`)
+and upstream `craton-bolt`:
+
+* `craton-spark-jni`
+  Copyright 2026 Craton Software Company (https://craton.com.ar)
+  Source code licensed under the Apache License, Version 2.0.
+
+* Craton Bolt (`craton-bolt` 0.16.0)
+  Copyright 2025-2026 Craton Software Company (https://craton.com.ar)
+  Licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only).
+  Note: Combined plugin distributions bundling `libcraton_spark_jni` compiled
+  with `craton-bolt` are subject to the terms of AGPL-3.0-only unless a
+  separate commercial license has been obtained from Craton Software Company.
+
+* Apache Spark and Apache Arrow (`arrow-c-data`, `arrow-vector`, `arrow-memory-netty`)
+  Copyright The Apache Software Foundation
+  Licensed under the Apache License, Version 2.0.

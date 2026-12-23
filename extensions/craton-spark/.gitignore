@@ -1,0 +1,30 @@
+# Build artifacts
+target/
+*.class
+*.jar
+*.war
+*.ear
+*.log
+
+# Spark runtime directories
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Native binaries (staged into target/classes/NATIVE during build/CI)
+src/main/resources/NATIVE/*/*.dll
+src/main/resources/NATIVE/*/*.so
+src/main/resources/NATIVE/*/*.dylib
+
+# Internal tracking docs (not published)
+docs/internal/
+
+# IDE & OS files
+.idea/
+*.iml
+.vscode/
+.settings/
+.project
+.classpath
+.DS_Store
+Thumbs.db

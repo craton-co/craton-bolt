@@ -1,0 +1,447 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>io.github.craton-co</groupId>
+    <artifactId>craton-spark-plugin_${scala.binary.version}</artifactId>
+    <version>0.1.1</version>
+    <packaging>jar</packaging>
+
+    <name>craton-spark-plugin</name>
+    <description>Apache Spark Catalyst columnar plugin and JNI bridge for Craton Bolt GPU SQL execution and CratonVM gpu4j interoperability.</description>
+    <url>https://github.com/craton-co/craton-spark</url>
+    <inceptionYear>2026</inceptionYear>
+
+    <organization>
+        <name>Craton Software Company</name>
+        <url>https://craton.com.ar</url>
+    </organization>
+
+    <licenses>
+        <license>
+            <name>Apache-2.0</name>
+            <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
+    <developers>
+        <developer>
+            <id>craton</id>
+            <name>Craton Software Company</name>
+            <email>opensource@craton.com.ar</email>
+            <organization>Craton Software Company</organization>
+            <organizationUrl>https://craton.com.ar</organizationUrl>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:https://github.com/craton-co/craton-spark.git</connection>
+        <developerConnection>scm:git:git@github.com:craton-co/craton-spark.git</developerConnection>
+        <url>https://github.com/craton-co/craton-spark</url>
+        <tag>v0.1.1</tag>
+    </scm>
+
+    <issueManagement>
+        <system>GitHub</system>
+        <url>https://github.com/craton-co/craton-spark/issues</url>
+    </issueManagement>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.release>17</maven.compiler.release>
+        <spark.version>3.5.3</spark.version>
+        <scala.version>2.12.20</scala.version>
+        <scala.binary.version>2.12</scala.binary.version>
+        <!-- Must match Spark 3.5.3's bundled Arrow version (12.0.1) to avoid binary mismatch -->
+        <arrow.version>12.0.1</arrow.version>
+        <hadoop.test.version>3.4.3</hadoop.test.version>
+        <netty.version>4.1.96.Final</netty.version>
+        <scalatest.version>3.2.19</scalatest.version>
+        <junit.jupiter.version>5.10.2</junit.jupiter.version>
+        <scalatestplus.junit5.version>3.2.19.0</scalatestplus.junit5.version>
+        <native.jni.dir>${project.basedir}/../craton-spark-jni</native.jni.dir>
+        <!-- Benchmarks are tagged and skipped by default; `mvn -Pbench test` runs them. -->
+        <scalatest.exclude.tags>ar.com.craton.spark.Benchmark</scalatest.exclude.tags>
+        <craton.bench.rows>100000</craton.bench.rows>
+        <native.release.dir>${native.jni.dir}/target/release</native.release.dir>
+        <native.os.arch>linux-x86_64</native.os.arch>
+        <jvm.opens.args>--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.cs=ALL-UNNAMED --add-opens=java.base/sun.security.action=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED -Djava.library.path=${native.release.dir}</jvm.opens.args>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- Keep Arrow 12.0.1's transitive netty-common aligned with Spark 3.5.3's netty-all 4.1.96.Final -->
+            <dependency>
+                <groupId>io.netty</groupId>
+                <artifactId>netty-bom</artifactId>
+                <version>${netty.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.scala-lang</groupId>
+            <artifactId>scala-library</artifactId>
+            <version>${scala.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.apache.spark</groupId>
+            <artifactId>spark-core_${scala.binary.version}</artifactId>
+            <version>${spark.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.spark</groupId>
+            <artifactId>spark-sql_${scala.binary.version}</artifactId>
+            <version>${spark.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.spark</groupId>
+            <artifactId>spark-catalyst_${scala.binary.version}</artifactId>
+            <version>${spark.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- Spark 3.5.3 bundles arrow-vector and arrow-memory-netty 12.0.1, but not arrow-c-data -->
+        <dependency>
+            <groupId>org.apache.arrow</groupId>
+            <artifactId>arrow-c-data</artifactId>
+            <version>${arrow.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.arrow</groupId>
+            <artifactId>arrow-vector</artifactId>
+            <version>${arrow.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.arrow</groupId>
+            <artifactId>arrow-memory-core</artifactId>
+            <version>${arrow.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.arrow</groupId>
+            <artifactId>arrow-memory-unsafe</artifactId>
+            <version>${arrow.version}</version>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- Hadoop 3.4.1 in test scope avoids Subject.getSubject UnsupportedOperationException on JDK 25 -->
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-client-api</artifactId>
+            <version>${hadoop.test.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-client-runtime</artifactId>
+            <version>${hadoop.test.version}</version>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- Test dependencies -->
+        <dependency>
+            <groupId>org.scalatest</groupId>
+            <artifactId>scalatest_${scala.binary.version}</artifactId>
+            <version>${scalatest.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${junit.jupiter.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.scalatestplus</groupId>
+            <artifactId>junit-5-10_${scala.binary.version}</artifactId>
+            <version>${scalatestplus.junit5.version}</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+            <!-- Stage prebuilt native library from sibling craton-spark-jni if present -->
+            <resource>
+                <directory>${native.release.dir}</directory>
+                <targetPath>NATIVE/${native.os.arch}</targetPath>
+                <filtering>false</filtering>
+                <includes>
+                    <include>craton_spark_jni.dll</include>
+                    <include>libcraton_spark_jni.so</include>
+                    <include>libcraton_spark_jni.dylib</include>
+                </includes>
+            </resource>
+        </resources>
+
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.13.0</version>
+                <configuration>
+                    <release>17</release>
+                </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>net.alchim31.maven</groupId>
+                <artifactId>scala-maven-plugin</artifactId>
+                <version>4.9.2</version>
+                <executions>
+                    <execution>
+                        <id>scala-compile-first</id>
+                        <phase>process-resources</phase>
+                        <goals>
+                            <goal>add-source</goal>
+                            <goal>compile</goal>
+                        </goals>
+                    </execution>
+                    <execution>
+                        <id>scala-test-compile</id>
+                        <phase>process-test-resources</phase>
+                        <goals>
+                            <goal>testCompile</goal>
+                        </goals>
+                    </execution>
+                </executions>
+                <configuration>
+                    <scalaVersion>${scala.version}</scalaVersion>
+                    <args>
+                        <arg>-deprecation</arg>
+                        <arg>-unchecked</arg>
+                        <arg>-feature</arg>
+                        <arg>-target:17</arg>
+                    </args>
+                    <javacArgs>
+                        <javacArg>--release</javacArg>
+                        <javacArg>17</javacArg>
+                    </javacArgs>
+                </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
+                <configuration>
+                    <argLine>-Xmx8g ${jvm.opens.args}</argLine>
+                </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>org.scalatest</groupId>
+                <artifactId>scalatest-maven-plugin</artifactId>
+                <version>2.2.0</version>
+                <configuration>
+                    <reportsDirectory>${project.build.directory}/surefire-reports</reportsDirectory>
+                    <junitxml>.</junitxml>
+                    <filereports>BoltSparkTestSuite.txt</filereports>
+                    <tagsToExclude>${scalatest.exclude.tags}</tagsToExclude>
+                    <systemProperties>
+                        <craton.bench.rows>${craton.bench.rows}</craton.bench.rows>
+                    </systemProperties>
+                    <argLine>-Xmx8g ${jvm.opens.args}</argLine>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>test</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-source-plugin</artifactId>
+                <version>3.3.1</version>
+                <executions>
+                    <execution>
+                        <id>attach-sources</id>
+                        <goals>
+                            <goal>jar-no-fork</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-javadoc-plugin</artifactId>
+                <version>3.11.2</version>
+                <configuration>
+                    <source>17</source>
+                    <failOnError>false</failOnError>
+                    <doclint>none</doclint>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>attach-javadocs</id>
+                        <goals>
+                            <goal>jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.5.3</version>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <artifactSet>
+                                <includes>
+                                    <include>io.github.craton-co:*</include>
+                                    <include>org.apache.arrow:arrow-c-data</include>
+                                </includes>
+                            </artifactSet>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <profile>
+            <id>os-windows-x86_64</id>
+            <activation>
+                <os>
+                    <family>windows</family>
+                    <arch>amd64</arch>
+                </os>
+            </activation>
+            <properties>
+                <native.os.arch>windows-x86_64</native.os.arch>
+            </properties>
+        </profile>
+        <profile>
+            <id>os-linux-x86_64</id>
+            <activation>
+                <os>
+                    <family>unix</family>
+                    <name>linux</name>
+                    <arch>amd64</arch>
+                </os>
+            </activation>
+            <properties>
+                <native.os.arch>linux-x86_64</native.os.arch>
+            </properties>
+        </profile>
+        <profile>
+            <id>os-linux-aarch64</id>
+            <activation>
+                <os>
+                    <family>unix</family>
+                    <name>linux</name>
+                    <arch>aarch64</arch>
+                </os>
+            </activation>
+            <properties>
+                <native.os.arch>linux-aarch64</native.os.arch>
+            </properties>
+        </profile>
+        <profile>
+            <id>os-osx-aarch64</id>
+            <activation>
+                <os>
+                    <family>mac</family>
+                    <arch>aarch64</arch>
+                </os>
+            </activation>
+            <properties>
+                <native.os.arch>osx-aarch64</native.os.arch>
+            </properties>
+        </profile>
+
+        <profile>
+            <id>bench</id>
+            <properties>
+                <scalatest.exclude.tags>none</scalatest.exclude.tags>
+            </properties>
+        </profile>
+
+        <profile>
+            <id>cuda-stub</id>
+            <properties>
+                <scalatest.exclude.tags>ar.com.craton.spark.Benchmark,ar.com.craton.spark.RequiresGpu</scalatest.exclude.tags>
+            </properties>
+        </profile>
+
+        <!-- Opt-in Spark 4.0 / Scala 2.13 profile; default build remains Spark 3.5.3 / Scala 2.12.20. -->
+        <profile>
+            <id>spark-4.0</id>
+            <properties>
+                <spark.version>4.0.0</spark.version>
+                <scala.version>2.13.16</scala.version>
+                <scala.binary.version>2.13</scala.binary.version>
+                <arrow.version>18.1.0</arrow.version>
+                <netty.version>4.1.118.Final</netty.version>
+            </properties>
+        </profile>
+
+        <profile>
+            <id>build-native</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.4.1</version>
+                        <executions>
+                            <execution>
+                                <id>cargo-build-release</id>
+                                <phase>generate-resources</phase>
+                                <goals>
+                                    <goal>exec</goal>
+                                </goals>
+                                <configuration>
+                                    <workingDirectory>${native.jni.dir}</workingDirectory>
+                                    <executable>cargo</executable>
+                                    <arguments>
+                                        <argument>build</argument>
+                                        <argument>--release</argument>
+                                    </arguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+</project>

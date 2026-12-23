@@ -1,0 +1,77 @@
+# syntax=docker/dockerfile:1.7
+# Executor runtime image for Apache Spark 3.5.3 on CratonVM (--jdk-only OpenJDK 21, --gpu)
+# with CUDA 12/13 driver compatibility and the Craton Bolt Spark plugin.
+
+ARG CUDA_BASE_IMAGE=nvidia/cuda:12.6.3-runtime-ubuntu24.04
+ARG SPARK_VERSION=3.5.3
+ARG HADOOP_PROFILE=hadoop3
+
+FROM ${CUDA_BASE_IMAGE} AS spark-fetch
+
+ARG SPARK_VERSION
+ARG HADOOP_PROFILE
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      tar \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL "https://archive.apache.org/dist/spark/spark-${SPARK_VERSION}/spark-${SPARK_VERSION}-bin-${HADOOP_PROFILE}.tgz" \
+      -o /tmp/spark.tgz \
+    && mkdir -p /opt/spark \
+    && tar -xzf /tmp/spark.tgz --strip-components=1 -C /opt/spark \
+    && rm -f /tmp/spark.tgz
+
+FROM ${CUDA_BASE_IMAGE}
+
+ARG SPARK_VERSION
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install OpenJDK 21 (backing CratonVM --jdk-only), tini, and runtime utilities.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      openjdk-21-jdk-headless \
+      ca-certificates \
+      libgomp1 \
+      procps \
+      tini \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Spark 3.5.3 runtime.
+COPY --from=spark-fetch /opt/spark /opt/spark
+
+# Install CratonVM (built with --features gpu-driver,java-bin-alias) and native Bolt JNI.
+# Provide build artifacts in Docker build context:
+#   - target/release/cratonvm (or prebuilt cratonvm binary)
+#   - target/craton-spark-plugin_2.12-0.1.0.jar
+#   - target/libcraton_spark_jni.so
+COPY cratonvm /opt/cratonvm/bin/cratonvm
+RUN chmod +x /opt/cratonvm/bin/cratonvm \
+    && ln -sf /opt/cratonvm/bin/cratonvm /opt/cratonvm/bin/java
+
+# The plugin JAR stays out of /opt/spark/jars: its Arrow MemoryUtil override must precede Spark's
+# arrow-memory-core, so submit with spark.{driver,executor}.extraClassPath=/opt/craton/craton-spark-plugin_2.12-0.1.0.jar.
+COPY craton-spark-plugin_2.12-0.1.0.jar /opt/craton/craton-spark-plugin_2.12-0.1.0.jar
+COPY libcraton_spark_jni.so /opt/craton/lib/libcraton_spark_jni.so
+
+ENV CRATONVM_JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+ENV JAVA_HOME=/opt/cratonvm
+ENV SPARK_HOME=/opt/spark
+ENV SPARK_LOCAL_DIRS=/tmp/spark-local
+ENV LD_LIBRARY_PATH=/opt/craton/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH}
+# Load this native library instead of the copy bundled in the JAR.
+ENV CRATON_SPARK_JNI_LIB_PATH=/opt/craton/lib/libcraton_spark_jni.so
+ENV PATH=/opt/cratonvm/bin:/opt/spark/bin:${PATH}
+
+# Default Spark plugin & GPU executor flags; override per spark-submit if needed.
+ENV SPARK_EXECUTOR_EXTRA_JAVA_OPTIONS="--gpu"
+
+RUN groupadd --system --gid 10001 spark \
+    && useradd --system --uid 10001 --gid spark --home-dir /opt/spark --shell /bin/bash spark \
+    && mkdir -p /tmp/spark-local /opt/spark/work-dir \
+    && chown -R spark:spark /tmp/spark-local /opt/spark/work-dir /opt/craton
+
+USER spark
+WORKDIR /opt/spark/work-dir
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/opt/spark/kubernetes/dockerfiles/spark/entrypoint.sh"]

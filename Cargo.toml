@@ -1,6 +1,6 @@
 [package]
 name = "craton-bolt"
-version = "0.16.1"
+version = "0.16.2"
 edition = "2021"
 description = "JIT-compiled GPU SQL engine — runtime PTX codegen with Rust-tracked CUDA memory safety"
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ categories   = ["database", "compilers"]
 # a dedicated CI matrix leg and pinned by the `msrv_is_consistent_across_repo`
 # document-consistency test, so this value cannot drift from the gate again.
 rust-version = "1.85"
-exclude      = ["target/*", ".idea/*", ".github/*", ".cargo", ".cargo/*", "kernels/*", ".claude/*", "tests/snapshots/*", "benches/data/*", "bolt_continue_prompt.md", "reviews", "reviews/*", "docs/internal", "docs/internal/*"]
+exclude      = ["target/*", ".idea/*", ".github/*", ".cargo", ".cargo/*", "kernels/*", ".claude/*", "tests/snapshots/*", "benches/data/*", "extensions/*", "benchmarks/*", "bolt_continue_prompt.md", "reviews", "reviews/*", "docs/internal", "docs/internal/*"]
 
 # --- Workspace shim ---------------------------------------------------------
 #
@@ -36,7 +36,7 @@ exclude      = ["target/*", ".idea/*", ".github/*", ".cargo", ".cargo/*", "kerne
 # workspace-shim explanation above.
 [workspace]
 members  = []
-exclude  = ["kernels", ".claude/worktrees"]
+exclude  = ["kernels", ".claude/worktrees", "extensions/pg-bolt", "extensions/duckdb-bolt", "extensions/craton-spark-jni", "benchmarks/runner"]
 
 [lib]
 name = "craton_bolt"
