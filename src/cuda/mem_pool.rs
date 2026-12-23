@@ -231,6 +231,17 @@ use crate::error::BoltResult;
 /// `CRATON_BOLT_POOL_MAX_BYTES` environment variable.
 const DEFAULT_MAX_POOLED_BYTES: usize = 512 * 1024 * 1024;
 
+/// Default pool byte cap: 25% of device VRAM clamped to `[512 MiB, 4 GiB]`
+/// when CUDA reports total VRAM, falling back to `DEFAULT_MAX_POOLED_BYTES`.
+fn default_max_pooled_bytes() -> usize {
+    #[cfg(not(feature = "cuda-stub"))]
+    if let Ok((_free, total)) = crate::cuda::cuda_sys::mem_get_info() {
+        let quarter = total / 4;
+        return quarter.clamp(DEFAULT_MAX_POOLED_BYTES, 4 * 1024 * 1024 * 1024);
+    }
+    DEFAULT_MAX_POOLED_BYTES
+}
+
 /// Default hard cap on the number of pooled blocks in any single bucket.
 /// Overridden by the `CRATON_BOLT_POOL_BUCKET_CAP` environment variable.
 const DEFAULT_MAX_BUCKET_ENTRIES: usize = 16;
@@ -1204,7 +1215,7 @@ impl DeviceMemPool {
             frees_since_reconcile: AtomicU64::new(0),
             max_pooled_bytes: read_env_usize(
                 "CRATON_BOLT_POOL_MAX_BYTES",
-                DEFAULT_MAX_POOLED_BYTES,
+                default_max_pooled_bytes(),
             ),
             max_bucket_entries: read_env_usize(
                 "CRATON_BOLT_POOL_BUCKET_CAP",

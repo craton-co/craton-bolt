@@ -897,6 +897,21 @@ pub(crate) fn try_execute_fast_top_k(
         _ => return Ok(None),
     };
 
+    // Unordered `Limit(AggregateOverInput)` (Q17): find first `limit` distinct
+    // `(Int64, Utf8)` groups, then count their exact occurrences in parallel.
+    if offset == 0 && limit <= 64 {
+        if let PhysicalPlan::AggregateOverInput {
+            input: agg_in,
+            aggregate,
+            ..
+        } = input
+        {
+            if let Some(res) = try_fast_unordered_limit_groupby(engine, agg_in, aggregate, limit)? {
+                return Ok(Some(res));
+            }
+        }
+    }
+
     // Unwrap optional outer column-only Project above Sort.
     let (outer_proj, sort_node): (Option<(&[Expr], &Schema)>, &PhysicalPlan) = match input {
         PhysicalPlan::Project {
@@ -953,6 +968,24 @@ pub(crate) fn try_execute_fast_top_k(
                     return Ok(Some(QueryHandle::from_record_batch(res)));
                 }
             }
+        }
+    }
+
+    // Fused `Limit(Sort([Project] -> AggregateOverInput))` over a dict-encoded
+    // Utf8 `GROUP BY` + `COUNT(*)` (Q12, Q33): run the GPU dict histogram and
+    // decode ONLY the winning Top-K strings (skips materialising ~1M strings).
+    #[cfg(not(feature = "cuda-stub"))]
+    if sort_cols.len() == 1 {
+        if let Some(res) = try_fast_topk_gpu_dict_count_star(
+            engine,
+            sort_in,
+            sort_cols[0],
+            descending,
+            k_total,
+            offset,
+            outer_proj,
+        )? {
+            return Ok(Some(res));
         }
     }
 
@@ -1618,13 +1651,18 @@ pub(crate) fn try_execute_fast_table_agg(
         && fast_aggs.len() == 1
         && matches!(fast_aggs[0], FastAgg::CountRow)
     {
+        let out_names = (
+            agg_spec.output_schema.fields[0].name.as_str(),
+            agg_spec.output_schema.fields[1].name.as_str(),
+        );
         if let Some(handle) = try_gpu_dict_count_star(
             engine,
             table,
             batch.num_rows(),
             group_col_names[0],
             pred_expr,
-            agg_spec,
+            out_names,
+            None,
         )? {
             return Ok(Some(handle));
         }
@@ -2266,18 +2304,19 @@ fn extract_pre_dict_filter<'a>(
                     )
                 };
                 if let (Some(&lv), Some(&rv)) = (regs.get(&lhs.0), regs.get(&rhs.0)) {
-                    if let RegVal::Cmp(ci, op, code) = lv {
-                        if code > 0
-                            && matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
-                            && is_not_null_guard(ci, rv)
-                        {
+                    let is_real_cmp = |v: RegVal| {
+                        matches!(
+                            v,
+                            RegVal::Cmp(_, BinaryOp::Eq | BinaryOp::NotEq, code) if code > 0
+                        )
+                    };
+                    if let RegVal::Cmp(ci, _, _) = lv {
+                        if is_real_cmp(lv) && is_not_null_guard(ci, rv) {
                             regs.insert(dst.0, lv);
                         }
-                    } else if let RegVal::Cmp(ci, op, code) = rv {
-                        if code > 0
-                            && matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
-                            && is_not_null_guard(ci, lv)
-                        {
+                    }
+                    if let RegVal::Cmp(ci, _, _) = rv {
+                        if is_real_cmp(rv) && is_not_null_guard(ci, lv) {
                             regs.insert(dst.0, rv);
                         }
                     }
@@ -2603,13 +2642,315 @@ pub(crate) fn try_execute_fast_multi_agg_groupby(
 // ---------------------------------------------------------------------------
 
 #[cfg(not(feature = "cuda-stub"))]
+fn try_fast_topk_gpu_dict_count_star(
+    engine: &Engine,
+    sort_in: &PhysicalPlan,
+    sort_col: &str,
+    descending: bool,
+    k_total: usize,
+    offset: usize,
+    outer_proj: Option<(&[Expr], &Schema)>,
+) -> BoltResult<Option<QueryHandle>> {
+    // Unwrap optional `Project([key, count AS alias])` over `AggregateOverInput`.
+    let (inner_proj, agg_over) = match sort_in {
+        PhysicalPlan::Project {
+            input,
+            exprs,
+            output_schema,
+        } => (Some((exprs.as_slice(), output_schema)), input.as_ref()),
+        other => (None, other),
+    };
+    let PhysicalPlan::AggregateOverInput {
+        input: agg_in,
+        aggregate,
+        ..
+    } = agg_over
+    else {
+        return Ok(None);
+    };
+    let PhysicalPlan::Aggregate {
+        pre: None,
+        aggregate: agg_spec,
+        ..
+    } = aggregate.as_ref()
+    else {
+        return Ok(None);
+    };
+    if agg_spec.group_by.len() != 1 || agg_spec.aggregates.len() != 1 {
+        return Ok(None);
+    }
+
+    // Unwrap `Project -> [Filter] -> StringProject(table)`.
+    let (proj_exprs, mid) = match agg_in.as_ref() {
+        PhysicalPlan::Project { input, exprs, .. } => (Some(exprs.as_slice()), input.as_ref()),
+        other => (None, other),
+    };
+    let (pred_expr, sp) = match mid {
+        PhysicalPlan::Filter { input, predicate } => (Some(predicate), input.as_ref()),
+        other => (None, other),
+    };
+    let PhysicalPlan::StringProject { table, outputs, .. } = sp else {
+        return Ok(None);
+    };
+    if !outputs
+        .iter()
+        .all(|o| matches!(o, StringProjectOutput::Passthrough { .. }))
+    {
+        return Ok(None);
+    }
+    let Some(batch) = single_batch(engine, table) else {
+        return Ok(None);
+    };
+    if batch.num_rows() < 50_000 {
+        return Ok(None);
+    }
+
+    let mut alias_map: AHashMap<&str, &Expr> = fx_map();
+    if let Some(exprs) = proj_exprs {
+        for e in exprs {
+            if let Expr::Alias(inner, name) = e {
+                alias_map.insert(name.as_str(), inner.as_ref());
+            }
+        }
+    }
+    let is_count_row = match &agg_spec.aggregates[0] {
+        AggregateExpr::Count(Expr::Literal(_)) => true,
+        AggregateExpr::Count(Expr::Column(c)) => {
+            matches!(alias_map.get(c.as_str()), Some(Expr::Literal(_)))
+        }
+        _ => false,
+    };
+    if !is_count_row {
+        return Ok(None);
+    }
+
+    let Some(key_io) = agg_spec.inputs.get(agg_spec.group_by[0]) else {
+        return Ok(None);
+    };
+    let raw_key_name = key_io.name.as_str();
+    let group_col = match alias_map.get(raw_key_name) {
+        Some(Expr::Column(c)) => c.as_str(),
+        None => raw_key_name,
+        _ => return Ok(None),
+    };
+
+    // Confirm `sort_col` refers to the count output column, and resolve final output names.
+    let (key_out_name, cnt_out_name): (&str, &str) = if let Some((exprs, out_s)) = inner_proj {
+        if exprs.len() != 2 || out_s.fields.len() != 2 {
+            return Ok(None);
+        }
+        let f_key = agg_spec.output_schema.fields[0].name.as_str();
+        let f_cnt = agg_spec.output_schema.fields[1].name.as_str();
+        fn col_of(e: &Expr) -> Option<&str> {
+            let mut cur = e;
+            while let Expr::Alias(inner, _) = cur {
+                cur = inner;
+            }
+            match cur {
+                Expr::Column(c) => Some(c.as_str()),
+                _ => None,
+            }
+        }
+        if col_of(&exprs[0]) != Some(f_key) || col_of(&exprs[1]) != Some(f_cnt) {
+            return Ok(None);
+        }
+        (out_s.fields[0].name.as_str(), out_s.fields[1].name.as_str())
+    } else {
+        (
+            agg_spec.output_schema.fields[0].name.as_str(),
+            agg_spec.output_schema.fields[1].name.as_str(),
+        )
+    };
+    if sort_col != cnt_out_name {
+        return Ok(None);
+    }
+
+    let Some(handle) = try_gpu_dict_count_star(
+        engine,
+        table,
+        batch.num_rows(),
+        group_col,
+        pred_expr,
+        (key_out_name, cnt_out_name),
+        Some((descending, k_total, offset)),
+    )?
+    else {
+        return Ok(None);
+    };
+    let final_batch = apply_outer_col_proj(handle.into_record_batch(), outer_proj)?;
+    Ok(Some(QueryHandle::from_record_batch(final_batch)))
+}
+
+/// Fast unordered `Limit(AggregateOverInput)` for 2-key `(Int64, Utf8)` `COUNT(*)` (Q17):
+/// collects the first `limit` distinct `(i64, &str)` groups, then counts their exact
+/// occurrences across all rows in parallel without hashing all 5M groups.
+fn try_fast_unordered_limit_groupby(
+    engine: &Engine,
+    agg_in: &PhysicalPlan,
+    aggregate: &PhysicalPlan,
+    limit: usize,
+) -> BoltResult<Option<QueryHandle>> {
+    let PhysicalPlan::Aggregate {
+        pre: None,
+        aggregate: agg_spec,
+        ..
+    } = aggregate
+    else {
+        return Ok(None);
+    };
+    if agg_spec.group_by.len() != 2 || agg_spec.aggregates.len() != 1 {
+        return Ok(None);
+    }
+    let (proj_exprs, sp) = match agg_in {
+        PhysicalPlan::Project { input, exprs, .. } => (Some(exprs.as_slice()), input.as_ref()),
+        other => (None, other),
+    };
+    let PhysicalPlan::StringProject { table, outputs, .. } = sp else {
+        return Ok(None);
+    };
+    if !outputs
+        .iter()
+        .all(|o| matches!(o, StringProjectOutput::Passthrough { .. }))
+    {
+        return Ok(None);
+    }
+    let Some(batch) = single_batch(engine, table) else {
+        return Ok(None);
+    };
+    let n = batch.num_rows();
+    if n < 50_000 {
+        return Ok(None);
+    }
+
+    let mut alias_map: AHashMap<&str, &Expr> = fx_map();
+    if let Some(exprs) = proj_exprs {
+        for e in exprs {
+            if let Expr::Alias(inner, name) = e {
+                alias_map.insert(name.as_str(), inner.as_ref());
+            }
+        }
+    }
+    let is_count_row = match &agg_spec.aggregates[0] {
+        AggregateExpr::Count(Expr::Literal(_)) => true,
+        AggregateExpr::Count(Expr::Column(c)) => {
+            matches!(alias_map.get(c.as_str()), Some(Expr::Literal(_)))
+        }
+        _ => false,
+    };
+    if !is_count_row {
+        return Ok(None);
+    }
+
+    let resolve_col = |ord: usize| -> Option<&str> {
+        let n = agg_spec.inputs.get(ord)?.name.as_str();
+        match alias_map.get(n) {
+            Some(Expr::Column(c)) => Some(c.as_str()),
+            None => Some(n),
+            _ => None,
+        }
+    };
+    let (Some(k0_name), Some(k1_name)) = (
+        resolve_col(agg_spec.group_by[0]),
+        resolve_col(agg_spec.group_by[1]),
+    ) else {
+        return Ok(None);
+    };
+    let (Ok(i0), Ok(i1)) = (
+        batch.schema().index_of(k0_name),
+        batch.schema().index_of(k1_name),
+    ) else {
+        return Ok(None);
+    };
+    let (Some(a0), Some(a1)) = (
+        batch.column(i0).as_any().downcast_ref::<Int64Array>(),
+        batch.column(i1).as_any().downcast_ref::<StringArray>(),
+    ) else {
+        return Ok(None);
+    };
+    if a0.null_count() > 0 || a1.null_count() > 0 {
+        return Ok(None);
+    }
+
+    let v0 = a0.values();
+    // Pass 1: collect up to `limit` distinct `(k0, k1)` pairs.
+    let mut keys: Vec<(i64, &str)> = Vec::with_capacity(limit);
+    for r in 0..n {
+        let pair = (v0[r], a1.value(r));
+        if !keys.contains(&pair) {
+            keys.push(pair);
+            if keys.len() == limit {
+                break;
+            }
+        }
+    }
+    let k_len = keys.len();
+    let key_i64s: Vec<i64> = keys.iter().map(|&(k, _)| k).collect();
+
+    // Pass 2: count exact occurrences of those `k_len` pairs across all rows in parallel.
+    let n_t = num_threads();
+    let chunk = n.div_ceil(n_t);
+    let keys_ref = &keys;
+    let key_i64s_ref = &key_i64s;
+    let partial_counts: Vec<Vec<i64>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_t);
+        for t in 0..n_t {
+            let lo = t * chunk;
+            let hi = ((t + 1) * chunk).min(n);
+            handles.push(s.spawn(move || {
+                let mut local = vec![0i64; k_len];
+                for r in lo..hi {
+                    let x = v0[r];
+                    if key_i64s_ref.contains(&x) {
+                        let s_val = a1.value(r);
+                        for (j, &(ki, ks)) in keys_ref.iter().enumerate() {
+                            if ki == x && ks == s_val {
+                                local[j] += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                local
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut totals = vec![0i64; k_len];
+    for pc in partial_counts {
+        for (j, c) in pc.into_iter().enumerate() {
+            totals[j] += c;
+        }
+    }
+
+    let out_k0: Vec<i64> = keys.iter().map(|&(k, _)| k).collect();
+    let out_k1: Vec<&str> = keys.iter().map(|&(_, s)| s).collect();
+    let f = &agg_spec.output_schema.fields;
+    let out = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new(f[0].name.clone(), ArrowDataType::Int64, true),
+            ArrowField::new(f[1].name.clone(), ArrowDataType::Utf8, true),
+            ArrowField::new(f[2].name.clone(), ArrowDataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(out_k0)),
+            Arc::new(StringArray::from(out_k1)),
+            Arc::new(Int64Array::from(totals)),
+        ],
+    )
+    .map_err(|e| BoltError::Other(format!("fast_unordered_limit_groupby batch: {e}")))?;
+    Ok(Some(QueryHandle::from_record_batch(out)))
+}
+
+#[cfg(not(feature = "cuda-stub"))]
 fn try_gpu_dict_count_star(
     engine: &Engine,
     table: &str,
     n_rows: usize,
     group_col: &str,
     pred_expr: Option<&Expr>,
-    agg_spec: &AggregateSpec,
+    out_names: (&str, &str),
+    topk: Option<(bool, usize, usize)>,
 ) -> BoltResult<Option<QueryHandle>> {
     use std::ffi::c_void;
     use std::ptr;
@@ -2819,21 +3160,66 @@ L_DONE:\n\
     };
     let dict = dcol.dictionary();
 
-    let active = counts[1..].iter().filter(|&&c| c > 0).count();
-    let mut key_strs: Vec<&str> = Vec::with_capacity(active);
-    let mut out_cnts: Vec<i64> = Vec::with_capacity(active);
-    for (i, &c) in counts[1..].iter().enumerate() {
-        if c > 0 {
-            key_strs.push(dict[i].as_str());
-            out_cnts.push(c as i64);
-        }
-    }
+    let (key_strs, out_cnts): (Vec<&str>, Vec<i64>) =
+        if let Some((descending, k_total, offset)) = topk {
+            let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(k_total + 1);
+            for (i, &c) in counts[1..].iter().enumerate() {
+                if c == 0 {
+                    continue;
+                }
+                let cv = c as i64;
+                if heap.len() < k_total {
+                    heap.push(TopKEntry {
+                        key: SortKeyVal::I64(cv),
+                        row: i as u32,
+                        descending,
+                    });
+                } else {
+                    let worst = heap.peek().unwrap();
+                    let better = match (&worst.key, descending) {
+                        (SortKeyVal::I64(wv), false) => cv < *wv,
+                        (SortKeyVal::I64(wv), true) => cv > *wv,
+                        _ => false,
+                    };
+                    if better {
+                        heap.pop();
+                        heap.push(TopKEntry {
+                            key: SortKeyVal::I64(cv),
+                            row: i as u32,
+                            descending,
+                        });
+                    }
+                }
+            }
+            let mut winners: Vec<TopKEntry> = heap.into_vec();
+            winners.sort();
+            let mut ks = Vec::with_capacity(k_total.saturating_sub(offset));
+            let mut cs = Vec::with_capacity(k_total.saturating_sub(offset));
+            for e in winners.into_iter().skip(offset) {
+                ks.push(dict[e.row as usize].as_str());
+                let SortKeyVal::I64(cv) = e.key else {
+                    unreachable!();
+                };
+                cs.push(cv);
+            }
+            (ks, cs)
+        } else {
+            let active = counts[1..].iter().filter(|&&c| c > 0).count();
+            let mut ks: Vec<&str> = Vec::with_capacity(active);
+            let mut cs: Vec<i64> = Vec::with_capacity(active);
+            for (i, &c) in counts[1..].iter().enumerate() {
+                if c > 0 {
+                    ks.push(dict[i].as_str());
+                    cs.push(c as i64);
+                }
+            }
+            (ks, cs)
+        };
 
-    let f = &agg_spec.output_schema.fields;
     let out = RecordBatch::try_new(
         Arc::new(ArrowSchema::new(vec![
-            ArrowField::new(f[0].name.clone(), ArrowDataType::Utf8, true),
-            ArrowField::new(f[1].name.clone(), ArrowDataType::Int64, false),
+            ArrowField::new(out_names.0, ArrowDataType::Utf8, true),
+            ArrowField::new(out_names.1, ArrowDataType::Int64, false),
         ])),
         vec![
             Arc::new(StringArray::from(key_strs)),

@@ -19,7 +19,7 @@
 //! [`I32_INDEX_THRESHOLD`]. The decision is sticky: once a column is encoded
 //! into a particular width, callers see only that width through this wrapper.
 
-use arrow_array::StringArray;
+use arrow_array::{Array, StringArray};
 
 use crate::cuda::cuda_sys::CUdeviceptr;
 use crate::cuda::dictionary::DictionaryColumn;
@@ -69,20 +69,17 @@ impl DictionaryColumnAny {
     /// `from_string_array`, which in turn uploads the index column to the
     /// device.
     pub fn from_string_array(arr: &StringArray) -> BoltResult<Self> {
-        let distinct = estimate_distinct_count(arr);
-        if distinct >= I32_INDEX_THRESHOLD {
-            // Wide path: i64 indices, headroom up to i64::MAX.
-            //
-            // Guarded: codegen does not yet accept i64 indices. Returning a
-            // `DictionaryColumnI64` here would silently mismatch the kernel
-            // signature. Fail loudly until the codegen wiring lands; see the
-            // doc comment above and `src/cuda/dictionary_i64.rs` for the
-            // re-enabling conditions.
-            return Err(crate::error::BoltError::Other(format!(
-                "i64-indexed dictionary not yet wired through codegen; \
-                 use i32 path (column has {} distinct strings, threshold is {})",
-                distinct, I32_INDEX_THRESHOLD
-            )));
+        // Distinct count cannot exceed `arr.len()`, so skip the extra full-scan
+        // `estimate_distinct_count` pass whenever `arr.len() < I32_INDEX_THRESHOLD`.
+        if arr.len() >= I32_INDEX_THRESHOLD {
+            let distinct = estimate_distinct_count(arr);
+            if distinct >= I32_INDEX_THRESHOLD {
+                return Err(crate::error::BoltError::Other(format!(
+                    "i64-indexed dictionary not yet wired through codegen; \
+                     use i32 path (column has {} distinct strings, threshold is {})",
+                    distinct, I32_INDEX_THRESHOLD
+                )));
+            }
         }
         // Narrow path: i32 indices, the common case.
         let inner = DictionaryColumn::from_string_array(arr)?;
