@@ -117,6 +117,7 @@ impl DictRegistry {
         let mut cols: HashMap<String, DictionaryColumnAny> = HashMap::new();
 
         let schema = batch.schema();
+        let mut utf8_cols: Vec<(String, &StringArray)> = Vec::new();
         for (idx, field) in schema.fields().iter().enumerate() {
             let arr = batch.column(idx);
             match field.data_type() {
@@ -132,8 +133,7 @@ impl DictRegistry {
                                 arr.data_type()
                             ))
                         })?;
-                    let dict = DictionaryColumnAny::from_string_array(sa)?;
-                    cols.insert(field.name().clone(), dict);
+                    utf8_cols.push((field.name().clone(), sa));
                 }
                 // Stage 6: native ingest for Arrow `DictionaryArray<Int32, Utf8>`.
                 // Previously this required `flatten_dictionary_utf8_columns` to
@@ -162,6 +162,34 @@ impl DictRegistry {
                     // Numeric / boolean columns are uploaded directly by the
                     // engine's per-query path and don't need a dictionary.
                 }
+            }
+        }
+
+        // Encode Utf8 columns on CPU in parallel when there are multiple large
+        // string columns, then upload each index buffer on the main CUDA thread.
+        if utf8_cols.len() >= 2 && batch.num_rows() >= 10_000 {
+            type EncodedCol = (String, BoltResult<(Vec<String>, Vec<i32>)>);
+            let encoded: Vec<EncodedCol> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(utf8_cols.len());
+                for (name, sa) in utf8_cols {
+                    handles.push(s.spawn(move || {
+                        let res =
+                            crate::cuda::dictionary::DictionaryColumn::encode_string_array_host(sa);
+                        (name, res)
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for (name, res) in encoded {
+                let (dictionary, indices) = res?;
+                let inner =
+                    crate::cuda::dictionary::DictionaryColumn::from_encoded(dictionary, indices)?;
+                cols.insert(name, DictionaryColumnAny::I32(inner));
+            }
+        } else {
+            for (name, sa) in utf8_cols {
+                let dict = DictionaryColumnAny::from_string_array(sa)?;
+                cols.insert(name, dict);
             }
         }
 

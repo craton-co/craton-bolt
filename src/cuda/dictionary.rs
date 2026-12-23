@@ -17,8 +17,10 @@
 //!   * Indices are `i32`. Allowing > `i32::MAX` distinct strings would break
 //!     downstream codegen; we surface that as a `BoltError::Other`.
 
+#[cfg(test)]
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::hash::{Hash, Hasher};
 
 use arrow_array::{Array, StringArray};
@@ -53,6 +55,7 @@ const _: () = {
 /// is a host-side dedupe path, not a security boundary, and collisions are
 /// astronomically rare on real data.
 #[inline]
+#[cfg(test)]
 fn hash_str(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
@@ -420,49 +423,63 @@ impl DictionaryColumn {
     /// ORDER BY / range predicates / sorts / joins / group-bys are correct
     /// without a decode. Decode still yields the original strings.
     pub fn from_string_array(arr: &StringArray) -> BoltResult<Self> {
+        let (dictionary, indices) = Self::encode_string_array_host(arr)?;
+        Self::from_encoded(dictionary, indices)
+    }
+
+    /// Pure CPU host-side dictionary encoding + lex-sort (no CUDA calls; safe
+    /// to invoke in parallel across columns on worker threads).
+    pub(crate) fn encode_string_array_host(
+        arr: &StringArray,
+    ) -> BoltResult<(Vec<String>, Vec<i32>)> {
+        use std::hash::{BuildHasherDefault, Hasher};
+
+        #[derive(Default)]
+        struct DictFxHasher(u64);
+        impl Hasher for DictFxHasher {
+            #[inline]
+            fn write(&mut self, mut bytes: &[u8]) {
+                const K: u64 = 0x517cc1b727220a95;
+                let mut h = self.0;
+                while bytes.len() >= 8 {
+                    let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+                    h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+                    bytes = &bytes[8..];
+                }
+                if bytes.len() >= 4 {
+                    let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+                    h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(K);
+                    bytes = &bytes[4..];
+                }
+                for &b in bytes {
+                    h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+                }
+                self.0 = h;
+            }
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0
+            }
+        }
+
         let n_rows = arr.len();
         let mut dictionary: Vec<String> = Vec::new();
-        // Construction-time dedupe index. Keying the map on a 64-bit string
-        // digest (rather than an owned `String`) means each distinct string is
-        // allocated exactly once — in `dictionary[]`. The bucket value is a
-        // `Vec<i32>` of candidate dictionary indices (1-based, matching the
-        // GPU encoding) that hashed to the same digest; on lookup we tiebreak
-        // by comparing the candidate strings via the dictionary itself. In
-        // the common case the bucket holds a single entry, so per-row work is
-        // one hash + one compare. SipHash collisions on real text are
-        // astronomically rare; the tiebreak is defensive, not hot.
-        //
-        // The previous implementation kept a `HashMap<String, i32>` alongside
-        // the `Vec<String>` — that double-allocated each distinct string
-        // (once as the map key, once as the vec entry). For a 100M-row column
-        // with millions of distinct strings, that wasted ~half the host
-        // memory used by the dictionary. The digest map keeps the same
-        // amortised dedupe cost without the second `String` per distinct
-        // value.
-        let mut lookup: HashMap<u64, Vec<i32>> = HashMap::new();
+        // Borrow `&str` slices directly from `arr` during dedupe: zero per-key
+        // `String` or bucket `Vec<i32>` heap allocations and fast 8-byte hashing.
+        let mut lookup: HashMap<&str, i32, BuildHasherDefault<DictFxHasher>> =
+            HashMap::with_hasher(BuildHasherDefault::default());
         let mut indices: Vec<i32> = Vec::with_capacity(n_rows);
+        let has_nulls = arr.null_count() > 0;
 
         for i in 0..n_rows {
-            if arr.is_null(i) {
+            if has_nulls && arr.is_null(i) {
                 indices.push(0);
                 continue;
             }
             let s = arr.value(i);
-            let digest = hash_str(s);
-            // Probe the digest bucket. The bucket's i32s are 1-based
-            // dictionary indices; `dictionary[idx - 1]` is the candidate
-            // string. Iterate every candidate (typically one) and accept the
-            // first byte-equal match.
-            let existing = lookup.get(&digest).and_then(|bucket| {
-                bucket
-                    .iter()
-                    .find(|&&idx| dictionary[(idx as usize) - 1] == s)
-                    .copied()
-            });
-            if let Some(idx) = existing {
+            if let Some(&idx) = lookup.get(s) {
                 indices.push(idx);
             } else {
-                // Next index = current dictionary length + 1 (slot 0 reserved for NULL).
                 let next_len = dictionary.len().checked_add(1).ok_or_else(|| {
                     BoltError::Other(
                         "dictionary overflow: more than usize::MAX unique strings".into(),
@@ -475,11 +492,8 @@ impl DictionaryColumn {
                     )));
                 }
                 let idx = next_len as i32;
-                // Single owned-string allocation: the dictionary takes the
-                // only copy. The lookup map gets just the digest -> index
-                // mapping.
                 dictionary.push(s.to_string());
-                lookup.entry(digest).or_default().push(idx);
+                lookup.insert(s, idx);
                 indices.push(idx);
             }
         }
@@ -487,7 +501,12 @@ impl DictionaryColumn {
         // R1: re-order codes into byte-lexicographic rank and remap the row
         // indices so the integer codes match string order before upload.
         lex_sort_dictionary(&mut dictionary, &mut indices);
+        Ok((dictionary, indices))
+    }
 
+    /// Upload pre-encoded host `(dictionary, indices)` onto the active CUDA context.
+    pub(crate) fn from_encoded(dictionary: Vec<String>, indices: Vec<i32>) -> BoltResult<Self> {
+        let n_rows = indices.len();
         let device_indices = GpuVec::<i32>::from_slice(&indices)?;
         Ok(Self {
             dictionary,
