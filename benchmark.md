@@ -1,4 +1,48 @@
-# Craton Bolt Benchmarks (NVIDIA L40S, 12-vCPU AMD EPYC 9224)
+# Craton Bolt Benchmarks
+
+## Reproducing Benchmarks & Comparison Rules
+
+All benchmark suites live in [`benchmarks/`](benchmarks/README.md) with a one-command Docker GPU runner and exact DuckDB oracles:
+
+```bash
+# 1. Download ClickBench 5M Parquet + generate DuckDB oracle (cached in Docker volume)
+docker compose -f benchmarks/docker/docker-compose.yml run --rm bench \
+  bash /workspace/benchmarks/scripts/fetch_data.sh /data
+
+# 2. Run craton-bolt (verified against DuckDB oracle)
+docker compose -f benchmarks/docker/docker-compose.yml run --rm bench \
+  bolt_bench --table hits=/data/clickbench/hits_5m.parquet \
+    --queries /workspace/benchmarks/queries/clickbench.json \
+    --oracle /data/clickbench/cb_5m_oracle.json --iters 5
+
+# 3. Run in-process DuckDB and Polars on the exact same Parquet & queries
+docker compose -f benchmarks/docker/docker-compose.yml run --rm bench \
+  python3 /workspace/benchmarks/scripts/bench_engines.py --engine duckdb,polars \
+    --table hits=/data/clickbench/hits_5m.parquet \
+    --queries /workspace/benchmarks/queries/clickbench.json --iters 5
+```
+
+### Benchmark Policy
+- **Engine vs. Engine (in-process, warm RAM/VRAM, zero network/Thrift overhead)**: benchmark `craton-bolt` directly against `DuckDB` (in-process), `Polars` (in-process CPU + optional GPU/cuDF), and `HeavyDB` (server execution time).
+- **Extension vs. Full DBs / Host Engines**:
+  - `pg_bolt` vs. PostgreSQL (1T & 12T), `pg_duckdb`, HeavyDB
+  - `duckdb-bolt` vs. DuckDB, HeavyDB
+  - `craton-spark` vs. Apache Spark (vanilla CPU), NVIDIA RAPIDS Accelerator for Apache Spark (`spark-rapids`), Apache DataFusion Comet, and HeavyDB / ClickHouse
+- **Standard 3-Tier Suite**: **SSB SF=10** (star-schema joins, 60M rows) + **ClickBench** (wide-table strings/Top-K/distinct, 105 cols) + **Criterion** (`h2o.ai` GROUP BY, `Float64` compute fusion, `1M–100M` row-output scaling).
+
+---
+
+## Latest RTX 2060 (12 GB) Headline Results (`craton-bolt` `0.16.2`)
+
+| Suite | `craton-bolt` `0.16.2` | `DuckDB 2.0` (32T) | `HeavyDB` (Exec) |
+|---|---:|---:|---:|
+| **SSB SF=10** (13 queries, 60M rows, geomean) | **16.82 ms** | 60.48 ms | 40.97 ms |
+| **ClickBench 5M** (33 common queries, geomean) | **10.75 ms** | ~18.5 ms | — |
+| **Scaling 100M** (`fused_filter_projection`, ~75M out) | **69.26 ms** | — | 361.00 ms |
+
+---
+
+## Historical L40S Baseline (NVIDIA L40S, 12-vCPU AMD EPYC 9224)
 
 **License:** `Apache-2.0` | **Engine:** `craton-bolt` `0.15.0` (`dev` @ `81297fa`)
 

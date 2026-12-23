@@ -3,6 +3,9 @@
 # `target-msrv/` via CARGO_TARGET_DIR), which are build output just the same.
 /target/
 /target-*/
+extensions/*/target/
+extensions/*/target-*/
+benchmarks/*/target/
 lcov.info
 
 # Claude Code worktrees and session state
