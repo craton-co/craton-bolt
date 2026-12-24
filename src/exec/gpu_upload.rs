@@ -35,6 +35,45 @@ use crate::cuda::GpuVec;
 use crate::error::BoltResult;
 use crate::exec::launch::CudaStream;
 
+/// Type-erased keepalive list for [`PinnedHostBuffer`] allocations whose
+/// `cuMemcpyHtoDAsync_v2` transfers are still in flight on a [`CudaStream`].
+/// Drop only after `stream.synchronize()` completes.
+pub(crate) type PinnedKeepalive = Vec<Box<dyn std::any::Any + Send>>;
+
+/// Stage `values` into a pooled page-locked [`PinnedHostBuffer`] and enqueue
+/// `cuMemcpyHtoDAsync_v2` on `stream`, pushing the pinned buffer into
+/// `keepalive` so it outlives the async transfer.
+///
+/// Under `--features cuda-stub`, falls back to synchronous `GpuVec::from_slice`.
+#[inline]
+pub(crate) fn upload_primitive_pinned_async<T: Pod + Send + 'static>(
+    values: &[T],
+    stream: &CudaStream,
+    keepalive: &mut PinnedKeepalive,
+) -> BoltResult<GpuVec<T>> {
+    #[cfg(feature = "cuda-stub")]
+    {
+        let _ = (stream, keepalive);
+        GpuVec::<T>::from_slice(values)
+    }
+    #[cfg(not(feature = "cuda-stub"))]
+    {
+        if values.is_empty() {
+            return GpuVec::<T>::from_slice(values);
+        }
+        match crate::cuda::buffer::PinnedHostBuffer::<T>::new(values.len()) {
+            Ok(mut pinned) => {
+                pinned.as_mut_slice().copy_from_slice(values);
+                let dev = GpuVec::<T>::from_slice_async(pinned.as_slice(), stream.raw())?;
+                pinned.mark_stream_use(stream.raw());
+                keepalive.push(Box::new(pinned));
+                Ok(dev)
+            }
+            Err(_) => GpuVec::<T>::from_slice_async(values, stream.raw()),
+        }
+    }
+}
+
 /// Upload a host slice to the GPU on `stream` via the async wrappers,
 /// falling back to the synchronous `from_slice` path under
 /// `--features cuda-stub`.

@@ -1483,6 +1483,140 @@ impl PhysicalPlan {
         }
     }
 
+    /// Base-table column names read by this plan from `table_name`.
+    ///
+    /// Synthetic `__idx_<col>` and `__rank_<col>` names (emitted by dictionary
+    /// literal folding and column-vs-column rank lowering) also record `<col>`,
+    /// so projected H2D uploads include the underlying `Utf8` column.
+    pub fn referenced_columns(&self, table_name: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        self.collect_referenced_columns(table_name, &mut out);
+        out
+    }
+
+    fn collect_referenced_columns(
+        &self,
+        table_name: &str,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        fn record(col: &str, out: &mut std::collections::BTreeSet<String>) {
+            out.insert(col.to_string());
+            if let Some(orig) = col
+                .strip_prefix("__idx_")
+                .or_else(|| col.strip_prefix("__rank_"))
+            {
+                out.insert(orig.to_string());
+            }
+        }
+        match self {
+            PhysicalPlan::Projection { table, kernel, .. } => {
+                if table == table_name {
+                    for io in &kernel.inputs {
+                        record(&io.name, out);
+                    }
+                }
+            }
+            PhysicalPlan::Aggregate {
+                table,
+                pre,
+                aggregate,
+            } => {
+                if table == table_name {
+                    let inputs = pre.as_ref().map_or(&aggregate.inputs, |k| &k.inputs);
+                    for io in inputs {
+                        record(&io.name, out);
+                    }
+                }
+            }
+            PhysicalPlan::StringLength { table, outputs, .. } => {
+                if table == table_name {
+                    for o in outputs {
+                        match o {
+                            StringLengthOutput::Passthrough { source }
+                            | StringLengthOutput::Length { source } => record(source, out),
+                        }
+                    }
+                }
+            }
+            PhysicalPlan::StringProject { table, outputs, .. } => {
+                if table == table_name {
+                    for o in outputs {
+                        match o {
+                            StringProjectOutput::Passthrough { source }
+                            | StringProjectOutput::Transform { source, .. } => record(source, out),
+                            StringProjectOutput::Concat { sources } => {
+                                for s in sources {
+                                    record(s, out);
+                                }
+                            }
+                            StringProjectOutput::CaseUtf8 {
+                                branches,
+                                else_branch,
+                            } => {
+                                let mut expr_cols = Vec::new();
+                                for (cond, val) in branches {
+                                    crate::plan::optimizer::expr_util::collect_columns(
+                                        cond,
+                                        &mut expr_cols,
+                                    );
+                                    crate::plan::optimizer::expr_util::collect_columns(
+                                        val,
+                                        &mut expr_cols,
+                                    );
+                                }
+                                if let Some(eb) = else_branch {
+                                    crate::plan::optimizer::expr_util::collect_columns(
+                                        eb,
+                                        &mut expr_cols,
+                                    );
+                                }
+                                for c in expr_cols {
+                                    record(&c, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            PhysicalPlan::StringLikeFilter {
+                input,
+                table,
+                column,
+                ..
+            } => {
+                if table == table_name {
+                    record(column, out);
+                }
+                input.collect_referenced_columns(table_name, out);
+            }
+            PhysicalPlan::AggregateOverInput {
+                input,
+                table,
+                aggregate,
+                ..
+            } => {
+                input.collect_referenced_columns(table_name, out);
+                if table == table_name {
+                    aggregate.collect_referenced_columns(table_name, out);
+                }
+            }
+            PhysicalPlan::Distinct { .. }
+            | PhysicalPlan::Limit { .. }
+            | PhysicalPlan::Sort { .. }
+            | PhysicalPlan::Window { .. }
+            | PhysicalPlan::Union { .. }
+            | PhysicalPlan::SetOp { .. }
+            | PhysicalPlan::Project { .. }
+            | PhysicalPlan::Filter { .. }
+            | PhysicalPlan::Join { .. }
+            | PhysicalPlan::CountRows { .. } => {
+                for child in self.children() {
+                    child.collect_referenced_columns(table_name, out);
+                }
+            }
+        }
+    }
+
     pub fn planned_execution_tier(&self) -> ExecutionTier {
         match self {
             // A fused primitive projection is the one fully device-compute
@@ -9839,6 +9973,65 @@ mod tests {
                 "expected d / 0.0 to remain Div, got: {:?}",
                 cg_zero.ops
             );
+        }
+
+        #[test]
+        fn referenced_columns_extracts_only_used_table_columns() {
+            use crate::plan::physical_plan::lower;
+            use crate::plan::{col, lit, ColumnIO, KernelSpec, LogicalPlan, PhysicalPlan};
+            let sales_schema = Schema::new(vec![
+                Field::new("region_id", DataType::Int32, false),
+                Field::new("price", DataType::Float64, false),
+                Field::new("unused_a", DataType::Int64, false),
+                Field::new("unused_b", DataType::Utf8, true),
+            ]);
+            let logical = LogicalPlan::Project {
+                input: Box::new(LogicalPlan::Filter {
+                    input: Box::new(LogicalPlan::Scan {
+                        table: "sales".into(),
+                        schema: sales_schema.clone(),
+                        projection: None,
+                    }),
+                    predicate: col("region_id").lt(lit(50i32)),
+                }),
+                exprs: vec![col("price").alias("p")],
+            };
+            let phys = lower(&logical).expect("lower projection");
+            let cols = phys.referenced_columns("sales");
+            assert_eq!(
+                cols.into_iter().collect::<Vec<_>>(),
+                vec!["price".to_string(), "region_id".to_string()]
+            );
+
+            // Synthetic `__idx_<col>` and `__rank_<col>` map back to `<col>`.
+            let synth = PhysicalPlan::Projection {
+                table: "sales".into(),
+                kernel: KernelSpec {
+                    inputs: vec![
+                        ColumnIO {
+                            name: "__idx_city".into(),
+                            dtype: DataType::Int32,
+                        },
+                        ColumnIO {
+                            name: "__rank_country".into(),
+                            dtype: DataType::Int64,
+                        },
+                    ],
+                    outputs: vec![],
+                    ops: vec![],
+                    predicate: None,
+                    register_count: 0,
+                    input_has_validity: vec![],
+                    output_has_validity: vec![],
+                },
+                output_schema: Schema::new(vec![]),
+            };
+            let synth_cols = synth.referenced_columns("sales");
+            assert!(synth_cols.contains("__idx_city"));
+            assert!(synth_cols.contains("city"));
+            assert!(synth_cols.contains("__rank_country"));
+            assert!(synth_cols.contains("country"));
+            assert!(synth.referenced_columns("other").is_empty());
         }
     }
 }

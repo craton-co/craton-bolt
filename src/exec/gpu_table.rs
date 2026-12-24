@@ -8,11 +8,12 @@ use arrow_array::{
     Int64Array, RecordBatch, StringArray,
 };
 
-use crate::cuda::buffer::primitive_to_gpu;
 use crate::cuda::cuda_sys::CUdeviceptr;
 use crate::cuda::dictionary::DictionaryColumn;
 use crate::cuda::GpuVec;
 use crate::error::{BoltError, BoltResult};
+use crate::exec::gpu_upload::{upload_primitive_pinned_async, PinnedKeepalive};
+use crate::exec::launch::CudaStream;
 use crate::plan::DataType;
 
 /// One column resident on the device.
@@ -318,7 +319,11 @@ fn pack_validity_from_arrow(null_buffer: &arrow_buffer::NullBuffer, n_rows: usiz
 ///
 /// Returns `Ok(None)` when the array has no nulls (no validity buffer needed),
 /// and `Ok(Some(GpuVec<u8>))` of length `arr.len()` otherwise.
-fn unpacked_validity_from_arrow(arr: &dyn Array) -> BoltResult<Option<GpuVec<u8>>> {
+fn unpacked_validity_from_arrow_on_stream(
+    arr: &dyn Array,
+    stream: &CudaStream,
+    keepalive: &mut PinnedKeepalive,
+) -> BoltResult<Option<GpuVec<u8>>> {
     if arr.null_count() == 0 {
         return Ok(None);
     }
@@ -327,7 +332,9 @@ fn unpacked_validity_from_arrow(arr: &dyn Array) -> BoltResult<Option<GpuVec<u8>
     for i in 0..n {
         validity.push(if arr.is_null(i) { 0 } else { 1 });
     }
-    Ok(Some(GpuVec::<u8>::from_slice(&validity)?))
+    Ok(Some(upload_primitive_pinned_async(
+        &validity, stream, keepalive,
+    )?))
 }
 
 const COMPRESS_MIN_ROWS: usize = 4096;
@@ -694,27 +701,48 @@ pub(crate) fn pack_decimal_for_gpu(da: &Decimal128Array, precision: u8) -> BoltR
 impl GpuColumn {
     /// Upload an Arrow array to the GPU, downcasting per `dtype`.
     pub fn upload(name: String, arr: &dyn Array, dtype: DataType) -> BoltResult<Self> {
+        let stream = CudaStream::null_or_default();
+        let mut keepalive = PinnedKeepalive::new();
+        let col = Self::upload_on_stream(name, arr, dtype, &stream, &mut keepalive)?;
+        stream.synchronize()?;
+        drop(keepalive);
+        Ok(col)
+    }
+
+    /// Stage and enqueue an async H2D upload of `arr` onto `stream`, keeping
+    /// any pinned host staging buffers alive in `keepalive` until the caller
+    /// calls `stream.synchronize()`.
+    pub(crate) fn upload_on_stream(
+        name: String,
+        arr: &dyn Array,
+        dtype: DataType,
+        stream: &CudaStream,
+        keepalive: &mut PinnedKeepalive,
+    ) -> BoltResult<Self> {
         let data = match dtype {
             DataType::Int32 => {
                 let pa = arr
                     .as_any()
                     .downcast_ref::<Int32Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Int32"))?;
-                let validity = unpacked_validity_from_arrow(pa)?;
+                let validity = unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
                 if let Some((bytes, width, min_val, max_val)) =
                     try_narrow_i32(pa.values(), pa.null_count() == 0)
                 {
                     GpuColumnData::I32Narrow {
-                        values: GpuVec::from_slice(&bytes)?,
+                        values: upload_primitive_pinned_async(&bytes, stream, keepalive)?,
                         width,
                         min_val,
                         max_val,
                         validity,
                     }
                 } else {
-                    let buf = primitive_to_gpu(pa)?;
                     GpuColumnData::I32 {
-                        values: GpuVec::from_buffer(buf),
+                        values: upload_primitive_pinned_async(
+                            pa.values().as_ref(),
+                            stream,
+                            keepalive,
+                        )?,
                         validity,
                     }
                 }
@@ -724,36 +752,32 @@ impl GpuColumn {
                     .as_any()
                     .downcast_ref::<Int64Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Int64"))?;
-                let buf = primitive_to_gpu(pa)?;
-                let validity = unpacked_validity_from_arrow(pa)?;
-                GpuColumnData::I64 {
-                    values: GpuVec::from_buffer(buf),
-                    validity,
-                }
+                let values =
+                    upload_primitive_pinned_async(pa.values().as_ref(), stream, keepalive)?;
+                let validity = unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
+                GpuColumnData::I64 { values, validity }
             }
             DataType::Float32 => {
                 let pa = arr
                     .as_any()
                     .downcast_ref::<Float32Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Float32"))?;
-                let buf = primitive_to_gpu(pa)?;
-                let validity = unpacked_validity_from_arrow(pa)?;
-                GpuColumnData::F32 {
-                    values: GpuVec::from_buffer(buf),
-                    validity,
-                }
+                let values =
+                    upload_primitive_pinned_async(pa.values().as_ref(), stream, keepalive)?;
+                let validity = unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
+                GpuColumnData::F32 { values, validity }
             }
             DataType::Float64 => {
                 let pa = arr
                     .as_any()
                     .downcast_ref::<Float64Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Float64"))?;
-                let validity = unpacked_validity_from_arrow(pa)?;
+                let validity = unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
                 if let Some((bytes, width, scale, min_scaled, max_scaled)) =
                     try_fixed_point_f64(pa.values(), pa.null_count() == 0)
                 {
                     GpuColumnData::F64Fixed {
-                        values: GpuVec::from_slice(&bytes)?,
+                        values: upload_primitive_pinned_async(&bytes, stream, keepalive)?,
                         width,
                         scale,
                         min_scaled,
@@ -764,16 +788,19 @@ impl GpuColumn {
                     try_dict_encode_f64(pa.values(), pa.null_count() == 0)
                 {
                     GpuColumnData::F64Dict {
-                        indices: GpuVec::from_slice(&indices)?,
+                        indices: upload_primitive_pinned_async(&indices, stream, keepalive)?,
                         index_width,
-                        dict: GpuVec::from_slice(&dict)?,
+                        dict: upload_primitive_pinned_async(&dict, stream, keepalive)?,
                         host_dict: std::sync::Arc::from(dict),
                         validity,
                     }
                 } else {
-                    let buf = primitive_to_gpu(pa)?;
                     GpuColumnData::F64 {
-                        values: GpuVec::from_buffer(buf),
+                        values: upload_primitive_pinned_async(
+                            pa.values().as_ref(),
+                            stream,
+                            keepalive,
+                        )?,
                         validity,
                     }
                 }
@@ -789,7 +816,7 @@ impl GpuColumn {
                     for i in 0..n {
                         bytes.push(if ba.value(i) { 1 } else { 0 });
                     }
-                    GpuColumnData::Bool(GpuVec::<u8>::from_slice(&bytes)?)
+                    GpuColumnData::Bool(upload_primitive_pinned_async(&bytes, stream, keepalive)?)
                 } else {
                     let mut values: Vec<u8> = Vec::with_capacity(n);
                     let mut validity: Vec<u8> = Vec::with_capacity(n);
@@ -802,8 +829,8 @@ impl GpuColumn {
                             validity.push(1);
                         }
                     }
-                    let v_gpu = GpuVec::<u8>::from_slice(&values)?;
-                    let m_gpu = GpuVec::<u8>::from_slice(&validity)?;
+                    let v_gpu = upload_primitive_pinned_async(&values, stream, keepalive)?;
+                    let m_gpu = upload_primitive_pinned_async(&validity, stream, keepalive)?;
                     GpuColumnData::BoolNullable {
                         values: v_gpu,
                         validity: m_gpu,
@@ -986,7 +1013,8 @@ impl GpuColumn {
                                 )));
                             }
                         };
-                        let keys_gpu = GpuVec::<i32>::from_slice(&keys_i32)?;
+                        let keys_gpu =
+                            upload_primitive_pinned_async(&keys_i32, stream, keepalive)?;
                         // Stage 6: this inline path is a fallback for direct
                         // GpuColumn::upload callers (the engine's main ingest
                         // route goes through `upload_dict_utf8` via
@@ -1037,14 +1065,14 @@ impl GpuColumn {
                 }
                 let n = da.len();
                 let packed = pack_decimal_for_gpu(da, precision)?;
-                let buf = GpuVec::<u64>::from_slice(&packed)?;
+                let buf = upload_primitive_pinned_async(&packed, stream, keepalive)?;
                 // Optional validity: pack from the Arrow null buffer if
                 // present, exactly as `upload_dict_utf8` does for the
                 // DictUtf8 keys (same u8 element type, same lsb-first
                 // bitmap, same `None`-when-no-nulls contract).
                 let valid_mask = if let Some(nb) = da.nulls().filter(|nb| nb.null_count() > 0) {
                     let bits = pack_validity_from_arrow(nb, n);
-                    Some(GpuVec::<u8>::from_slice(&bits)?)
+                    Some(upload_primitive_pinned_async(&bits, stream, keepalive)?)
                 } else {
                     None
                 };
@@ -1069,12 +1097,10 @@ impl GpuColumn {
                     .as_any()
                     .downcast_ref::<arrow_array::Date32Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Date32"))?;
-                let buf = primitive_to_gpu(pa)?;
-                let validity = unpacked_validity_from_arrow(pa)?;
-                GpuColumnData::I32 {
-                    values: GpuVec::from_buffer(buf),
-                    validity,
-                }
+                let values =
+                    upload_primitive_pinned_async(pa.values().as_ref(), stream, keepalive)?;
+                let validity = unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
+                GpuColumnData::I32 { values, validity }
             }
             DataType::Timestamp(unit, _tz) => {
                 // F6: Timestamp is `i64` ticks-since-epoch on the device — the
@@ -1093,36 +1119,56 @@ impl GpuColumn {
                             .as_any()
                             .downcast_ref::<arrow_array::TimestampSecondArray>()
                             .ok_or_else(|| type_mismatch_err(arr, "TimestampSecond"))?;
-                        let b = primitive_to_gpu(pa)?;
-                        let validity = unpacked_validity_from_arrow(pa)?;
-                        (GpuVec::from_buffer(b), validity)
+                        let b = upload_primitive_pinned_async(
+                            pa.values().as_ref(),
+                            stream,
+                            keepalive,
+                        )?;
+                        let validity =
+                            unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
+                        (b, validity)
                     }
                     TimeUnit::Millisecond => {
                         let pa = arr
                             .as_any()
                             .downcast_ref::<arrow_array::TimestampMillisecondArray>()
                             .ok_or_else(|| type_mismatch_err(arr, "TimestampMillisecond"))?;
-                        let b = primitive_to_gpu(pa)?;
-                        let validity = unpacked_validity_from_arrow(pa)?;
-                        (GpuVec::from_buffer(b), validity)
+                        let b = upload_primitive_pinned_async(
+                            pa.values().as_ref(),
+                            stream,
+                            keepalive,
+                        )?;
+                        let validity =
+                            unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
+                        (b, validity)
                     }
                     TimeUnit::Microsecond => {
                         let pa = arr
                             .as_any()
                             .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
                             .ok_or_else(|| type_mismatch_err(arr, "TimestampMicrosecond"))?;
-                        let b = primitive_to_gpu(pa)?;
-                        let validity = unpacked_validity_from_arrow(pa)?;
-                        (GpuVec::from_buffer(b), validity)
+                        let b = upload_primitive_pinned_async(
+                            pa.values().as_ref(),
+                            stream,
+                            keepalive,
+                        )?;
+                        let validity =
+                            unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
+                        (b, validity)
                     }
                     TimeUnit::Nanosecond => {
                         let pa = arr
                             .as_any()
                             .downcast_ref::<arrow_array::TimestampNanosecondArray>()
                             .ok_or_else(|| type_mismatch_err(arr, "TimestampNanosecond"))?;
-                        let b = primitive_to_gpu(pa)?;
-                        let validity = unpacked_validity_from_arrow(pa)?;
-                        (GpuVec::from_buffer(b), validity)
+                        let b = upload_primitive_pinned_async(
+                            pa.values().as_ref(),
+                            stream,
+                            keepalive,
+                        )?;
+                        let validity =
+                            unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
+                        (b, validity)
                     }
                 };
                 GpuColumnData::I64 {
@@ -1149,6 +1195,20 @@ impl GpuColumn {
     /// flattening. Used by the engine when it ingests dictionary-encoded
     /// columns directly (Stage 6+).
     pub fn upload_dict_utf8(name: String, arr: &DictionaryArray<Int32Type>) -> BoltResult<Self> {
+        let stream = CudaStream::null_or_default();
+        let mut keepalive = PinnedKeepalive::new();
+        let col = Self::upload_dict_utf8_on_stream(name, arr, &stream, &mut keepalive)?;
+        stream.synchronize()?;
+        drop(keepalive);
+        Ok(col)
+    }
+
+    pub(crate) fn upload_dict_utf8_on_stream(
+        name: String,
+        arr: &DictionaryArray<Int32Type>,
+        stream: &CudaStream,
+        keepalive: &mut PinnedKeepalive,
+    ) -> BoltResult<Self> {
         // Values must be Utf8.
         let dict_vals = arr
             .values()
@@ -1188,12 +1248,12 @@ impl GpuColumn {
                 keys_host.push(keys_arr.value(i));
             }
         }
-        let keys = GpuVec::<i32>::from_slice(&keys_host)?;
+        let keys = upload_primitive_pinned_async(&keys_host, stream, keepalive)?;
 
         // Optional validity: pack from the Arrow null buffer if any nulls are present.
         let valid_mask = if let Some(nb) = keys_arr.nulls().filter(|nb| nb.null_count() > 0) {
             let bits = pack_validity_from_arrow(nb, n_rows);
-            Some(GpuVec::<u8>::from_slice(&bits)?)
+            Some(upload_primitive_pinned_async(&bits, stream, keepalive)?)
         } else {
             None
         };
@@ -1268,26 +1328,71 @@ impl GpuTable {
         field: &arrow_schema::Field,
         idx: usize,
     ) -> BoltResult<GpuColumn> {
+        let stream = CudaStream::null_or_default();
+        let mut keepalive = PinnedKeepalive::new();
+        let col = Self::upload_column_from_batch_on_stream(
+            batch,
+            field,
+            idx,
+            &stream,
+            &mut keepalive,
+        )?;
+        stream.synchronize()?;
+        drop(keepalive);
+        Ok(col)
+    }
+
+    pub(crate) fn upload_column_from_batch_on_stream(
+        batch: &RecordBatch,
+        field: &arrow_schema::Field,
+        idx: usize,
+        stream: &CudaStream,
+        keepalive: &mut PinnedKeepalive,
+    ) -> BoltResult<GpuColumn> {
         let arr = batch.column(idx);
         let col = match field.data_type() {
-            arrow_schema::DataType::Int32 => {
-                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Int32)?
-            }
-            arrow_schema::DataType::Int64 => {
-                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Int64)?
-            }
-            arrow_schema::DataType::Float32 => {
-                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Float32)?
-            }
-            arrow_schema::DataType::Float64 => {
-                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Float64)?
-            }
-            arrow_schema::DataType::Boolean => {
-                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Bool)?
-            }
-            arrow_schema::DataType::Utf8 => {
-                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Utf8)?
-            }
+            arrow_schema::DataType::Int32 => GpuColumn::upload_on_stream(
+                field.name().clone(),
+                arr.as_ref(),
+                DataType::Int32,
+                stream,
+                keepalive,
+            )?,
+            arrow_schema::DataType::Int64 => GpuColumn::upload_on_stream(
+                field.name().clone(),
+                arr.as_ref(),
+                DataType::Int64,
+                stream,
+                keepalive,
+            )?,
+            arrow_schema::DataType::Float32 => GpuColumn::upload_on_stream(
+                field.name().clone(),
+                arr.as_ref(),
+                DataType::Float32,
+                stream,
+                keepalive,
+            )?,
+            arrow_schema::DataType::Float64 => GpuColumn::upload_on_stream(
+                field.name().clone(),
+                arr.as_ref(),
+                DataType::Float64,
+                stream,
+                keepalive,
+            )?,
+            arrow_schema::DataType::Boolean => GpuColumn::upload_on_stream(
+                field.name().clone(),
+                arr.as_ref(),
+                DataType::Bool,
+                stream,
+                keepalive,
+            )?,
+            arrow_schema::DataType::Utf8 => GpuColumn::upload_on_stream(
+                field.name().clone(),
+                arr.as_ref(),
+                DataType::Utf8,
+                stream,
+                keepalive,
+            )?,
             // Stage 6: native ingest path for `DictionaryArray<Int32, Utf8>`.
             // Stage 5 had this routed through `GpuColumn::upload` (which
             // would build a `DictUtf8` variant without validity); Stage 6
@@ -1308,16 +1413,23 @@ impl GpuTable {
                             field.name()
                         ))
                     })?;
-                GpuColumn::upload_dict_utf8(field.name().clone(), dict_arr)?
+                GpuColumn::upload_dict_utf8_on_stream(
+                    field.name().clone(),
+                    dict_arr,
+                    stream,
+                    keepalive,
+                )?
             }
             // sub-task B: route `Decimal128(p, s)` through the
             // canonical `GpuColumn::upload` path, which packs the i128
             // values into the interleaved `[lo, hi]` u64 buffer that
             // PTX `Op::LoadColumn128` reads.
-            arrow_schema::DataType::Decimal128(p, s) => GpuColumn::upload(
+            arrow_schema::DataType::Decimal128(p, s) => GpuColumn::upload_on_stream(
                 field.name().clone(),
                 arr.as_ref(),
                 DataType::Decimal128(*p, *s),
+                stream,
+                keepalive,
             )?,
             // F6: temporal columns. Date32 maps 1:1; Timestamp maps the Arrow
             // `TimeUnit` to the plan `TimeUnit` and interns the optional
@@ -1325,9 +1437,13 @@ impl GpuTable {
             // (i32 / i64) is what the upload path keys off — the dtype carries
             // the temporal semantics through to the download-side
             // reconstruction.
-            arrow_schema::DataType::Date32 => {
-                GpuColumn::upload(field.name().clone(), arr.as_ref(), DataType::Date32)?
-            }
+            arrow_schema::DataType::Date32 => GpuColumn::upload_on_stream(
+                field.name().clone(),
+                arr.as_ref(),
+                DataType::Date32,
+                stream,
+                keepalive,
+            )?,
             arrow_schema::DataType::Timestamp(arrow_unit, arrow_tz) => {
                 use crate::plan::logical_plan::{intern_timezone, TimeUnit};
                 let unit = match arrow_unit {
@@ -1338,10 +1454,12 @@ impl GpuTable {
                 };
                 let tz: Option<&'static str> =
                     arrow_tz.as_ref().map(|s| intern_timezone(s.as_ref()));
-                GpuColumn::upload(
+                GpuColumn::upload_on_stream(
                     field.name().clone(),
                     arr.as_ref(),
                     DataType::Timestamp(unit, tz),
+                    stream,
+                    keepalive,
                 )?
             }
             other => {
@@ -1355,20 +1473,96 @@ impl GpuTable {
         Ok(col)
     }
 
-    /// Upload every column of `batch` to the device.
+    /// Upload every column of `batch` to the device using pooled pinned host
+    /// staging and async H2D transfers on a single CUDA stream.
     pub fn from_record_batch(batch: &RecordBatch) -> BoltResult<Self> {
+        let (table, stream, keepalive) = Self::from_record_batch_async(batch)?;
+        stream.synchronize()?;
+        drop(keepalive);
+        Ok(table)
+    }
+
+    /// Async variant of [`Self::from_record_batch`] that returns the upload
+    /// stream and pinned keepalive buffers before `stream.synchronize()`.
+    pub(crate) fn from_record_batch_async(
+        batch: &RecordBatch,
+    ) -> BoltResult<(Self, CudaStream, PinnedKeepalive)> {
+        let stream = CudaStream::null_or_default();
+        let mut keepalive = PinnedKeepalive::new();
         let n_rows = batch.num_rows();
         let schema = batch.schema();
         let mut columns: Vec<GpuColumn> = Vec::with_capacity(batch.num_columns());
         for (idx, field) in schema.fields().iter().enumerate() {
-            let col = Self::upload_column_from_batch(batch, field, idx)?;
+            let col = Self::upload_column_from_batch_on_stream(
+                batch,
+                field,
+                idx,
+                &stream,
+                &mut keepalive,
+            )?;
             columns.push(col);
         }
-        Ok(Self {
-            n_rows,
-            columns,
-            last_uploaded_revision: 0,
-        })
+        Ok((
+            Self {
+                n_rows,
+                columns,
+                last_uploaded_revision: 0,
+            },
+            stream,
+            keepalive,
+        ))
+    }
+
+    /// Upload only the columns named in `projected_columns` from `batch` to
+    /// the device, preserving `n_rows` and schema column order.
+    ///
+    /// Columns in `batch` not present in `projected_columns` are skipped
+    /// completely (zero host staging, zero PCIe transfer, zero VRAM).
+    /// Names in `projected_columns` that do not exist in `batch.schema()`
+    /// (such as synthetic `__idx_<col>` names) are ignored.
+    pub fn from_record_batch_projected(
+        batch: &RecordBatch,
+        projected_columns: &[&str],
+    ) -> BoltResult<Self> {
+        let (table, stream, keepalive) =
+            Self::from_record_batch_projected_async(batch, projected_columns)?;
+        stream.synchronize()?;
+        drop(keepalive);
+        Ok(table)
+    }
+
+    /// Async variant of [`Self::from_record_batch_projected`].
+    pub(crate) fn from_record_batch_projected_async(
+        batch: &RecordBatch,
+        projected_columns: &[&str],
+    ) -> BoltResult<(Self, CudaStream, PinnedKeepalive)> {
+        let stream = CudaStream::null_or_default();
+        let mut keepalive = PinnedKeepalive::new();
+        let n_rows = batch.num_rows();
+        let schema = batch.schema();
+        let mut columns: Vec<GpuColumn> = Vec::with_capacity(projected_columns.len());
+        for (idx, field) in schema.fields().iter().enumerate() {
+            let name = field.name().as_str();
+            if projected_columns.iter().any(|&c| c == name) {
+                let col = Self::upload_column_from_batch_on_stream(
+                    batch,
+                    field,
+                    idx,
+                    &stream,
+                    &mut keepalive,
+                )?;
+                columns.push(col);
+            }
+        }
+        Ok((
+            Self {
+                n_rows,
+                columns,
+                last_uploaded_revision: 0,
+            },
+            stream,
+            keepalive,
+        ))
     }
 
     /// Borrow the column with the given name, if present.
@@ -1679,4 +1873,9 @@ mod tests {
         }
         assert!(col.data.validity_ptr().is_none());
     }
+
+    const _: fn() = || {
+        fn assert_send<T: Send>() {}
+        assert_send::<GpuTable>();
+    };
 }
