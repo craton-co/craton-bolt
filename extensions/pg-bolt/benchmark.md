@@ -1,113 +1,97 @@
-# `pg_bolt` Benchmarks (Docker Containers on NVIDIA L40S)
+# `pg_bolt` Benchmarks (TCP-Bridged & Extension Contenders)
 
-**License:** `AGPL-3.0-only` | **Extension:** `pg_bolt` `0.3.1` (`perf/reduce-extension-gaps` @ `ebad120`) + `craton-bolt` `0.15.0` (`dev` @ `81297fa`)
+**Hardware & Software Environment (Idle Host):**
+- **GPU:** NVIDIA RTX PRO 4500 Blackwell Server Edition (32 GB VRAM, Driver `595.99.02`, CUDA `12.4`)
+- **CPU / RAM:** 16 vCPUs, 72 GiB RAM (+ 32 GB NVMe swapfile), Ubuntu 22.04
+- **Versions:** `craton-bolt 0.16.2`, `DuckDB 2.0.0` (16T), `duckdb-bolt-extension 0.2.1`, `pg_bolt 0.3.3`, `PostgreSQL 18.7` (16T, `UNLOGGED`), `HeavyDB 6.1.1 CUDA` (baremetal & Docker `--gpus all` bridged port `6274`)
+- **Methodology:** 1 cold warmup + 5 warm iterations per query (median reported); one contender active at a time.
 
-All L40S measurements below were run inside Docker containers on an **idle** host (one container active at a time):
-- **GPU:** NVIDIA L40S (49,140 MiB VRAM, CUDA 12.6, Driver 595.91.07)
-- **CPU:** 12 vCPU AMD EPYC, Ubuntu 22.04 (`pg_bolt` rebench) / Ubuntu 24.04 (baseline contenders)
-- **Container Contenders:**
-  - `pg_bolt` `0.3.1` (`PostgreSQL 18.7`, `shared_buffers = 16GB`, `work_mem = 256MB`, `--shm-size=8g`, `--gpus all`)
-  - `pg_duckdb` (`pgduckdb/pgduckdb:18-main`, `SET duckdb.force_execution = true`)
-  - `HeavyDB` (`heavydb:cuda` built from `1978cc2cc`, `--gpus all`)
-  - `PostgreSQL 18.7` (`1-core` and `12-thread` `max_parallel_workers = 12`, `max_parallel_workers_per_gather = 11`; PostgreSQL's planner launches 1 leader + 7 workers on `sales`)
-
-> **Methodology notes:**
-> - Polars was removed from all tables because it trailed both DuckDB and HeavyDB across these workloads.
-> - `pg_duckdb` was timed with `\timing on` + `\o /dev/null` in `psql` because `EXPLAIN (ANALYZE, FORMAT JSON)` does not execute the DuckDB plan node.
-> - `pg_bolt` `CustomScan` attaches transparently (`cs=True`) to all 7 Sales queries (`Q1–Q7`) and all 11 Criterion queries below. `pg_bolt` IPC (`bolt.query_json(...)`) executes SQL inside the persistent `pg_bolt` GPU background worker over shared memory and returns JSONB.
+> **Scope:** End-to-end client/server & extension comparison (`pg_bolt 0.3.3`, `duckdb-bolt 0.2.1`, `DuckDB 2.0.0` behind TCP loopback with Arrow IPC framing, `HeavyDB 6.1.1` baremetal & Docker client `Total time` over Thrift/TCP, and `PostgreSQL 18.7` 16T). All prior L40S / RTX 2060 results have been replaced.
 
 ---
 
-## 1. 14-Column Sales OLAP Suite (`Q1–Q7`, 100M Rows)
+## 1. Suite Geomeans (End-to-End, ms)
 
-Schema adds `store_lat REAL`, `store_lon REAL` (`q6_geo_distance_agg`), and `unit_margin NUMERIC(10, 4)` (`q7_decimal_settlement`).
-
-| Query | PostgreSQL 18.7 (1T) | PostgreSQL 18.7 (12T) | `pg_duckdb` (Docker) | `HeavyDB` (Docker) | `pg_bolt` `CustomScan` / IPC (Warm) | `pg_bolt` CS vs PG (12T) | Break-Even vs PG (12T) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `q1_article_region_net` | 14,942.81 ms | 2,030.28 ms | 6,440.54 ms | 16.00 ms | **1.33 ms** / 8.46 ms | **1,527×** | 68 queries |
-| `q2_region_category_rev` | 22,407.97 ms | 3,074.43 ms | 7,408.82 ms | 24.00 ms | **4.24 ms** / 23.49 ms | **725×** | 45 queries |
-| `q3_store_profit` | 22,856.78 ms | 3,105.41 ms | 11,458.85 ms | 17.00 ms | **2.10 ms** / 10.75 ms | **1,479×** | 45 queries |
-| `q4_scalar_audit` | 14,478.51 ms | 2,185.89 ms | 8,081.44 ms | 26.00 ms | **0.98 ms** / 9.19 ms | **2,231×** | 63 queries |
-| `q5_customer_ltv` (500K groups) | 27,711.91 ms | 6,329.47 ms | 9,430.58 ms | **14.00 ms** | 133.89 ms / 1,349.54 ms | **47.3×** | 23 queries |
-| `q6_geo_distance_agg` (`Float32` GPS) | 10,385.81 ms | 2,047.40 ms | 8,847.04 ms | 16.00 ms | **2.27 ms** / 10.81 ms | **902×** | 67 queries |
-| `q7_decimal_settlement` (`NUMERIC`) | 23,547.84 ms | 4,127.38 ms | 11,138.34 ms | 20.00 ms | **1.72 ms** / 10.69 ms | **2,400×** | 34 queries |
-| **Table Load / Import** | 150.94s COPY | 150.94s COPY | 152.32s COPY | **34.30s COPY** | 122.98s `load_table` | — | — |
-
-- **Cold first-query latency at 100M (`q1`):** `13,735.85 ms` IPC (includes initial GPU upload/JIT), dropping to `8.46 ms` warm IPC / `1.33 ms` `CustomScan`; `q1–q4, q6–q7` `CustomScan` medians are `0.98–4.24 ms`.
-- **VRAM footprint:** `nvidia-smi` delta after `bolt.load_table('public.sales', 'sales')` was `44 MiB` (1M), `430 MiB` (10M), and `516 MiB` (100M), expanding to `4,140 MiB` delta (`5,065 MiB` total VRAM) after the first cold query at 100M.
-- **Data-type takeaway:** `Float64`, `Float32`, and `NUMERIC(10, 4)` (`q1–q4`, `q6–q7`) all run on GPU via `CustomScan` at **725×–2,400×** over 12-thread PostgreSQL 18.7, beating HeavyDB Docker (`16–26 ms`) across those six queries.
-
----
-
-## 2. 14-Column Sales OLAP Suite (`Q1–Q7`, 10M & 1M Rows)
-
-### 10M Rows (`bolt.load_table`: 13.20s)
-
-| Query | PG 18.7 (1T) | PG 18.7 (12T) | `pg_duckdb` | `HeavyDB` (Docker) | `pg_bolt` `CustomScan` / IPC | `pg_bolt` CS vs PG (12T) |
+| Suite | pg_bolt 0.3.3 | duckdb-bolt 0.2.1 | DuckDB 2.0 (TCP) | HeavyDB Baremetal (Total) | HeavyDB Docker (Total) | PostgreSQL 18.7 (16T) |
 |---|---:|---:|---:|---:|---:|---:|
-| `q1_article_region_net` | 1,455.08 ms | 267.53 ms | 687.63 ms | 10.00 ms | **0.58 ms** / 9.38 ms | **461×** |
-| `q2_region_category_rev` | 2,214.35 ms | 423.65 ms | 851.01 ms | 14.00 ms | **1.93 ms** / 21.59 ms | **220×** |
-| `q3_store_profit` | 2,282.84 ms | 424.85 ms | 968.13 ms | 12.00 ms | **0.96 ms** / 11.67 ms | **443×** |
-| `q4_scalar_audit` | 1,442.56 ms | 277.83 ms | 854.27 ms | 12.00 ms | **0.53 ms** / 9.44 ms | **524×** |
-| `q5_customer_ltv` | 2,882.65 ms | 2,895.94 ms | 1,066.35 ms | **9.00 ms** | 139.76 ms / 1,682.08 ms | **20.7×** |
-| `q6_geo_distance_agg` | 1,096.11 ms | 212.74 ms | 930.17 ms | 13.00 ms | **0.69 ms** / 9.10 ms | **308×** |
-| `q7_decimal_settlement` | 2,380.18 ms | 432.27 ms | 1,197.54 ms | 8.00 ms | **0.52 ms** / 9.80 ms | **831×** |
+| SSB SF=1 (6M, 13q) | **3.31 ms (13/13)** | 5.12 ms (13/13) | 8.57 ms (13/13) | 13.26 ms (13/13) | 11.52 ms (13/13) | 136.28 ms (13/13) |
+| SSB SF=17 (102M, 13q) | 13,206.81 ms (13/13) | **9.91 ms (13/13)** | 62.35 ms (13/13) | 19.12 ms (13/13) | 16.22 ms (13/13) | 1,433.13 ms (13/13) |
+| h2o 1M (11 agg queries) | **1.19 ms (11/11)** | 1.45 ms (11/11) | 3.73 ms (11/11) | 16.02 ms (11/11) | 12.99 ms (11/11) | 51.48 ms (11/11) |
+| h2o 100M (11 agg queries) | 8.86 ms (11/11) | **4.86 ms (11/11)** | 57.16 ms (11/11) | 26.26 ms (11/11) | 25.45 ms (11/11) | 1,394.72 ms (11/11) |
+| ClickBench 1M (43q) | **3.41 ms (33/43)** | 15.64 ms (43/43) | 4.42 ms (43/43) | 9.35 ms (34/43) | 8.54 ms (34/43) | 168.51 ms (43/43) |
 
-### 1M Rows (`bolt.load_table`: 1.16s)
+---
 
-| Query | PG 18.7 (1T) | PG 18.7 (12T) | `pg_duckdb` | `HeavyDB` (Docker) | `pg_bolt` `CustomScan` / IPC | `pg_bolt` CS vs PG (12T) |
+## 2. Unified h2o Suite — 100M Rows (11 Aggregate Queries, Median ms)
+
+| Query | pg_bolt 0.3.3 | duckdb-bolt 0.2.1 | DuckDB 2.0 (TCP) | HeavyDB Baremetal (Total) | HeavyDB Docker (Total) | PostgreSQL 18.7 (16T) |
 |---|---:|---:|---:|---:|---:|---:|
-| `q1_article_region_net` | 146.86 ms | 53.08 ms | 91.72 ms | 17.00 ms | **0.57 ms** / 7.43 ms | **93.1×** |
-| `q2_region_category_rev` | 227.15 ms | 74.07 ms | 105.91 ms | 20.00 ms | **1.62 ms** / 19.99 ms | **45.7×** |
-| `q3_store_profit` | 228.32 ms | 72.66 ms | 126.48 ms | 17.00 ms | **0.79 ms** / 9.66 ms | **92.0×** |
-| `q4_scalar_audit` | 148.01 ms | 49.05 ms | 113.09 ms | 13.00 ms | **0.53 ms** / 7.57 ms | **92.5×** |
-| `q5_customer_ltv` | 305.28 ms | 308.48 ms | 186.38 ms | **11.00 ms** | 112.70 ms / 1,222.27 ms | **2.7×** |
-| `q6_geo_distance_agg` | 110.66 ms | 42.09 ms | 105.19 ms | 14.00 ms | **0.56 ms** / 8.40 ms | **75.2×** |
-| `q7_decimal_settlement` | 238.02 ms | 71.36 ms | 115.56 ms | 8.00 ms | **0.43 ms** / 7.58 ms | **166.0×** |
+| `c1_fma_sum` | **4.41 ms** | 5.41 ms | 52.22 ms | 14.00 ms | 13.00 ms | 771.85 ms |
+| `c2_poly4_sum` | **1.69 ms** | 2.71 ms | 23.40 ms | 12.00 ms | 11.00 ms | 854.74 ms |
+| `c3_sphere_filter_sum` | **3.36 ms** | 4.38 ms | 43.96 ms | 14.00 ms | 14.00 ms | 902.69 ms |
+| `c4_weighted_sum` | **4.45 ms** | 5.50 ms | 55.20 ms | 15.00 ms | 14.00 ms | 802.78 ms |
+| `c5_filtered_fma_sum` | **4.41 ms** | 5.66 ms | 54.74 ms | 15.00 ms | 15.00 ms | 821.48 ms |
+| `c6_poly12_sum` | **4.31 ms** | 6.19 ms | 41.28 ms | 22.00 ms | 25.00 ms | 1,499.10 ms |
+| `q1_low_card_sum` | **0.588 ms** | 1.58 ms | 28.87 ms | 11.00 ms | 11.00 ms | 1,265.48 ms |
+| `q2_med_card_2sum` | 15.10 ms | **6.27 ms** | 49.37 ms | 42.00 ms | 33.00 ms | 1,502.99 ms |
+| `q3_two_key_sum` | 262.60 ms | **5.58 ms** | 162.32 ms | 71.00 ms | 76.00 ms | 3,647.29 ms |
+| `q4_low_card_3avg` | **4.65 ms** | 5.99 ms | 47.64 ms | 72.00 ms | 69.00 ms | 1,667.68 ms |
+| `q5_high_card_sum` | 1,143.88 ms | **8.73 ms** | 288.32 ms | 149.00 ms | 145.00 ms | 5,703.41 ms |
 
 ---
 
-## 3. Criterion Suites in Containers (10M Rows)
+## 3. Unified h2o Suite — 1M Rows (11 Aggregate Queries, Median ms)
 
-### h2o.ai `GROUP BY` (`olap_benchmarks`, 10M rows)
-
-| Query | PG 18.7 (1T) | PG 18.7 (12T) | `pg_duckdb` | `HeavyDB` (Docker) | `pg_bolt` `CustomScan` / IPC |
-|---|---:|---:|---:|---:|---:|
-| `q1_low_card_sum` | 1,702.51 ms | 319.26 ms | 749.04 ms | 11.00 ms | **0.65 ms** / 8.02 ms |
-| `q2_med_card_2sum` | 1,980.05 ms | 372.92 ms | 707.90 ms | 82.00 ms | **3.26 ms** / 30.17 ms |
-| `q3_two_key_sum` | 2,140.50 ms | 2,313.74 ms | 989.31 ms | 12.00 ms | **3.06 ms** / 29.00 ms |
-| `q4_low_card_3avg` | 2,080.67 ms | 433.68 ms | 1,135.38 ms | 14.00 ms | **0.92 ms** / 9.16 ms |
-| `q5_high_card_sum` | 3,107.66 ms | 3,609.90 ms | 1,479.01 ms | **10.00 ms** | 182.75 ms / 2,073.65 ms |
-
-### Compute-Bound Expressions (`compute_benchmarks`, 10M rows)
-
-| Query | PG 18.7 (1T) | PG 18.7 (12T) | `pg_duckdb` | `HeavyDB` (Docker) | `pg_bolt` `CustomScan` / IPC |
-|---|---:|---:|---:|---:|---:|
-| `c1_fma_sum` | 1,203.45 ms | 266.58 ms | 1,169.47 ms | 13.00 ms | **0.51 ms** / 9.57 ms |
-| `c2_poly4_sum` | 1,457.31 ms | 326.88 ms | 1,035.96 ms | 14.00 ms | **0.54 ms** / 9.28 ms |
-| `c3_sphere_filter_sum` | 1,119.08 ms | 260.12 ms | 1,172.78 ms | 12.00 ms | **0.48 ms** / 9.26 ms |
-| `c4_weighted_sum` | 1,383.60 ms | 305.03 ms | 766.74 ms | 11.00 ms | **0.56 ms** / 9.65 ms |
-| `c5_filtered_fma_sum` | 935.00 ms | 212.08 ms | 760.46 ms | 12.00 ms | **0.54 ms** / 9.48 ms |
-| `c6_poly12_sum` | 2,091.86 ms | 449.22 ms | 631.17 ms | 18.00 ms | **0.79 ms** / 9.10 ms |
+| Query | pg_bolt 0.3.3 | duckdb-bolt 0.2.1 | DuckDB 2.0 (TCP) | HeavyDB Baremetal (Total) | HeavyDB Docker (Total) | PostgreSQL 18.7 (16T) |
+|---|---:|---:|---:|---:|---:|---:|
+| `c1_fma_sum` | **0.132 ms** | 1.36 ms | 2.60 ms | 8.00 ms | 4.00 ms | 28.69 ms |
+| `c2_poly4_sum` | **0.186 ms** | 1.11 ms | 1.58 ms | 6.00 ms | 5.00 ms | 33.57 ms |
+| `c3_sphere_filter_sum` | **0.147 ms** | 1.40 ms | 2.23 ms | 8.00 ms | 5.00 ms | 32.45 ms |
+| `c4_weighted_sum` | **0.142 ms** | 1.14 ms | 2.54 ms | 6.00 ms | 5.00 ms | 31.78 ms |
+| `c5_filtered_fma_sum` | **0.145 ms** | 1.11 ms | 2.62 ms | 7.00 ms | 4.00 ms | 33.61 ms |
+| `c6_poly12_sum` | **0.235 ms** | 1.67 ms | 2.85 ms | 13.00 ms | 10.00 ms | 43.21 ms |
+| `q1_low_card_sum` | **0.231 ms** | 1.03 ms | 1.57 ms | 8.00 ms | 8.00 ms | 38.37 ms |
+| `q2_med_card_2sum` | 12.63 ms | **1.18 ms** | 4.11 ms | 35.00 ms | 33.00 ms | 41.36 ms |
+| `q3_two_key_sum` | 337.16 ms | **2.17 ms** | 20.08 ms | 63.00 ms | 64.00 ms | 160.43 ms |
+| `q4_low_card_3avg` | **0.467 ms** | 1.27 ms | 2.63 ms | 46.00 ms | 48.00 ms | 45.46 ms |
+| `q5_high_card_sum` | 871.94 ms | **4.01 ms** | 33.18 ms | 105.00 ms | 110.00 ms | 402.93 ms |
 
 ---
 
-## 4. Underlying Engine (`craton-bolt` `0.15.0`) vs. `HeavyDB` on Local RTX 2060 (12 GB)
+## 4. Star Schema Benchmark — SSB SF=17 (102M Rows, Median ms)
 
-Unaggregated row-output suites run on an idle local **NVIDIA GeForce RTX 2060 (12,288 MiB VRAM)** comparing `craton-bolt` `0.15.0` (end-to-end Arrow `RecordBatch` output) against `HeavyDB` (`heavydb:cuda` Docker container, `heavysql -t -q`, reporting server `Execution time` and client `Total time` including Thrift row serialization).
+| Query | pg_bolt 0.3.3 | duckdb-bolt 0.2.1 | DuckDB 2.0 (TCP) | HeavyDB Baremetal (Total) | HeavyDB Docker (Total) | PostgreSQL 18.7 (16T) |
+|---|---:|---:|---:|---:|---:|---:|
+| `Q1.1` | 7,110.67 ms | **3.07 ms** | 51.46 ms | 14.00 ms | 12.00 ms | 973.75 ms |
+| `Q1.2` | 7,896.99 ms | **2.53 ms** | 45.55 ms | 14.00 ms | 13.00 ms | 1,038.85 ms |
+| `Q1.3` | 7,857.63 ms | **2.73 ms** | 39.76 ms | 13.00 ms | 12.00 ms | 1,098.64 ms |
+| `Q2.1` | 22,783.36 ms | **13.59 ms** | 68.00 ms | 21.00 ms | 15.00 ms | 1,512.12 ms |
+| `Q2.2` | 20,487.40 ms | **13.20 ms** | 62.32 ms | 17.00 ms | 15.00 ms | 1,334.84 ms |
+| `Q2.3` | 19,188.11 ms | **10.49 ms** | 42.67 ms | 15.00 ms | 14.00 ms | 1,354.78 ms |
+| `Q3.1` | 33,100.57 ms | **12.11 ms** | 91.09 ms | 19.00 ms | 14.00 ms | 1,905.96 ms |
+| `Q3.2` | 20,638.50 ms | **11.15 ms** | 67.97 ms | 26.00 ms | 20.00 ms | 1,313.32 ms |
+| `Q3.3` | 19,147.23 ms | **7.97 ms** | 53.28 ms | 26.00 ms | 20.00 ms | 1,187.02 ms |
+| `Q3.4` | 1,628.62 ms | **7.65 ms** | 56.02 ms | 23.00 ms | 19.00 ms | 1,140.98 ms |
+| `Q4.1` | 46,611.54 ms | 28.67 ms | 99.72 ms | 19.00 ms | **18.00 ms** | 1,964.54 ms |
+| `Q4.2` | 13,849.88 ms | 34.15 ms | 90.75 ms | 23.00 ms | **19.00 ms** | 1,834.39 ms |
+| `Q4.3` | 6,842.16 ms | 27.50 ms | 76.40 ms | 26.00 ms | **25.00 ms** | 2,897.37 ms |
 
-### 50M-Row Arithmetic & Filtering (`query_benchmarks`)
+---
 
-| Query | `Craton Bolt` (E2E Arrow) | `HeavyDB` Exec (Server) | `HeavyDB` Total (incl. Thrift) |
-|---|---:|---:|---:|
-| `proj` (passthrough, 50M) | **177.52 ms** | 271.00 ms | 5,830.00 ms |
-| `arith` (20-op chain, 50M) | **174.14 ms** | 465.00 ms | 5,419.00 ms |
-| `filtered` (~12.5M rows) | **75.86 ms** | 328.00 ms | 1,661.00 ms |
+## 5. Star Schema Benchmark — SSB SF=1 (6M Rows, Median ms)
 
-### Scaling (`scaling_benchmarks` — `fused_filter_projection`, 1M / 10M / 100M)
-
-| Scale | `Craton Bolt` (E2E Arrow) | `HeavyDB` Exec (Server) | `HeavyDB` Total (incl. Thrift) |
-|---|---:|---:|---:|
-| 1M rows (~750K out) | **3.90 ms** | 40.00 ms | 106.00 ms |
-| 10M rows (~7.5M out) | **35.68 ms** | 138.00 ms | 877.00 ms |
-| 100M rows (~75M out) | 543.97 ms | **361.00 ms** | 8,365.00 ms |
+| Query | pg_bolt 0.3.3 | duckdb-bolt 0.2.1 | DuckDB 2.0 (TCP) | HeavyDB Baremetal (Total) | HeavyDB Docker (Total) | PostgreSQL 18.7 (16T) |
+|---|---:|---:|---:|---:|---:|---:|
+| `Q1.1` | **0.159 ms** | 1.92 ms | 6.80 ms | 18.00 ms | 13.00 ms | 111.64 ms |
+| `Q1.2` | **0.187 ms** | 2.51 ms | 4.70 ms | 13.00 ms | 11.00 ms | 114.13 ms |
+| `Q1.3` | **0.188 ms** | 1.83 ms | 4.63 ms | 13.00 ms | 9.00 ms | 119.72 ms |
+| `Q2.1` | **2.22 ms** | 4.96 ms | 9.69 ms | 15.00 ms | 13.00 ms | 138.94 ms |
+| `Q2.2` | 10.46 ms | **4.34 ms** | 9.20 ms | 12.00 ms | 10.00 ms | 134.10 ms |
+| `Q2.3` | **1.47 ms** | 4.24 ms | 9.03 ms | 10.00 ms | 10.00 ms | 115.69 ms |
+| `Q3.1` | **9.71 ms** | 13.57 ms | 11.43 ms | 14.00 ms | 10.00 ms | 139.70 ms |
+| `Q3.2` | 10.34 ms | **2.64 ms** | 9.81 ms | 17.00 ms | 16.00 ms | 119.95 ms |
+| `Q3.3` | 10.09 ms | **2.95 ms** | 8.05 ms | 16.00 ms | 17.00 ms | 102.96 ms |
+| `Q3.4` | 10.24 ms | **3.32 ms** | 6.76 ms | 16.00 ms | 16.00 ms | 119.13 ms |
+| `Q4.1` | 14.65 ms | 17.54 ms | 12.54 ms | 10.00 ms | **8.00 ms** | 170.01 ms |
+| `Q4.2` | 15.51 ms | 20.18 ms | 13.47 ms | **9.00 ms** | 9.00 ms | 358.99 ms |
+| `Q4.3` | 12.89 ms | 16.65 ms | **10.99 ms** | 13.00 ms | 12.00 ms | 135.58 ms |
