@@ -87,6 +87,12 @@ impl StreamSet {
         self.streams.is_empty()
     }
 
+    #[cfg(not(feature = "cuda-stub"))]
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.streams.clear();
+    }
+
     /// Iterate the distinct recorded stream handles, in first-seen order.
     ///
     /// Lets sibling modules' `Drop`-time fence loops walk the set without
@@ -1590,6 +1596,15 @@ impl<T: Pod> PinnedHostBuffer<T> {
     #[inline]
     pub fn mark_stream_use(&self, stream: CUstream) {
         self.used_streams.lock().insert(stream);
+    }
+
+    /// Clear recorded stream uses after the caller has already synchronized
+    /// every recorded stream, avoiding redundant `cuStreamSynchronize` calls
+    /// on `Drop`.
+    #[cfg(not(feature = "cuda-stub"))]
+    #[inline]
+    pub(crate) fn clear_stream_uses(&mut self) {
+        self.used_streams.get_mut().clear();
     }
 
     /// Number of distinct streams currently recorded for this buffer.
