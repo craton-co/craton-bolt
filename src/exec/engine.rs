@@ -1314,6 +1314,10 @@ pub struct Engine {
     /// Compiled physical plans for repeated top-level SQL (see
     /// `engine_query::CompiledPlanCache`). Host-only data; no device handles.
     pub(crate) compiled_plans: RefCell<crate::exec::engine_query::CompiledPlanCache>,
+    /// Compiled physical plans for transient streaming batches (see
+    /// `engine_query::TransientPlanCache`). Never invalidated by transient
+    /// batch execution.
+    pub(crate) transient_plans: RefCell<crate::exec::engine_query::TransientPlanCache>,
     /// Registered [`StorageTable`](crate::storage::StorageTable)s and the scan
     /// installed for each (see `engine_storage`). Their scanned data lives in
     /// `streaming_sources` as a materialized overlay entry.
@@ -1800,6 +1804,7 @@ impl EngineBuilder {
             optimize: !self.disable_optimizer,
             data_epoch: std::cell::Cell::new(0),
             compiled_plans: RefCell::new(crate::exec::engine_query::CompiledPlanCache::default()),
+            transient_plans: RefCell::new(crate::exec::engine_query::TransientPlanCache::default()),
             storage_tables: RefCell::new(HashMap::new()),
             table_versions: RefCell::new(HashMap::new()),
             views: RefCell::new(HashMap::new()),

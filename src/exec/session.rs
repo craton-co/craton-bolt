@@ -310,6 +310,33 @@ impl Database {
         }
     }
 
+    /// Compile `sql` once against `table_name` and `schema` (cached on the
+    /// engine) and return a [`PreparedTransientPlan`](crate::PreparedTransientPlan)
+    /// so caller threads can perform projected, pinned, async H2D uploads
+    /// *outside* [`Database::with_engine`] in parallel.
+    pub fn prepare_transient_sql(
+        &self,
+        table_name: impl Into<String>,
+        schema: arrow_schema::SchemaRef,
+        sql: impl Into<String>,
+    ) -> BoltResult<crate::exec::engine_query::PreparedTransientPlan> {
+        let table_name = table_name.into();
+        let sql = sql.into();
+        self.with_engine(move |e| e.prepare_transient_sql(table_name, schema, sql))?
+    }
+
+    /// Execute a [`PreparedTransientPlan`](crate::PreparedTransientPlan)
+    /// against a `GpuTable` that was already uploaded by the caller thread
+    /// outside [`Database::with_engine`].
+    pub fn execute_transient(
+        &self,
+        plan: crate::exec::engine_query::PreparedTransientPlan,
+        batch: RecordBatch,
+        gpu_table: crate::exec::gpu_table::GpuTable,
+    ) -> BoltResult<crate::exec::engine::QueryHandle> {
+        self.with_engine(move |e| e.execute_prepared_transient(&plan, batch, gpu_table))?
+    }
+
     /// Counters since open.
     pub fn stats(&self) -> DatabaseStats {
         let c = &self.inner.counters;
