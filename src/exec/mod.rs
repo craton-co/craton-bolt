@@ -173,6 +173,7 @@ pub mod window;
 pub mod like;
 
 pub use engine::{Engine, EngineBuilder, QueryHandle};
+pub use engine_query::PreparedTransientPlan;
 #[doc(hidden)]
 pub use launch::{launch_1d, CudaStream, KernelArgs};
 pub use streaming::{BatchProducer, BatchStream, MorselPlan, PinnedBudget, TableSource};

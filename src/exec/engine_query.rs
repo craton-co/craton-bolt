@@ -898,6 +898,347 @@ impl Engine {
     }
 }
 
+const TRANSIENT_PLAN_CACHE_CAP: usize = 64;
+
+/// `(SQL text, transient table name, Arrow schema, base provider schema_version)`.
+type TransientPlanKey = (String, String, arrow_schema::Schema, u64);
+
+/// Per-engine cache of [`PreparedTransientPlan`]s. Separate from
+/// [`CompiledPlanCache`] and never invalidated by transient batch execution.
+#[derive(Default)]
+pub(crate) struct TransientPlanCache {
+    map: std::collections::HashMap<TransientPlanKey, PreparedTransientPlan>,
+    order: std::collections::VecDeque<TransientPlanKey>,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+}
+
+impl TransientPlanCache {
+    fn get(&mut self, key: &TransientPlanKey) -> Option<PreparedTransientPlan> {
+        match self.map.get(key) {
+            Some(p) => {
+                self.hits += 1;
+                Some(p.clone())
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    fn insert(&mut self, key: TransientPlanKey, plan: PreparedTransientPlan) {
+        if self.map.contains_key(&key) {
+            return;
+        }
+        while self.map.len() >= TRANSIENT_PLAN_CACHE_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, plan);
+    }
+}
+
+/// A SQL query compiled once against a transient table's Arrow schema, ready
+/// to execute repeatedly over incoming [`RecordBatch`]es without mutating the
+/// engine's table registry or invalidating `compiled_plans`.
+///
+/// Exposes [`Self::required_columns`] and [`Self::upload_batch`] so
+/// multi-threaded callers can perform projected, pinned, async H2D uploads
+/// *outside* [`crate::Database::with_engine`] in parallel before submitting the
+/// uploaded [`GpuTable`](crate::exec::gpu_table::GpuTable) for execution.
+#[derive(Debug, Clone)]
+pub struct PreparedTransientPlan {
+    pub(crate) table_name: String,
+    pub(crate) arrow_schema: arrow_schema::SchemaRef,
+    pub(crate) plan_schema: crate::plan::Schema,
+    pub(crate) sql: String,
+    pub(crate) phys: PhysicalPlan,
+    pub(crate) required_columns: Vec<String>,
+}
+
+impl PreparedTransientPlan {
+    /// Transient table name this plan binds to.
+    pub fn table_name(&self) -> &str {
+        &self.table_name
+    }
+
+    /// Original SQL text.
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// Base-table columns of [`Self::table_name`] referenced by this plan.
+    pub fn required_columns(&self) -> &[String] {
+        &self.required_columns
+    }
+
+    /// Upload only the required columns of `batch` to the device using pooled
+    /// pinned host memory and async H2D on a pooled CUDA stream.
+    ///
+    /// Safe to call from any host thread *outside* [`crate::Database::with_engine`]
+    /// (the CUDA driver wrappers bind the context to the calling thread).
+    pub fn upload_batch(
+        &self,
+        batch: &RecordBatch,
+    ) -> BoltResult<crate::exec::gpu_table::GpuTable> {
+        if batch.schema().as_ref() != self.arrow_schema.as_ref() {
+            return Err(BoltError::Plan(format!(
+                "transient batch schema mismatch for table '{}': expected {:?}, got {:?}",
+                self.table_name, self.arrow_schema, batch.schema()
+            )));
+        }
+        let cols: Vec<&str> = self.required_columns.iter().map(String::as_str).collect();
+        crate::exec::gpu_table::GpuTable::from_record_batch_projected(batch, &cols)
+    }
+}
+
+/// Read-only `TableProvider` overlay exposing one transient `(table_name, schema)`
+/// on top of `&MemTableProvider` without mutating `base` or bumping its
+/// `schema_version`.
+struct TransientSchemaProvider<'a> {
+    base: &'a crate::plan::MemTableProvider,
+    table_name: &'a str,
+    schema: crate::plan::Schema,
+    nullable: Vec<bool>,
+}
+
+impl crate::plan::TableProvider for TransientSchemaProvider<'_> {
+    fn schema(&self, name: &str) -> BoltResult<crate::plan::Schema> {
+        if name == self.table_name {
+            Ok(self.schema.clone())
+        } else {
+            self.base.schema(name)
+        }
+    }
+
+    fn has_nulls(&self, table_name: &str, col_idx: usize) -> bool {
+        if table_name == self.table_name {
+            self.nullable.get(col_idx).copied().unwrap_or(false)
+        } else {
+            crate::plan::TableProvider::has_nulls(self.base, table_name, col_idx)
+        }
+    }
+
+    fn sql_semantics(&self) -> crate::plan::SqlSemantics {
+        self.base.sql_semantics()
+    }
+}
+
+/// RAII guard that binds a transient `(batch, GpuTable, device_overlay)` into
+/// [`Engine`] for the duration of one execution and restores prior state on drop.
+struct TransientBindingGuard<'a> {
+    engine: &'a mut Engine,
+    table_name: String,
+    prev_table: Option<Vec<RecordBatch>>,
+    prev_gpu: Option<Option<crate::exec::gpu_table::GpuTable>>,
+    prev_overlay: Option<crate::plan::Schema>,
+}
+
+impl Drop for TransientBindingGuard<'_> {
+    fn drop(&mut self) {
+        match self.prev_overlay.take() {
+            Some(s) => {
+                self.engine
+                    .device_overlays
+                    .borrow_mut()
+                    .insert(self.table_name.clone(), s);
+            }
+            None => {
+                self.engine
+                    .device_overlays
+                    .borrow_mut()
+                    .remove(&self.table_name);
+            }
+        }
+        match self.prev_gpu.take() {
+            Some(g) => {
+                self.engine
+                    .gpu_tables
+                    .borrow_mut()
+                    .insert(self.table_name.clone(), g);
+            }
+            None => {
+                self.engine.gpu_tables.borrow_mut().remove(&self.table_name);
+            }
+        }
+        match self.prev_table.take() {
+            Some(t) => {
+                self.engine.tables.insert(self.table_name.clone(), t);
+            }
+            None => {
+                self.engine.tables.remove(&self.table_name);
+            }
+        }
+    }
+}
+
+impl Engine {
+    /// Compile `sql` once against `table_name` and `schema` without mutating the
+    /// table registry, bumping `data_epoch`, or invalidating `compiled_plans`.
+    ///
+    /// Repeated calls with the same `(sql, table_name, schema)` hit the
+    /// engine's [`TransientPlanCache`].
+    pub fn prepare_transient_sql(
+        &self,
+        table_name: impl Into<String>,
+        schema: arrow_schema::SchemaRef,
+        sql: impl Into<String>,
+    ) -> BoltResult<PreparedTransientPlan> {
+        let table_name = table_name.into();
+        let sql = sql.into();
+        reject_table_statement(&sql)?;
+        let base_ver = crate::plan::TableProvider::schema_version(&self.provider);
+        let key: TransientPlanKey = (
+            sql.clone(),
+            table_name.clone(),
+            schema.as_ref().clone(),
+            base_ver,
+        );
+        let cacheable = self.rewrites.is_empty();
+        if cacheable {
+            if let Some(cached) = self.transient_plans.borrow_mut().get(&key) {
+                return Ok(cached);
+            }
+        }
+
+        let plan_schema = crate::exec::engine_support::arrow_schema_to_plan_schema(schema.as_ref())?;
+        let nullable: Vec<bool> = schema.fields().iter().map(|f| f.is_nullable()).collect();
+        let overlay = TransientSchemaProvider {
+            base: &self.provider,
+            table_name: &table_name,
+            schema: plan_schema.clone(),
+            nullable,
+        };
+
+        let parse_start = Instant::now();
+        let shape = classify_query(&sql, &overlay)?;
+        crate::metrics::metrics()
+            .observe_duration(crate::metrics::Phase::Parse, parse_start.elapsed());
+
+        let plan = match shape {
+            QueryShape::Generic(plan)
+                if !crate::plan::extended_types::lower_plan(&plan)?.changed =>
+            {
+                plan
+            }
+            QueryShape::Generic(_) => {
+                return Err(BoltError::Plan(
+                    "transient plan preparation does not support extended types".into(),
+                ))
+            }
+            _ => {
+                return Err(BoltError::Plan(
+                    "transient plan preparation only supports generic SQL queries".into(),
+                ))
+            }
+        };
+
+        self.check_integer_overflow(&plan)?;
+        let plan_start = Instant::now();
+        let mut resolve = |subplan: LogicalPlan| -> BoltResult<RecordBatch> {
+            self.execute_logical(&subplan, false, false)
+                .map(QueryHandle::into_record_batch)
+        };
+        let empty_dict = DictRegistry::default();
+        let compiler = QueryCompiler {
+            dict: &empty_dict,
+            rewrites: &self.rewrites,
+            optimize: self.optimize,
+            estimator: self.row_estimator(),
+            semantics: self.sql_semantics,
+        };
+        let compiled = compiler.compile(&plan, true, Subqueries::Resolve(&mut resolve))?;
+        crate::metrics::metrics()
+            .observe_duration(crate::metrics::Phase::Plan, plan_start.elapsed());
+
+        let lower_start = Instant::now();
+        let mut phys = crate::plan::lower_physical(&compiled.plan)?;
+        crate::plan::physical_plan::populate_input_validity(&mut phys, &overlay);
+        crate::metrics::metrics()
+            .observe_duration(crate::metrics::Phase::Lower, lower_start.elapsed());
+
+        let required_columns: Vec<String> = phys.referenced_columns(&table_name).into_iter().collect();
+        let prepared = PreparedTransientPlan {
+            table_name,
+            arrow_schema: schema,
+            plan_schema,
+            sql,
+            phys,
+            required_columns,
+        };
+        if cacheable {
+            self.transient_plans.borrow_mut().insert(key, prepared.clone());
+        }
+        Ok(prepared)
+    }
+
+    /// Execute a [`PreparedTransientPlan`] against a caller-uploaded `gpu_table`
+    /// and host `batch` without mutating `data_epoch`, `schema_version`, or
+    /// `compiled_plans`.
+    pub fn execute_prepared_transient(
+        &mut self,
+        plan: &PreparedTransientPlan,
+        batch: RecordBatch,
+        gpu_table: crate::exec::gpu_table::GpuTable,
+    ) -> BoltResult<QueryHandle> {
+        if batch.num_rows() != gpu_table.n_rows {
+            return Err(BoltError::Plan(format!(
+                "transient batch row count ({}) disagrees with uploaded GpuTable ({})",
+                batch.num_rows(),
+                gpu_table.n_rows
+            )));
+        }
+        let name = plan.table_name.clone();
+        let prev_table = self.tables.insert(name.clone(), vec![batch]);
+        let prev_gpu = self.gpu_tables.borrow_mut().insert(name.clone(), Some(gpu_table));
+        let prev_overlay = self
+            .device_overlays
+            .borrow_mut()
+            .insert(name.clone(), plan.plan_schema.clone());
+        let guard = TransientBindingGuard {
+            engine: self,
+            table_name: name,
+            prev_table,
+            prev_gpu,
+            prev_overlay,
+        };
+        let phys = &plan.phys;
+        let engine_ref: &Engine = guard.engine;
+        engine_ref.run_top_level(|| engine_ref.timed_execute(|| engine_ref.execute(phys)))
+    }
+
+    /// Execute `sql` against a transient `batch` bound to `table_name` without
+    /// busting `compiled_plans` or uploading unreferenced columns.
+    ///
+    /// Falls back to `replace_table` + `sql` + `deregister_table` for query
+    /// shapes not handled by [`Self::prepare_transient_sql`].
+    pub fn sql_on_batch(
+        &mut self,
+        table_name: impl Into<String>,
+        batch: RecordBatch,
+        sql: &str,
+    ) -> BoltResult<QueryHandle> {
+        let table_name = table_name.into();
+        match self.prepare_transient_sql(table_name.clone(), batch.schema(), sql) {
+            Ok(plan) => {
+                let gpu_table = plan.upload_batch(&batch)?;
+                self.execute_prepared_transient(&plan, batch, gpu_table)
+            }
+            Err(_) => {
+                self.replace_table(table_name.clone(), batch)?;
+                let res = self.sql(sql);
+                let _ = self.deregister_table(&table_name);
+                res
+            }
+        }
+    }
+}
+
 /// Render a compiled plan for [`Engine::explain_sql`].
 fn render_explain(compiled: &CompiledLogical) -> String {
     let mut out = String::from("Logical plan:\n");
@@ -1188,5 +1529,71 @@ mod tests {
             .join()
             .expect("compile thread overflowed or panicked");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn transient_plan_cache_hits_and_provider_preserves_version() {
+        let base = provider();
+        let ver_before = crate::plan::TableProvider::schema_version(&base);
+        let schema = crate::plan::Schema::new(vec![
+            Field::new("region_id", DataType::Int32, false),
+            Field::new("price", DataType::Float64, false),
+            Field::new("unused", DataType::Int64, false),
+        ]);
+        let overlay = TransientSchemaProvider {
+            base: &base,
+            table_name: "__input_0",
+            schema: schema.clone(),
+            nullable: vec![false, false, false],
+        };
+        // Overlay resolves both the transient table and permanent base tables
+        // without mutating `base.schema_version()`.
+        assert_eq!(
+            crate::plan::TableProvider::schema(&overlay, "__input_0")
+                .unwrap()
+                .fields
+                .len(),
+            3
+        );
+        assert_eq!(
+            crate::plan::TableProvider::schema(&overlay, "t")
+                .unwrap()
+                .fields
+                .len(),
+            2
+        );
+        assert_eq!(
+            crate::plan::TableProvider::schema_version(&base),
+            ver_before
+        );
+
+        let arrow_schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("region_id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("price", arrow_schema::DataType::Float64, false),
+        ]));
+        let phys = crate::plan::lower_physical(
+            &crate::plan::parse_sql("SELECT region_id FROM __input_0", &overlay).unwrap(),
+        )
+        .unwrap();
+        let plan = PreparedTransientPlan {
+            table_name: "__input_0".into(),
+            arrow_schema: arrow_schema.clone(),
+            plan_schema: schema,
+            sql: "SELECT region_id FROM __input_0".into(),
+            phys,
+            required_columns: vec!["region_id".into()],
+        };
+        let key: TransientPlanKey = (
+            plan.sql.clone(),
+            plan.table_name.clone(),
+            arrow_schema.as_ref().clone(),
+            ver_before,
+        );
+        let mut cache = TransientPlanCache::default();
+        assert!(cache.get(&key).is_none());
+        assert_eq!(cache.misses, 1);
+        cache.insert(key.clone(), plan);
+        assert!(cache.get(&key).is_some());
+        assert_eq!(cache.hits, 1);
     }
 }
