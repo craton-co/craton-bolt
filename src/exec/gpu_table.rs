@@ -12,7 +12,9 @@ use crate::cuda::cuda_sys::CUdeviceptr;
 use crate::cuda::dictionary::DictionaryColumn;
 use crate::cuda::GpuVec;
 use crate::error::{BoltError, BoltResult};
-use crate::exec::gpu_upload::{upload_primitive_pinned_async, PinnedKeepalive};
+use crate::exec::gpu_upload::{
+    upload_pinned_filled_async, upload_primitive_pinned_async, PinnedKeepalive,
+};
 use crate::exec::launch::CudaStream;
 use crate::plan::DataType;
 
@@ -328,12 +330,15 @@ fn unpacked_validity_from_arrow_on_stream(
         return Ok(None);
     }
     let n = arr.len();
-    let mut validity: Vec<u8> = Vec::with_capacity(n);
-    for i in 0..n {
-        validity.push(if arr.is_null(i) { 0 } else { 1 });
-    }
-    Ok(Some(upload_primitive_pinned_async(
-        &validity, stream, keepalive,
+    Ok(Some(upload_pinned_filled_async(
+        n,
+        |dst| {
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = if arr.is_null(i) { 0 } else { 1 };
+            }
+        },
+        stream,
+        keepalive,
     )?))
 }
 
@@ -705,7 +710,7 @@ impl GpuColumn {
         let mut keepalive = PinnedKeepalive::new();
         let col = Self::upload_on_stream(name, arr, dtype, &stream, &mut keepalive)?;
         stream.synchronize()?;
-        drop(keepalive);
+        keepalive.clear_and_drop();
         Ok(col)
     }
 
@@ -812,25 +817,37 @@ impl GpuColumn {
                     .ok_or_else(|| type_mismatch_err(arr, "Bool"))?;
                 let n = ba.len();
                 if ba.null_count() == 0 {
-                    let mut bytes: Vec<u8> = Vec::with_capacity(n);
-                    for i in 0..n {
-                        bytes.push(if ba.value(i) { 1 } else { 0 });
-                    }
-                    GpuColumnData::Bool(upload_primitive_pinned_async(&bytes, stream, keepalive)?)
+                    GpuColumnData::Bool(upload_pinned_filled_async(
+                        n,
+                        |dst| {
+                            for (i, slot) in dst.iter_mut().enumerate() {
+                                *slot = if ba.value(i) { 1 } else { 0 };
+                            }
+                        },
+                        stream,
+                        keepalive,
+                    )?)
                 } else {
-                    let mut values: Vec<u8> = Vec::with_capacity(n);
-                    let mut validity: Vec<u8> = Vec::with_capacity(n);
-                    for i in 0..n {
-                        if ba.is_null(i) {
-                            values.push(0);
-                            validity.push(0);
-                        } else {
-                            values.push(if ba.value(i) { 1 } else { 0 });
-                            validity.push(1);
-                        }
-                    }
-                    let v_gpu = upload_primitive_pinned_async(&values, stream, keepalive)?;
-                    let m_gpu = upload_primitive_pinned_async(&validity, stream, keepalive)?;
+                    let v_gpu = upload_pinned_filled_async(
+                        n,
+                        |dst| {
+                            for (i, slot) in dst.iter_mut().enumerate() {
+                                *slot = if ba.is_null(i) || !ba.value(i) { 0 } else { 1 };
+                            }
+                        },
+                        stream,
+                        keepalive,
+                    )?;
+                    let m_gpu = upload_pinned_filled_async(
+                        n,
+                        |dst| {
+                            for (i, slot) in dst.iter_mut().enumerate() {
+                                *slot = if ba.is_null(i) { 0 } else { 1 };
+                            }
+                        },
+                        stream,
+                        keepalive,
+                    )?;
                     GpuColumnData::BoolNullable {
                         values: v_gpu,
                         validity: m_gpu,
@@ -1199,7 +1216,7 @@ impl GpuColumn {
         let mut keepalive = PinnedKeepalive::new();
         let col = Self::upload_dict_utf8_on_stream(name, arr, &stream, &mut keepalive)?;
         stream.synchronize()?;
-        drop(keepalive);
+        keepalive.clear_and_drop();
         Ok(col)
     }
 
@@ -1238,17 +1255,26 @@ impl GpuColumn {
         // Keys: upload the underlying i32 buffer to the device.
         let keys_arr: &Int32Array = arr.keys();
         let n_rows = keys_arr.len();
-        // Copy keys to an owned Vec — null keys are zeroed out so the device
-        // never reads garbage. Row-level validity lives in `valid_mask`.
-        let mut keys_host: Vec<i32> = Vec::with_capacity(n_rows);
-        for i in 0..n_rows {
-            if keys_arr.is_null(i) {
-                keys_host.push(0);
-            } else {
-                keys_host.push(keys_arr.value(i));
-            }
-        }
-        let keys = upload_primitive_pinned_async(&keys_host, stream, keepalive)?;
+        let keys = if keys_arr.null_count() == 0 {
+            upload_primitive_pinned_async(keys_arr.values().as_ref(), stream, keepalive)?
+        } else {
+            // Null keys are zeroed out in-place inside the pinned staging
+            // buffer so the device never reads garbage.
+            upload_pinned_filled_async(
+                n_rows,
+                |dst| {
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        *slot = if keys_arr.is_null(i) {
+                            0
+                        } else {
+                            keys_arr.value(i)
+                        };
+                    }
+                },
+                stream,
+                keepalive,
+            )?
+        };
 
         // Optional validity: pack from the Arrow null buffer if any nulls are present.
         let valid_mask = if let Some(nb) = keys_arr.nulls().filter(|nb| nb.null_count() > 0) {
@@ -1338,7 +1364,7 @@ impl GpuTable {
             &mut keepalive,
         )?;
         stream.synchronize()?;
-        drop(keepalive);
+        keepalive.clear_and_drop();
         Ok(col)
     }
 
@@ -1478,7 +1504,7 @@ impl GpuTable {
     pub fn from_record_batch(batch: &RecordBatch) -> BoltResult<Self> {
         let (table, stream, keepalive) = Self::from_record_batch_async(batch)?;
         stream.synchronize()?;
-        drop(keepalive);
+        keepalive.clear_and_drop();
         Ok(table)
     }
 
@@ -1527,7 +1553,7 @@ impl GpuTable {
         let (table, stream, keepalive) =
             Self::from_record_batch_projected_async(batch, projected_columns)?;
         stream.synchronize()?;
-        drop(keepalive);
+        keepalive.clear_and_drop();
         Ok(table)
     }
 

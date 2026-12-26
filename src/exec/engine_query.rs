@@ -900,35 +900,58 @@ impl Engine {
 
 const TRANSIENT_PLAN_CACHE_CAP: usize = 64;
 
-/// `(SQL text, transient table name, Arrow schema, base provider schema_version)`.
-type TransientPlanKey = (String, String, arrow_schema::Schema, u64);
+fn transient_key_hash(sql: &str, table_name: &str, schema: &arrow_schema::Schema) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sql.hash(&mut h);
+    table_name.hash(&mut h);
+    schema.hash(&mut h);
+    h.finish()
+}
+
+/// `(hash(sql, table_name, schema), base_provider_schema_version)`.
+type TransientPlanKey = (u64, u64);
 
 /// Per-engine cache of [`PreparedTransientPlan`]s. Separate from
 /// [`CompiledPlanCache`] and never invalidated by transient batch execution.
 #[derive(Default)]
 pub(crate) struct TransientPlanCache {
-    map: std::collections::HashMap<TransientPlanKey, PreparedTransientPlan>,
+    map: std::collections::HashMap<TransientPlanKey, Vec<PreparedTransientPlan>>,
     order: std::collections::VecDeque<TransientPlanKey>,
     pub(crate) hits: u64,
     pub(crate) misses: u64,
 }
 
 impl TransientPlanCache {
-    fn get(&mut self, key: &TransientPlanKey) -> Option<PreparedTransientPlan> {
-        match self.map.get(key) {
-            Some(p) => {
+    fn get(
+        &mut self,
+        key: TransientPlanKey,
+        sql: &str,
+        table_name: &str,
+        schema: &arrow_schema::Schema,
+    ) -> Option<PreparedTransientPlan> {
+        if let Some(bucket) = self.map.get(&key) {
+            if let Some(p) = bucket.iter().find(|p| {
+                p.sql == sql && p.table_name == table_name && p.arrow_schema.as_ref() == schema
+            }) {
                 self.hits += 1;
-                Some(p.clone())
-            }
-            None => {
-                self.misses += 1;
-                None
+                return Some(p.clone());
             }
         }
+        self.misses += 1;
+        None
     }
 
     fn insert(&mut self, key: TransientPlanKey, plan: PreparedTransientPlan) {
-        if self.map.contains_key(&key) {
+        if let Some(bucket) = self.map.get_mut(&key) {
+            if bucket.iter().any(|p| {
+                p.sql == plan.sql
+                    && p.table_name == plan.table_name
+                    && p.arrow_schema.as_ref() == plan.arrow_schema.as_ref()
+            }) {
+                return;
+            }
+            bucket.push(plan);
             return;
         }
         while self.map.len() >= TRANSIENT_PLAN_CACHE_CAP {
@@ -938,8 +961,8 @@ impl TransientPlanCache {
                 break;
             }
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, plan);
+        self.order.push_back(key);
+        self.map.insert(key, vec![plan]);
     }
 }
 
@@ -1094,14 +1117,17 @@ impl Engine {
         reject_table_statement(&sql)?;
         let base_ver = crate::plan::TableProvider::schema_version(&self.provider);
         let key: TransientPlanKey = (
-            sql.clone(),
-            table_name.clone(),
-            schema.as_ref().clone(),
+            transient_key_hash(&sql, &table_name, schema.as_ref()),
             base_ver,
         );
         let cacheable = self.rewrites.is_empty();
         if cacheable {
-            if let Some(cached) = self.transient_plans.borrow_mut().get(&key) {
+            if let Some(cached) = self.transient_plans.borrow_mut().get(
+                key,
+                &sql,
+                &table_name,
+                schema.as_ref(),
+            ) {
                 return Ok(cached);
             }
         }
@@ -1584,16 +1610,18 @@ mod tests {
             required_columns: vec!["region_id".into()],
         };
         let key: TransientPlanKey = (
-            plan.sql.clone(),
-            plan.table_name.clone(),
-            arrow_schema.as_ref().clone(),
+            transient_key_hash(&plan.sql, &plan.table_name, arrow_schema.as_ref()),
             ver_before,
         );
         let mut cache = TransientPlanCache::default();
-        assert!(cache.get(&key).is_none());
+        assert!(cache
+            .get(key, &plan.sql, &plan.table_name, arrow_schema.as_ref())
+            .is_none());
         assert_eq!(cache.misses, 1);
-        cache.insert(key.clone(), plan);
-        assert!(cache.get(&key).is_some());
+        cache.insert(key, plan.clone());
+        assert!(cache
+            .get(key, &plan.sql, &plan.table_name, arrow_schema.as_ref())
+            .is_some());
         assert_eq!(cache.hits, 1);
     }
 }
