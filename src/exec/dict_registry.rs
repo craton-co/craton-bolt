@@ -100,6 +100,37 @@ impl DictRegistry {
         }
     }
 
+    /// Whether `table` currently has any dictionary-encoded columns registered.
+    pub(crate) fn has_table(&self, table: &str) -> bool {
+        self.by_table.contains_key(table)
+    }
+
+    /// Temporarily detach `table`'s dictionary entry (if any), returning it so
+    /// the caller can restore it via [`Self::restore_table`].
+    pub(crate) fn take_table(
+        &mut self,
+        table: &str,
+    ) -> Option<HashMap<String, DictionaryColumnAny>> {
+        self.by_table.remove(table)
+    }
+
+    /// Restore a previously detached entry for `table`, or remove any entry if
+    /// `prev` is `None`.
+    pub(crate) fn restore_table(
+        &mut self,
+        table: String,
+        prev: Option<HashMap<String, DictionaryColumnAny>>,
+    ) {
+        match prev {
+            Some(cols) => {
+                self.by_table.insert(table, cols);
+            }
+            None => {
+                self.by_table.remove(&table);
+            }
+        }
+    }
+
     /// Walk `batch` for `Utf8` columns and build a [`DictionaryColumnAny`]
     /// for each. Any prior dictionaries for `table` are dropped first — the
     /// engine treats `register_table` as a full replace.

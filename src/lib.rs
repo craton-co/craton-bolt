@@ -89,7 +89,7 @@ pub use exec::session::{
     Database, DatabaseStats, IsolationLevel, PendingResult, Session, SessionSettings,
 };
 pub use exec::streaming::{BatchProducer, BatchStream, MorselPlan, PinnedBudget, TableSource};
-pub use exec::{Engine, EngineBuilder, PreparedTransientPlan, QueryHandle};
+pub use exec::{Engine, EngineBuilder, PreparedTransientPlan, QueryHandle, StagedGpuTable};
 pub use plan::{
     DataFrame, ExecutionTier, Expr, LogicalPlan, MemoryBehavior, PhysicalPlan, SqlSemantics,
 };

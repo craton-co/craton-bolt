@@ -1035,7 +1035,7 @@ pub fn try_execute_resident(
     };
 
     // -- (1) Resolve resident input value & validity pointers on device.
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
     let Some(resolved) = resolve_fused_resident_inputs(pre_spec, resident, synthetic, &stream)?
     else {
         return Ok(None);
@@ -1706,7 +1706,7 @@ fn run_pre_stage(
     kernel_params.push(&mut n_rows_u32 as *mut u32 as *mut c_void);
 
     // -- Launch one thread per row.
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
     if n_rows > 0 {
         let grid_x = crate::exec::launch::grid_x_for(n_rows_u32, PRE_BLOCK_SIZE);
         // SAFETY: `function` is borrowed from a live `CudaModule`; every entry
@@ -2288,7 +2288,7 @@ where
         &mut n_rows_u32 as *mut u32 as *mut c_void,
     ];
 
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
     // SAFETY: `function` borrowed from a live module; param slots point into
     // stack locals that outlive `synchronize`.
     unsafe {
@@ -2431,7 +2431,7 @@ where
         &mut n_rows_u32 as *mut u32 as *mut c_void,
     ];
 
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
     // SAFETY: `function` is borrowed from a live `CudaModule`; every entry of
     // `kernel_params` points to a stack local that outlives the synchronize.
     unsafe {

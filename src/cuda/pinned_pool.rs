@@ -28,7 +28,7 @@ const MIN_CLASS_BYTES: usize = 4096;
 const LINEAR_STEP_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 const LINEAR_STEP_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_POOL_BYTES: usize = 1024 * 1024 * 1024;
-const MAX_PER_CLASS_PER_CTX: usize = 8;
+const MAX_PER_CLASS_PER_CTX: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PooledPinned {
@@ -55,18 +55,7 @@ fn max_pool_bytes() -> usize {
 
 #[inline]
 fn active_ctx_tag() -> usize {
-    match cuda_sys::ctx_get_current() {
-        Ok(Some(ctx)) => ctx as usize,
-        Ok(None) => {
-            if cuda_sys::ensure_ctx_current().is_ok() {
-                if let Ok(Some(ctx)) = cuda_sys::ctx_get_current() {
-                    return ctx as usize;
-                }
-            }
-            0
-        }
-        Err(_) => 0,
-    }
+    cuda_sys::active_ctx_tag()
 }
 
 #[inline]

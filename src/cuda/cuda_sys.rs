@@ -1410,6 +1410,28 @@ pub fn ctx_get_current() -> BoltResult<Option<CUcontext>> {
     }
 }
 
+/// Active `CUcontext` bound to the calling thread as a `usize` pool tag, or `0`
+/// ("unknown") when no context can be bound (e.g., `cuda-stub`).
+///
+/// If no context is current yet, attempts [`ensure_ctx_current`] so worker
+/// threads running under the default `cudarc` primary-context feature bind
+/// cleanly on first pool access.
+#[inline]
+pub(crate) fn active_ctx_tag() -> usize {
+    match ctx_get_current() {
+        Ok(Some(ctx)) => ctx as usize,
+        Ok(None) => {
+            if ensure_ctx_current().is_ok() {
+                if let Ok(Some(ctx)) = ctx_get_current() {
+                    return ctx as usize;
+                }
+            }
+            0
+        }
+        Err(_) => 0,
+    }
+}
+
 /// Stage 5 (M3L5): bind `ctx` to the calling thread. Wraps
 /// `cuCtxSetCurrent`. Counterpart to [`ctx_get_current`] — the
 /// pool-watcher captures a context on the engine thread via

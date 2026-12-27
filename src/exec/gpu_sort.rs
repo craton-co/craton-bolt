@@ -1336,7 +1336,7 @@ fn run_radix_pipeline_i32(
     // `RadixSortPass::Scatter` / `ScatterWithIndices` variants but occupy
     // distinct cache slots because the `entry` argument participates in
     // the key.
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
     let hist_spec = RadixSortKernelSpec {
         pass: RadixSortPass::Histogram,
         dtype,
@@ -1543,7 +1543,7 @@ fn run_radix_pipeline_i64(
     let hist_dev: GpuVec<u32> = GpuVec::<u32>::zeros(block_hist_len)?;
     let offsets_dev: GpuVec<u32> = GpuVec::<u32>::zeros(block_hist_len)?;
 
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
     // See `run_radix_pipeline_i32` for the cache-layer rationale; this is
     // the i64 mirror.
     let hist_spec = RadixSortKernelSpec {
@@ -1706,7 +1706,7 @@ fn run_radix_pipeline_f32(
     let hist_dev: GpuVec<u32> = GpuVec::<u32>::zeros(block_hist_len)?;
     let offsets_dev: GpuVec<u32> = GpuVec::<u32>::zeros(block_hist_len)?;
 
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
     let hist_spec = RadixSortKernelSpec {
         pass: RadixSortPass::Histogram,
         dtype,
@@ -1834,7 +1834,7 @@ fn run_radix_pipeline_f64(
     let hist_dev: GpuVec<u32> = GpuVec::<u32>::zeros(block_hist_len)?;
     let offsets_dev: GpuVec<u32> = GpuVec::<u32>::zeros(block_hist_len)?;
 
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
     let hist_spec = RadixSortKernelSpec {
         pass: RadixSortPass::Histogram,
         dtype,
@@ -2601,7 +2601,7 @@ pub fn sort_indices_on_gpu_multi<'a>(
     }
     let n_pow2 = next_pow2_u32(n_rows)?;
     let n_pow2_usize = n_pow2 as usize;
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
 
     // Decide layout. Shmem variant when the whole padded sort fits in a
     // single block's worth of shared memory.

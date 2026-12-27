@@ -177,3 +177,37 @@ fn transient_batch_can_join_with_permanent_broadcast_table() {
         .into_record_batch();
     assert_eq!(out.num_rows(), 9); // region_id in {0,1,2} -> 9 of 12 rows
 }
+
+#[test]
+fn staged_async_upload_overlaps_h2d_and_kernel_on_same_stream() {
+    let _g = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let db = craton_bolt::Database::open(Engine::builder()).expect("Database::open");
+    let sample = make_wide_sales_batch(0, 64);
+    let sql = "SELECT region_id, SUM(price) AS total FROM __input_0 WHERE region_id < 3 GROUP BY region_id ORDER BY region_id";
+
+    let plan = db
+        .prepare_transient_sql("__input_0", sample.schema(), sql)
+        .expect("prepare_transient_sql");
+
+    let mut handles = Vec::new();
+    for tid in 0..4 {
+        let db_c = db.clone();
+        let plan_c = plan.clone();
+        handles.push(std::thread::spawn(move || {
+            let batch = make_wide_sales_batch(tid, 5000);
+            // Enqueues async H2D on a pooled stream and returns immediately without syncing.
+            let staged = plan_c.upload_batch_async(&batch).expect("upload_batch_async");
+            assert_eq!(staged.n_rows(), 5000);
+            assert_eq!(staged.num_columns(), 2);
+            let out = db_c
+                .execute_transient_staged(plan_c, batch, staged)
+                .expect("execute_transient_staged")
+                .into_record_batch();
+            assert_eq!(out.num_rows(), 3);
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread");
+    }
+    db.close();
+}

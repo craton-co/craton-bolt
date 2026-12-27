@@ -461,7 +461,6 @@ impl DictionaryColumn {
                 self.0
             }
         }
-
         let n_rows = arr.len();
         let mut dictionary: Vec<String> = Vec::new();
         // Borrow `&str` slices directly from `arr` during dedupe: zero per-key
@@ -508,6 +507,24 @@ impl DictionaryColumn {
     pub(crate) fn from_encoded(dictionary: Vec<String>, indices: Vec<i32>) -> BoltResult<Self> {
         let n_rows = indices.len();
         let device_indices = GpuVec::<i32>::from_slice(&indices)?;
+        Ok(Self {
+            dictionary,
+            indices: device_indices,
+            n_rows,
+        })
+    }
+
+    /// Async pinned-upload variant of [`Self::from_string_array`] that enqueues
+    /// the index buffer onto `stream` without synchronizing.
+    pub(crate) fn from_string_array_on_stream(
+        arr: &StringArray,
+        stream: &crate::exec::launch::CudaStream,
+        keepalive: &mut crate::exec::gpu_upload::PinnedKeepalive,
+    ) -> BoltResult<Self> {
+        let n_rows = arr.len();
+        let (dictionary, indices) = Self::encode_string_array_host(arr)?;
+        let device_indices =
+            crate::exec::gpu_upload::upload_primitive_pinned_async(&indices, stream, keepalive)?;
         Ok(Self {
             dictionary,
             indices: device_indices,
