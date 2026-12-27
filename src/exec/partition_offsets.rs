@@ -267,7 +267,7 @@ pub fn compute_partition_offsets(counts: &GpuVec<u32>) -> BoltResult<Vec<u32>> {
             expected,
         )));
     }
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
     with_pinned_scratch(|scratch| {
         d2h_into_pinned(counts, scratch, stream.raw())?;
         stream.synchronize()?;
@@ -301,7 +301,7 @@ pub fn upload_offsets(offsets: &[u32]) -> BoltResult<GpuVec<u32>> {
     // Pinned-async H2D. We only ship the first NUM_PARTITIONS bases; the
     // scatter kernel indexes `offsets[pid]` for pid in [0, K) and the
     // trailing total is only useful host-side.
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
     with_pinned_scratch(|scratch| {
         // Copy the bases into pinned memory; this is a plain host memcpy
         // and not synchronized on any stream.

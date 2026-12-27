@@ -99,7 +99,9 @@ pub(crate) fn upload_primitive_pinned_async<T: Pod + Send + 'static>(
                 keepalive.push(Box::new(pinned));
                 Ok(dev)
             }
-            Err(_) => GpuVec::<T>::from_slice_async(values, stream.raw()),
+            // Synchronous fallback obeys copy_from_async's lifetime contract
+            // when pinned allocation fails.
+            Err(_) => GpuVec::<T>::from_slice(values),
         }
     }
 }
@@ -114,11 +116,30 @@ pub(crate) fn upload_pinned_filled_async<T: Pod + Default + Send + 'static>(
     stream: &CudaStream,
     keepalive: &mut PinnedKeepalive,
 ) -> BoltResult<GpuVec<T>> {
+    upload_pinned_try_filled_async(
+        len,
+        |dst| {
+            fill(dst);
+            Ok(())
+        },
+        stream,
+        keepalive,
+    )
+}
+
+/// Fallible variant of [`upload_pinned_filled_async`].
+#[inline]
+pub(crate) fn upload_pinned_try_filled_async<T: Pod + Default + Send + 'static>(
+    len: usize,
+    fill: impl FnOnce(&mut [T]) -> BoltResult<()>,
+    stream: &CudaStream,
+    keepalive: &mut PinnedKeepalive,
+) -> BoltResult<GpuVec<T>> {
     #[cfg(feature = "cuda-stub")]
     {
         let _ = (stream, keepalive);
         let mut host = vec![T::default(); len];
-        fill(&mut host);
+        fill(&mut host)?;
         GpuVec::<T>::from_slice(&host)
     }
     #[cfg(not(feature = "cuda-stub"))]
@@ -128,7 +149,7 @@ pub(crate) fn upload_pinned_filled_async<T: Pod + Default + Send + 'static>(
         }
         match crate::cuda::buffer::PinnedHostBuffer::<T>::new(len) {
             Ok(mut pinned) => {
-                fill(pinned.as_mut_slice());
+                fill(pinned.as_mut_slice())?;
                 let dev = GpuVec::<T>::from_slice_async(pinned.as_slice(), stream.raw())?;
                 pinned.mark_stream_use(stream.raw());
                 keepalive.push(Box::new(pinned));
@@ -136,8 +157,8 @@ pub(crate) fn upload_pinned_filled_async<T: Pod + Default + Send + 'static>(
             }
             Err(_) => {
                 let mut host = vec![T::default(); len];
-                fill(&mut host);
-                GpuVec::<T>::from_slice_async(&host, stream.raw())
+                fill(&mut host)?;
+                GpuVec::<T>::from_slice(&host)
             }
         }
     }

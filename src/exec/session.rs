@@ -334,7 +334,38 @@ impl Database {
         batch: RecordBatch,
         gpu_table: crate::exec::gpu_table::GpuTable,
     ) -> BoltResult<crate::exec::engine::QueryHandle> {
-        self.with_engine(move |e| e.execute_prepared_transient(&plan, batch, gpu_table))?
+        self.inner
+            .counters
+            .statements
+            .fetch_add(1, Ordering::Relaxed);
+        let res =
+            self.with_engine(move |e| e.execute_prepared_transient(&plan, batch, gpu_table))?;
+        if res.is_err() {
+            self.inner.counters.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    /// Execute a [`PreparedTransientPlan`](crate::PreparedTransientPlan)
+    /// against a [`StagedGpuTable`](crate::StagedGpuTable) whose async H2D
+    /// transfers were enqueued outside [`Database::with_engine`], overlapping
+    /// kernel launch onto the same upload stream without an intermediate sync.
+    pub fn execute_transient_staged(
+        &self,
+        plan: crate::exec::engine_query::PreparedTransientPlan,
+        batch: RecordBatch,
+        staged: crate::exec::gpu_table::StagedGpuTable,
+    ) -> BoltResult<crate::exec::engine::QueryHandle> {
+        self.inner
+            .counters
+            .statements
+            .fetch_add(1, Ordering::Relaxed);
+        let res =
+            self.with_engine(move |e| e.execute_prepared_transient_staged(&plan, batch, staged))?;
+        if res.is_err() {
+            self.inner.counters.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        res
     }
 
     /// Counters since open.

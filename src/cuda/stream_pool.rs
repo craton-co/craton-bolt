@@ -113,11 +113,7 @@ static STREAM_POOL: Mutex<Vec<PooledStream>> = Mutex::new(Vec::new());
 /// *current* one — `cuCtxGetCurrent` reports null as "none"), so it is a safe
 /// sentinel for "owning context could not be determined".
 fn active_ctx_tag() -> usize {
-    match cuda_sys::ctx_get_current() {
-        Ok(Some(ctx)) => ctx as usize,
-        // No context current, or the query failed (e.g. cuda-stub): unknown.
-        Ok(None) | Err(_) => 0,
-    }
+    cuda_sys::active_ctx_tag()
 }
 
 /// Take a reusable stream handle owned by the *currently bound context* from

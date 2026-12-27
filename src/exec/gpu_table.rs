@@ -13,7 +13,8 @@ use crate::cuda::dictionary::DictionaryColumn;
 use crate::cuda::GpuVec;
 use crate::error::{BoltError, BoltResult};
 use crate::exec::gpu_upload::{
-    upload_pinned_filled_async, upload_primitive_pinned_async, PinnedKeepalive,
+    upload_pinned_filled_async, upload_pinned_try_filled_async, upload_primitive_pinned_async,
+    PinnedKeepalive,
 };
 use crate::exec::launch::CudaStream;
 use crate::plan::DataType;
@@ -345,11 +346,23 @@ fn unpacked_validity_from_arrow_on_stream(
 const COMPRESS_MIN_ROWS: usize = 4096;
 
 /// Narrow non-null `i32` slice to `u8` (`width == 1`) or `u16` (`width == 2`) when
-/// all values fit in `0..=255` or `0..=65535`.
+/// all values fit in `0..=255` or `0..=65535`, writing directly into a pooled
+/// pinned host buffer and enqueueing async H2D on `stream`.
 // shortcut: skips compression when null_count > 0, generalize if nullable columns need it
-fn try_narrow_i32(vals: &[i32], no_nulls: bool) -> Option<(Vec<u8>, u8, i32, i32)> {
+fn try_narrow_i32_on_stream(
+    vals: &[i32],
+    no_nulls: bool,
+    stream: &CudaStream,
+    keepalive: &mut PinnedKeepalive,
+) -> Option<BoltResult<(GpuVec<u8>, u8, i32, i32)>> {
     if !no_nulls || vals.len() < COMPRESS_MIN_ROWS {
         return None;
+    }
+    // Quick prefix bail-out so non-narrowable columns don't scan 10M rows.
+    for &v in &vals[..vals.len().min(4_096)] {
+        if !(0..=65_535).contains(&v) {
+            return None;
+        }
     }
     let mut min_v = i32::MAX;
     let mut max_v = i32::MIN;
@@ -360,26 +373,39 @@ fn try_narrow_i32(vals: &[i32], no_nulls: bool) -> Option<(Vec<u8>, u8, i32, i32
     if min_v < 0 || max_v > 65_535 {
         return None;
     }
-    if max_v <= 255 {
-        let mut out = Vec::with_capacity(vals.len());
-        for &v in vals {
-            out.push(v as u8);
-        }
-        Some((out, 1, min_v, max_v))
-    } else {
-        let mut out: Vec<u16> = Vec::with_capacity(vals.len());
-        for &v in vals {
-            out.push(v as u16);
-        }
-        Some((bytemuck::cast_slice(&out).to_vec(), 2, min_v, max_v))
-    }
+    let width = if max_v <= 255 { 1u8 } else { 2u8 };
+    let byte_len = vals.len() * width as usize;
+    let res = upload_pinned_filled_async(
+        byte_len,
+        |dst| {
+            if width == 1 {
+                for (o, &v) in dst.iter_mut().zip(vals.iter()) {
+                    *o = v as u8;
+                }
+            } else {
+                for (chunk, &v) in dst.chunks_exact_mut(2).zip(vals.iter()) {
+                    chunk.copy_from_slice(&(v as u16).to_ne_bytes());
+                }
+            }
+        },
+        stream,
+        keepalive,
+    )
+    .map(|gpu| (gpu, width, min_v, max_v));
+    Some(res)
 }
 
 /// Encode a non-null `f64` slice as narrow `u8`/`u16` fixed-point offsets when all
 /// values are exact multiples of `1 / scale` (`scale` in `{1, 10, 100, 1000, 10000}`)
-/// and `max_scaled - min_scaled <= 65_535`.
+/// and `max_scaled - min_scaled <= 65_535`, writing directly into a pooled pinned
+/// host buffer and enqueueing async H2D on `stream`.
 // shortcut: skips compression when null_count > 0, generalize if nullable columns need it
-fn try_fixed_point_f64(vals: &[f64], no_nulls: bool) -> Option<(Vec<u8>, u8, i64, i64, i64)> {
+fn try_fixed_point_f64_on_stream(
+    vals: &[f64],
+    no_nulls: bool,
+    stream: &CudaStream,
+    keepalive: &mut PinnedKeepalive,
+) -> Option<BoltResult<(GpuVec<u8>, u8, i64, i64, i64)>> {
     if !no_nulls || vals.len() < COMPRESS_MIN_ROWS {
         return None;
     }
@@ -466,57 +492,58 @@ fn try_fixed_point_f64(vals: &[f64], no_nulls: bool) -> Option<(Vec<u8>, u8, i64
         return None;
     }
 
-    if span <= 255 {
-        let mut out = vec![0_u8; vals.len()];
-        if vals.len() >= 262_144 {
-            let n_threads = std::thread::available_parallelism()
-                .map_or(4, |n| n.get())
-                .clamp(1, 16);
-            let chunk = vals.len().div_ceil(n_threads).max(1);
-            std::thread::scope(|sc| {
-                for (vc, oc) in vals.chunks(chunk).zip(out.chunks_mut(chunk)) {
-                    sc.spawn(move || {
-                        for (&v, o) in vc.iter().zip(oc.iter_mut()) {
-                            *o = ((v * sf).round() as i64 - min_scaled) as u8;
+    let width: u8 = if span <= 255 { 1 } else { 2 };
+    let byte_len = vals.len() * width as usize;
+    let res = upload_pinned_filled_async(
+        byte_len,
+        |dst| {
+            if width == 1 {
+                if vals.len() >= 262_144 {
+                    let n_threads = std::thread::available_parallelism()
+                        .map_or(4, |n| n.get())
+                        .clamp(1, 16);
+                    let chunk = vals.len().div_ceil(n_threads).max(1);
+                    std::thread::scope(|sc| {
+                        for (vc, oc) in vals.chunks(chunk).zip(dst.chunks_mut(chunk)) {
+                            sc.spawn(move || {
+                                for (&v, o) in vc.iter().zip(oc.iter_mut()) {
+                                    *o = ((v * sf).round() as i64 - min_scaled) as u8;
+                                }
+                            });
                         }
                     });
+                } else {
+                    for (v, o) in vals.iter().zip(dst.iter_mut()) {
+                        *o = ((*v * sf).round() as i64 - min_scaled) as u8;
+                    }
                 }
-            });
-        } else {
-            for (v, o) in vals.iter().zip(out.iter_mut()) {
-                *o = ((*v * sf).round() as i64 - min_scaled) as u8;
-            }
-        }
-        Some((out, 1, scale, min_scaled, max_scaled))
-    } else {
-        let mut out = vec![0_u16; vals.len()];
-        if vals.len() >= 262_144 {
-            let n_threads = std::thread::available_parallelism()
-                .map_or(4, |n| n.get())
-                .clamp(1, 16);
-            let chunk = vals.len().div_ceil(n_threads).max(1);
-            std::thread::scope(|sc| {
-                for (vc, oc) in vals.chunks(chunk).zip(out.chunks_mut(chunk)) {
-                    sc.spawn(move || {
-                        for (&v, o) in vc.iter().zip(oc.iter_mut()) {
-                            *o = ((v * sf).round() as i64 - min_scaled) as u16;
-                        }
-                    });
+            } else if vals.len() >= 262_144 {
+                let n_threads = std::thread::available_parallelism()
+                    .map_or(4, |n| n.get())
+                    .clamp(1, 16);
+                let chunk = vals.len().div_ceil(n_threads).max(1);
+                std::thread::scope(|sc| {
+                    for (vc, oc) in vals.chunks(chunk).zip(dst.chunks_mut(chunk * 2)) {
+                        sc.spawn(move || {
+                            for (&v, o) in vc.iter().zip(oc.chunks_exact_mut(2)) {
+                                let u = ((v * sf).round() as i64 - min_scaled) as u16;
+                                o.copy_from_slice(&u.to_ne_bytes());
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (v, o) in vals.iter().zip(dst.chunks_exact_mut(2)) {
+                    let u = ((*v * sf).round() as i64 - min_scaled) as u16;
+                    o.copy_from_slice(&u.to_ne_bytes());
                 }
-            });
-        } else {
-            for (v, o) in vals.iter().zip(out.iter_mut()) {
-                *o = ((*v * sf).round() as i64 - min_scaled) as u16;
             }
-        }
-        Some((
-            bytemuck::cast_slice(&out).to_vec(),
-            2,
-            scale,
-            min_scaled,
-            max_scaled,
-        ))
-    }
+        },
+        stream,
+        keepalive,
+    )
+    .map(|gpu| (gpu, width, scale, min_scaled, max_scaled));
+    Some(res)
 }
 
 /// Dictionary-encode a non-null `f64` slice when distinct bit patterns `<= 4_096`
@@ -655,22 +682,36 @@ pub(crate) const DECIMAL64_MAX_PRECISION: u8 = 18;
 /// Pack an Arrow `Decimal128Array` for GPU upload: 1 `u64`/row (signed `i64` bit
 /// pattern) when `precision <= DECIMAL64_MAX_PRECISION`, else 2 `u64`s/row (`[lo, hi]`).
 pub(crate) fn pack_decimal_for_gpu(da: &Decimal128Array, precision: u8) -> BoltResult<Vec<u64>> {
+    let words = if precision <= DECIMAL64_MAX_PRECISION {
+        da.len()
+    } else {
+        da.len() * 2
+    };
+    let mut out = vec![0_u64; words];
+    pack_decimal_into_slice(da, precision, &mut out)?;
+    Ok(out)
+}
+
+fn pack_decimal_into_slice(
+    da: &Decimal128Array,
+    precision: u8,
+    dst: &mut [u64],
+) -> BoltResult<()> {
     let n = da.len();
     if precision <= DECIMAL64_MAX_PRECISION {
-        let mut out: Vec<u64> = Vec::with_capacity(n);
         if da.null_count() == 0 {
-            for &v in da.values() {
+            for (&v, slot) in da.values().iter().zip(dst.iter_mut()) {
                 let v64 = i64::try_from(v).map_err(|_| {
                     BoltError::Type(format!(
                         "Decimal128({precision}, _) value {v} exceeds i64 range"
                     ))
                 })?;
-                out.push(v64 as u64);
+                *slot = v64 as u64;
             }
         } else {
-            for i in 0..n {
+            for (i, slot) in dst.iter_mut().enumerate() {
                 if da.is_null(i) {
-                    out.push(0);
+                    *slot = 0;
                 } else {
                     let v = da.value(i);
                     let v64 = i64::try_from(v).map_err(|_| {
@@ -678,29 +719,25 @@ pub(crate) fn pack_decimal_for_gpu(da: &Decimal128Array, precision: u8) -> BoltR
                             "Decimal128({precision}, _) value {v} exceeds i64 range"
                         ))
                     })?;
-                    out.push(v64 as u64);
+                    *slot = v64 as u64;
                 }
             }
         }
-        Ok(out)
-    } else {
-        let mut packed: Vec<u64> = Vec::with_capacity(2 * n);
-        if da.null_count() == 0 {
-            for &v in da.values() {
-                let bits = v as u128;
-                packed.push(bits as u64);
-                packed.push((bits >> 64) as u64);
-            }
-        } else {
-            for i in 0..n {
-                let v: i128 = if da.is_null(i) { 0 } else { da.value(i) };
-                let bits = v as u128;
-                packed.push(bits as u64);
-                packed.push((bits >> 64) as u64);
-            }
+    } else if da.null_count() == 0 {
+        for (&v, pair) in da.values().iter().zip(dst.chunks_exact_mut(2)) {
+            let bits = v as u128;
+            pair[0] = bits as u64;
+            pair[1] = (bits >> 64) as u64;
         }
-        Ok(packed)
+    } else {
+        for (i, pair) in dst.chunks_exact_mut(2).enumerate().take(n) {
+            let v: i128 = if da.is_null(i) { 0 } else { da.value(i) };
+            let bits = v as u128;
+            pair[0] = bits as u64;
+            pair[1] = (bits >> 64) as u64;
+        }
     }
+    Ok(())
 }
 
 impl GpuColumn {
@@ -731,11 +768,12 @@ impl GpuColumn {
                     .downcast_ref::<Int32Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Int32"))?;
                 let validity = unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
-                if let Some((bytes, width, min_val, max_val)) =
-                    try_narrow_i32(pa.values(), pa.null_count() == 0)
+                if let Some(res) =
+                    try_narrow_i32_on_stream(pa.values(), pa.null_count() == 0, stream, keepalive)
                 {
+                    let (values, width, min_val, max_val) = res?;
                     GpuColumnData::I32Narrow {
-                        values: upload_primitive_pinned_async(&bytes, stream, keepalive)?,
+                        values,
                         width,
                         min_val,
                         max_val,
@@ -778,11 +816,15 @@ impl GpuColumn {
                     .downcast_ref::<Float64Array>()
                     .ok_or_else(|| type_mismatch_err(arr, "Float64"))?;
                 let validity = unpacked_validity_from_arrow_on_stream(pa, stream, keepalive)?;
-                if let Some((bytes, width, scale, min_scaled, max_scaled)) =
-                    try_fixed_point_f64(pa.values(), pa.null_count() == 0)
-                {
+                if let Some(res) = try_fixed_point_f64_on_stream(
+                    pa.values(),
+                    pa.null_count() == 0,
+                    stream,
+                    keepalive,
+                ) {
+                    let (values, width, scale, min_scaled, max_scaled) = res?;
                     GpuColumnData::F64Fixed {
-                        values: upload_primitive_pinned_async(&bytes, stream, keepalive)?,
+                        values,
                         width,
                         scale,
                         min_scaled,
@@ -1081,8 +1123,17 @@ impl GpuColumn {
                     }
                 }
                 let n = da.len();
-                let packed = pack_decimal_for_gpu(da, precision)?;
-                let buf = upload_primitive_pinned_async(&packed, stream, keepalive)?;
+                let words = if precision <= DECIMAL64_MAX_PRECISION {
+                    n
+                } else {
+                    n * 2
+                };
+                let buf = upload_pinned_try_filled_async(
+                    words,
+                    |dst| pack_decimal_into_slice(da, precision, dst),
+                    stream,
+                    keepalive,
+                )?;
                 // Optional validity: pack from the Arrow null buffer if
                 // present, exactly as `upload_dict_utf8` does for the
                 // DictUtf8 keys (same u8 element type, same lsb-first
@@ -1252,24 +1303,40 @@ impl GpuColumn {
             }
         }
 
-        // Keys: upload the underlying i32 buffer to the device.
+        // Keys: validate every non-null key against `0..dict.len()` before
+        // uploading so malformed Arrow batches cannot cause OOB device reads.
+        let dict_len = dict.len();
         let keys_arr: &Int32Array = arr.keys();
         let n_rows = keys_arr.len();
         let keys = if keys_arr.null_count() == 0 {
+            for (i, &key) in keys_arr.values().iter().enumerate() {
+                if key < 0 || (key as usize) >= dict_len {
+                    return Err(BoltError::Type(format!(
+                        "GpuColumn: dict<i32,Utf8> key {key} at row {i} out of range (dictionary size {dict_len})"
+                    )));
+                }
+            }
             upload_primitive_pinned_async(keys_arr.values().as_ref(), stream, keepalive)?
         } else {
-            // Null keys are zeroed out in-place inside the pinned staging
-            // buffer so the device never reads garbage.
-            upload_pinned_filled_async(
+            // Validate non-null keys and zero out null slots in-place inside
+            // the pinned staging buffer so the device never reads garbage.
+            upload_pinned_try_filled_async(
                 n_rows,
                 |dst| {
                     for (i, slot) in dst.iter_mut().enumerate() {
-                        *slot = if keys_arr.is_null(i) {
-                            0
+                        if keys_arr.is_null(i) {
+                            *slot = 0;
                         } else {
-                            keys_arr.value(i)
-                        };
+                            let key = keys_arr.value(i);
+                            if key < 0 || (key as usize) >= dict_len {
+                                return Err(BoltError::Type(format!(
+                                    "GpuColumn: dict<i32,Utf8> key {key} at row {i} out of range (dictionary size {dict_len})"
+                                )));
+                            }
+                            *slot = key;
+                        }
                     }
+                    Ok(())
                 },
                 stream,
                 keepalive,
@@ -1339,6 +1406,31 @@ pub struct GpuTable {
     /// it to the matching host revision right after building. Direct callers
     /// can leave it untouched.
     pub last_uploaded_revision: u64,
+}
+
+/// A [`GpuTable`] whose async H2D transfers are still in flight on
+/// `stream`, paired with its pinned host staging buffers.
+///
+/// Handing this to [`crate::Engine::execute_prepared_transient_staged`] or
+/// [`crate::Database::execute_transient_staged`] lets the GPU kernel launch
+/// directly behind the H2D transfers on the same stream without a host-side
+/// `cuStreamSynchronize` barrier in between.
+pub struct StagedGpuTable {
+    pub(crate) table: GpuTable,
+    pub(crate) stream: CudaStream,
+    pub(crate) keepalive: PinnedKeepalive,
+}
+
+impl StagedGpuTable {
+    /// Number of rows in the staged table.
+    pub fn n_rows(&self) -> usize {
+        self.table.n_rows
+    }
+
+    /// Number of projected columns staged for upload.
+    pub fn num_columns(&self) -> usize {
+        self.table.columns.len()
+    }
 }
 
 impl GpuTable {

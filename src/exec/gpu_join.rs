@@ -3758,7 +3758,7 @@ pub fn execute_cross_join_on_gpu(
     // Output buffers.
     let out_probe_idx_dev = GpuVec::<u32>::zeros(total_usize)?;
     let out_build_idx_dev = GpuVec::<u32>::zeros(total_usize)?;
-    let stream = CudaStream::null();
+    let stream = CudaStream::null_or_default();
 
     // Launch. The CROSS kernel has no join key; the `HashJoinKernelSpec`
     // shape requires SOME `key_dtype`, so we pass `DataType::Bool` as a

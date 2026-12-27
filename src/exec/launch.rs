@@ -68,6 +68,28 @@ pub struct CudaStream {
     owned: bool,
 }
 
+std::thread_local! {
+    static STREAM_OVERRIDE: std::cell::Cell<Option<CUstream>> = const { std::cell::Cell::new(None) };
+}
+
+/// RAII guard that routes [`CudaStream::null_or_default`] on the current
+/// thread to `stream` (borrowed, non-owning) so downstream kernel launches
+/// execute on the same stream as an in-flight async H2D upload.
+pub(crate) struct StreamOverrideGuard(Option<CUstream>);
+
+impl StreamOverrideGuard {
+    pub(crate) fn enter(stream: CUstream) -> Self {
+        let prev = STREAM_OVERRIDE.with(|c| c.replace(Some(stream)));
+        Self(prev)
+    }
+}
+
+impl Drop for StreamOverrideGuard {
+    fn drop(&mut self) {
+        STREAM_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
 impl CudaStream {
     /// The default (NULL) stream — synchronous w.r.t. the device.
     pub fn null() -> Self {
@@ -93,6 +115,9 @@ impl CudaStream {
     /// end of the executor before returning device results back to
     /// host-visible code.
     pub fn null_or_default() -> Self {
+        if let Some(raw) = STREAM_OVERRIDE.with(|c| c.get()) {
+            return Self { raw, owned: false };
+        }
         // Reuse a pooled owned stream if one is free. Pooling (rather than a
         // fresh `cuStreamCreate` per call) is what makes per-call owned streams
         // safe: a buffer can record this stream's handle in its `used_streams`
@@ -110,7 +135,7 @@ impl CudaStream {
         }
     }
 
-    /// Create a new non-blocking stream.
+    /// Create a new CUDA stream (`CU_STREAM_DEFAULT`, legacy default-stream-blocking).
     pub fn new() -> BoltResult<Self> {
         // Make the (cudarc primary) context current on this thread before the
         // raw cuStreamCreate FFI — a thread issuing its first CUDA op needs a
