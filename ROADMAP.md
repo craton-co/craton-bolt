@@ -5,14 +5,18 @@ planned beyond it. For day-to-day progress, see `CHANGELOG.md`. For supported
 SQL today, see `docs/SQL_REFERENCE.md`. For the full 1.0 plan, see
 `docs/PATH_TO_1.0.md`. To install and build, see `docs/INSTALL.md`.
 
-## 0.16.1 (current — pre-production, API stabilising)
+## 0.17.0 (current — pre-production, API stabilising)
 
-0.9 makes SQL semantics the default and hardens the runtime contract (see
-`CHANGELOG.md` for the full list): SQL NULL semantics for integer / decimal
-division, NULL grouped `AVG` over empty groups, three-valued literal `IN`; a
-process-wide permit rejecting a second live `Engine`; MSRV 1.85; `cudarc` as
-the supported CUDA adapter; planner-selected (not env-gated) GPU paths; the
-public `ExecutionTier` contract; and a committed public-API snapshot.
+0.17 adds the transient streaming execution path (`PreparedTransientPlan`,
+`StagedGpuTable`, `Engine::sql_on_batch`, and `Database::prepare_transient_sql` /
+`execute_transient*`) with projected-column async pinned H2D uploads and
+same-stream H2D/kernel overlap outside `Database::with_engine`, building on the
+0.9–0.16 runtime contract (see `CHANGELOG.md` for the full list): SQL NULL
+semantics for integer / decimal division, NULL grouped `AVG` over empty groups,
+three-valued literal `IN`; a process-wide permit rejecting a second live
+`Engine`; MSRV 1.85; `cudarc` as the supported CUDA adapter; planner-selected
+(not env-gated) GPU paths; the public `ExecutionTier` contract; and a committed
+public-API snapshot.
 
 The capability summary below was assembled across the 0.6 – 0.7 milestones
 and is kept for reference:

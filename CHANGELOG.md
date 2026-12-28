@@ -4,6 +4,21 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-28
+
+### Added
+
+- **Transient streaming execution**: added `PreparedTransientPlan` (`Arc`-wrapped), `sql_on_batch`, projected-column upload, and pinned async H2D in `GpuTable` with `StagedGpuTable` stream overlap (`src/exec/engine_query.rs`, `src/exec/gpu_table.rs`, `src/exec/gpu_upload.rs`).
+- **Transient streaming regression tests & benchmark**: added `tests/transient_streaming_test.rs` and `examples/profile_transient_streaming.rs`, and updated `docs/PUBLIC_API_SNAPSHOT.txt`.
+
+### Changed
+
+- **H2D & upload throughput**: eliminated double-copy pinned staging, `Drop` syncs, and cache-key clones; added direct-fill pinned narrow `i32`/fixed-point `f64`/`Decimal128` encoders, sample-gated `F64Dict` upload with parallel `u8` narrowing, direct-index upload, LUT bit unpack, and bounded parallel encoders outside `Database::with_engine`.
+
+### Fixed
+
+- **Streaming & CUDA pool safety**: fixed transient overflow checks, cache epoch and stale held-plan checks, required-column `GpuTable` validation, `__rank_` column reference tracking, `DictUtf8` key bounds validation, fallback safety, nullable fast path, `StagedGpuTable` drop order, stream/pinned pool hardening, `Database::stats()` transient counters, sync fallback, and async `Utf8`/`agg_with_pre`/`gpu_sort`/`gpu_join`/`partition_offsets` streams.
+
 ## [0.16.2] - 2026-12-24
 
 ### Performance
@@ -63,7 +78,6 @@ All notable changes to this project will be documented here. The format follows 
   thread now stores its key, fences and publishes `set:=2` before branching
   away from same-warp losers that spin on it — required on GPUs without
   independent thread scheduling (AMD), unchanged in effect on NVIDIA.
-
 ## [0.15.0] - 2026-12-16
 
 ### Added

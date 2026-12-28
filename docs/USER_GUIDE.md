@@ -28,7 +28,7 @@ Add the crate:
 
 ```toml
 [dependencies]
-craton-bolt = "0.16"
+craton-bolt = "0.17"
 arrow-array  = "53"
 arrow-schema = "53"
 ```
@@ -624,6 +624,44 @@ Pre-aggregated latency histograms (`craton_bolt::metrics_snapshot()` /
 
 ---
 
+## Transient streaming batches
+
+For micro-batch workloads (Spark partitions, Kafka/Flight streams) that run the
+same SQL over many incoming `RecordBatch`es, avoid `replace_table` + `sql` +
+`deregister_table` — that uploads unreferenced columns and invalidates cached
+plans on every batch.
+
+Single-threaded callers can use `Engine::sql_on_batch`:
+
+```rust
+let out = engine
+    .sql_on_batch("__input_0", batch, "SELECT region_id, SUM(price) FROM __input_0 GROUP BY region_id")?
+    .into_record_batch();
+```
+
+Multi-threaded callers sharing a `Database` can compile once with
+`Database::prepare_transient_sql`, stage projected async pinned H2D uploads in
+parallel *outside* `Database::with_engine` (requires the default `cudarc`
+primary-context feature), and submit each `StagedGpuTable` for same-stream
+H2D/kernel overlap:
+
+```rust
+let plan = db.prepare_transient_sql("__input_0", schema, sql)?;
+
+// On worker threads (outside Database::with_engine):
+let staged = plan.upload_batch_async(&batch)?;
+let out = db
+    .execute_transient_staged(plan.clone(), batch, staged)?
+    .into_record_batch();
+```
+
+If a transient query joins with or reads a permanent table that is later
+mutated, `execute_transient*` rejects the stale `PreparedTransientPlan` with a
+plan error so callers can re-prepare cleanly. See
+`examples/profile_transient_streaming.rs` for a full 10M-row benchmark.
+
+---
+
 ## Performance tuning
 
 Most workloads need no tuning. The defaults are conservative
@@ -660,7 +698,7 @@ lifetime; setting them mid-run has no effect.
 
 ```toml
 [dependencies]
-craton-bolt = { version = "0.16", features = ["pool-sharded"] }
+craton-bolt = { version = "0.17", features = ["pool-sharded"] }
 ```
 
 | Feature        | Default | What it does                                                            |
