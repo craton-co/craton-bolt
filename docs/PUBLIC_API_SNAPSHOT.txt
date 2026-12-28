@@ -667,6 +667,11 @@ pub fn craton_bolt::exec::engine::Engine::view_exists(&self, &str) -> bool
 pub fn craton_bolt::exec::engine::Engine::view_names(&self) -> alloc::vec::Vec<alloc::string::String>
 pub fn craton_bolt::exec::engine::Engine::view_status(&self, &str) -> craton_bolt::BoltResult<craton_bolt::ViewStatus>
 impl craton_bolt::exec::engine::Engine
+pub fn craton_bolt::exec::engine::Engine::execute_prepared_transient(&mut self, &craton_bolt::PreparedTransientPlan, arrow_array::record_batch::RecordBatch, craton_bolt::exec::gpu_table::GpuTable) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub fn craton_bolt::exec::engine::Engine::execute_prepared_transient_staged(&mut self, &craton_bolt::PreparedTransientPlan, arrow_array::record_batch::RecordBatch, craton_bolt::exec::gpu_table::StagedGpuTable) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub fn craton_bolt::exec::engine::Engine::prepare_transient_sql(&self, impl core::convert::Into<alloc::string::String>, arrow_schema::schema::SchemaRef, impl core::convert::Into<alloc::string::String>) -> craton_bolt::BoltResult<craton_bolt::PreparedTransientPlan>
+pub fn craton_bolt::exec::engine::Engine::sql_on_batch(&mut self, impl core::convert::Into<alloc::string::String>, arrow_array::record_batch::RecordBatch, &str) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::explain_sql(&self, &str) -> craton_bolt::BoltResult<alloc::string::String>
 pub fn craton_bolt::exec::engine::Engine::run_logical_plan(&mut self, &craton_bolt::plan::logical_plan::LogicalPlan) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::sql(&self, &str) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
@@ -845,7 +850,12 @@ impl craton_bolt::exec::gpu_table::GpuTable
 pub fn craton_bolt::exec::gpu_table::GpuTable::column(&self, &str) -> core::option::Option<&craton_bolt::exec::gpu_table::GpuColumn>
 pub fn craton_bolt::exec::gpu_table::GpuTable::device_ptr(&self, &str) -> core::option::Option<craton_bolt::cuda::cuda_sys::CUdeviceptr>
 pub fn craton_bolt::exec::gpu_table::GpuTable::from_record_batch(&arrow_array::record_batch::RecordBatch) -> craton_bolt::BoltResult<Self>
+pub fn craton_bolt::exec::gpu_table::GpuTable::from_record_batch_projected(&arrow_array::record_batch::RecordBatch, &[&str]) -> craton_bolt::BoltResult<Self>
 pub fn craton_bolt::exec::gpu_table::GpuTable::upload_column_from_batch(&arrow_array::record_batch::RecordBatch, &arrow_schema::field::Field, usize) -> craton_bolt::BoltResult<craton_bolt::exec::gpu_table::GpuColumn>
+pub struct craton_bolt::exec::gpu_table::StagedGpuTable
+impl craton_bolt::exec::gpu_table::StagedGpuTable
+pub fn craton_bolt::exec::gpu_table::StagedGpuTable::n_rows(&self) -> usize
+pub fn craton_bolt::exec::gpu_table::StagedGpuTable::num_columns(&self) -> usize
 pub mod craton_bolt::exec::groupby
 pub fn craton_bolt::exec::groupby::execute_groupby(&crate::plan::physical_plan::PhysicalPlan, &arrow_array::record_batch::RecordBatch) -> craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>
 pub fn craton_bolt::exec::groupby::try_execute_groupby_resident(&crate::plan::physical_plan::PhysicalPlan, &craton_bolt::exec::gpu_table::GpuTable, &arrow_array::record_batch::RecordBatch) -> core::option::Option<craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>>
@@ -1028,8 +1038,11 @@ pub craton_bolt::exec::session::IsolationLevel::Snapshot
 pub struct craton_bolt::exec::session::Database
 impl craton_bolt::exec::session::Database
 pub fn craton_bolt::exec::session::Database::close(&self)
+pub fn craton_bolt::exec::session::Database::execute_transient(&self, craton_bolt::PreparedTransientPlan, arrow_array::record_batch::RecordBatch, craton_bolt::exec::gpu_table::GpuTable) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub fn craton_bolt::exec::session::Database::execute_transient_staged(&self, craton_bolt::PreparedTransientPlan, arrow_array::record_batch::RecordBatch, craton_bolt::exec::gpu_table::StagedGpuTable) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::session::Database::open(craton_bolt::exec::engine::EngineBuilder) -> craton_bolt::BoltResult<craton_bolt::exec::session::Database>
 pub fn craton_bolt::exec::session::Database::open_with_capacity(craton_bolt::exec::engine::EngineBuilder, usize) -> craton_bolt::BoltResult<craton_bolt::exec::session::Database>
+pub fn craton_bolt::exec::session::Database::prepare_transient_sql(&self, impl core::convert::Into<alloc::string::String>, arrow_schema::schema::SchemaRef, impl core::convert::Into<alloc::string::String>) -> craton_bolt::BoltResult<craton_bolt::PreparedTransientPlan>
 pub fn craton_bolt::exec::session::Database::session(&self) -> craton_bolt::exec::session::Session
 pub fn craton_bolt::exec::session::Database::set_isolation(&self, craton_bolt::exec::session::IsolationLevel)
 pub fn craton_bolt::exec::session::Database::set_transaction_wait(&self, core::time::Duration)
@@ -1386,6 +1399,11 @@ pub fn craton_bolt::exec::engine::Engine::view_exists(&self, &str) -> bool
 pub fn craton_bolt::exec::engine::Engine::view_names(&self) -> alloc::vec::Vec<alloc::string::String>
 pub fn craton_bolt::exec::engine::Engine::view_status(&self, &str) -> craton_bolt::BoltResult<craton_bolt::ViewStatus>
 impl craton_bolt::exec::engine::Engine
+pub fn craton_bolt::exec::engine::Engine::execute_prepared_transient(&mut self, &craton_bolt::PreparedTransientPlan, arrow_array::record_batch::RecordBatch, craton_bolt::exec::gpu_table::GpuTable) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub fn craton_bolt::exec::engine::Engine::execute_prepared_transient_staged(&mut self, &craton_bolt::PreparedTransientPlan, arrow_array::record_batch::RecordBatch, craton_bolt::exec::gpu_table::StagedGpuTable) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub fn craton_bolt::exec::engine::Engine::prepare_transient_sql(&self, impl core::convert::Into<alloc::string::String>, arrow_schema::schema::SchemaRef, impl core::convert::Into<alloc::string::String>) -> craton_bolt::BoltResult<craton_bolt::PreparedTransientPlan>
+pub fn craton_bolt::exec::engine::Engine::sql_on_batch(&mut self, impl core::convert::Into<alloc::string::String>, arrow_array::record_batch::RecordBatch, &str) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::explain_sql(&self, &str) -> craton_bolt::BoltResult<alloc::string::String>
 pub fn craton_bolt::exec::engine::Engine::run_logical_plan(&mut self, &craton_bolt::plan::logical_plan::LogicalPlan) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::sql(&self, &str) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
@@ -1419,12 +1437,23 @@ pub fn craton_bolt::exec::streaming::PinnedBudget::live_bytes(&self) -> usize
 pub fn craton_bolt::exec::streaming::PinnedBudget::new(core::option::Option<usize>) -> Self
 pub fn craton_bolt::exec::streaming::PinnedBudget::release(&mut self, usize)
 pub fn craton_bolt::exec::streaming::PinnedBudget::reserve(&mut self, usize) -> craton_bolt::BoltResult<()>
+pub struct craton_bolt::exec::PreparedTransientPlan
+impl craton_bolt::PreparedTransientPlan
+pub fn craton_bolt::PreparedTransientPlan::required_columns(&self) -> &[alloc::string::String]
+pub fn craton_bolt::PreparedTransientPlan::sql(&self) -> &str
+pub fn craton_bolt::PreparedTransientPlan::table_name(&self) -> &str
+pub fn craton_bolt::PreparedTransientPlan::upload_batch(&self, &arrow_array::record_batch::RecordBatch) -> craton_bolt::BoltResult<craton_bolt::exec::gpu_table::GpuTable>
+pub fn craton_bolt::PreparedTransientPlan::upload_batch_async(&self, &arrow_array::record_batch::RecordBatch) -> craton_bolt::BoltResult<craton_bolt::exec::gpu_table::StagedGpuTable>
 pub struct craton_bolt::exec::QueryHandle
 impl craton_bolt::exec::engine::QueryHandle
 pub fn craton_bolt::exec::engine::QueryHandle::into_record_batch(self) -> arrow_array::record_batch::RecordBatch
 pub fn craton_bolt::exec::engine::QueryHandle::num_rows(&self) -> usize
 pub fn craton_bolt::exec::engine::QueryHandle::planned_execution_tier(&self) -> craton_bolt::plan::physical_plan::ExecutionTier
 pub fn craton_bolt::exec::engine::QueryHandle::record_batch(&self) -> &arrow_array::record_batch::RecordBatch
+pub struct craton_bolt::exec::StagedGpuTable
+impl craton_bolt::exec::gpu_table::StagedGpuTable
+pub fn craton_bolt::exec::gpu_table::StagedGpuTable::n_rows(&self) -> usize
+pub fn craton_bolt::exec::gpu_table::StagedGpuTable::num_columns(&self) -> usize
 pub type craton_bolt::exec::BatchProducer = alloc::boxed::Box<(dyn core::ops::function::Fn() -> alloc::boxed::Box<dyn core::iter::traits::iterator::Iterator<Item = craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>>> + core::marker::Send + core::marker::Sync)>
 pub mod craton_bolt::jit
 pub mod craton_bolt::jit::agg_kernels
@@ -3764,8 +3793,11 @@ pub fn craton_bolt::plan::dataframe::DataFrame::validation_error(&self) -> core:
 pub struct craton_bolt::Database
 impl craton_bolt::exec::session::Database
 pub fn craton_bolt::exec::session::Database::close(&self)
+pub fn craton_bolt::exec::session::Database::execute_transient(&self, craton_bolt::PreparedTransientPlan, arrow_array::record_batch::RecordBatch, craton_bolt::exec::gpu_table::GpuTable) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub fn craton_bolt::exec::session::Database::execute_transient_staged(&self, craton_bolt::PreparedTransientPlan, arrow_array::record_batch::RecordBatch, craton_bolt::exec::gpu_table::StagedGpuTable) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::session::Database::open(craton_bolt::exec::engine::EngineBuilder) -> craton_bolt::BoltResult<craton_bolt::exec::session::Database>
 pub fn craton_bolt::exec::session::Database::open_with_capacity(craton_bolt::exec::engine::EngineBuilder, usize) -> craton_bolt::BoltResult<craton_bolt::exec::session::Database>
+pub fn craton_bolt::exec::session::Database::prepare_transient_sql(&self, impl core::convert::Into<alloc::string::String>, arrow_schema::schema::SchemaRef, impl core::convert::Into<alloc::string::String>) -> craton_bolt::BoltResult<craton_bolt::PreparedTransientPlan>
 pub fn craton_bolt::exec::session::Database::session(&self) -> craton_bolt::exec::session::Session
 pub fn craton_bolt::exec::session::Database::set_isolation(&self, craton_bolt::exec::session::IsolationLevel)
 pub fn craton_bolt::exec::session::Database::set_transaction_wait(&self, core::time::Duration)
@@ -3856,6 +3888,11 @@ pub fn craton_bolt::exec::engine::Engine::refresh_view(&mut self, &str) -> crato
 pub fn craton_bolt::exec::engine::Engine::view_exists(&self, &str) -> bool
 pub fn craton_bolt::exec::engine::Engine::view_names(&self) -> alloc::vec::Vec<alloc::string::String>
 pub fn craton_bolt::exec::engine::Engine::view_status(&self, &str) -> craton_bolt::BoltResult<craton_bolt::ViewStatus>
+impl craton_bolt::exec::engine::Engine
+pub fn craton_bolt::exec::engine::Engine::execute_prepared_transient(&mut self, &craton_bolt::PreparedTransientPlan, arrow_array::record_batch::RecordBatch, craton_bolt::exec::gpu_table::GpuTable) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub fn craton_bolt::exec::engine::Engine::execute_prepared_transient_staged(&mut self, &craton_bolt::PreparedTransientPlan, arrow_array::record_batch::RecordBatch, craton_bolt::exec::gpu_table::StagedGpuTable) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub fn craton_bolt::exec::engine::Engine::prepare_transient_sql(&self, impl core::convert::Into<alloc::string::String>, arrow_schema::schema::SchemaRef, impl core::convert::Into<alloc::string::String>) -> craton_bolt::BoltResult<craton_bolt::PreparedTransientPlan>
+pub fn craton_bolt::exec::engine::Engine::sql_on_batch(&mut self, impl core::convert::Into<alloc::string::String>, arrow_array::record_batch::RecordBatch, &str) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::explain_sql(&self, &str) -> craton_bolt::BoltResult<alloc::string::String>
 pub fn craton_bolt::exec::engine::Engine::run_logical_plan(&mut self, &craton_bolt::plan::logical_plan::LogicalPlan) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
@@ -4010,6 +4047,13 @@ pub craton_bolt::PoolStats::bucket_count: usize
 pub craton_bolt::PoolStats::oom_recovery_count: u64
 pub craton_bolt::PoolStats::proactive_eviction_count: u64
 pub craton_bolt::PoolStats::total_pooled_bytes: usize
+pub struct craton_bolt::PreparedTransientPlan
+impl craton_bolt::PreparedTransientPlan
+pub fn craton_bolt::PreparedTransientPlan::required_columns(&self) -> &[alloc::string::String]
+pub fn craton_bolt::PreparedTransientPlan::sql(&self) -> &str
+pub fn craton_bolt::PreparedTransientPlan::table_name(&self) -> &str
+pub fn craton_bolt::PreparedTransientPlan::upload_batch(&self, &arrow_array::record_batch::RecordBatch) -> craton_bolt::BoltResult<craton_bolt::exec::gpu_table::GpuTable>
+pub fn craton_bolt::PreparedTransientPlan::upload_batch_async(&self, &arrow_array::record_batch::RecordBatch) -> craton_bolt::BoltResult<craton_bolt::exec::gpu_table::StagedGpuTable>
 pub struct craton_bolt::QueryHandle
 impl craton_bolt::exec::engine::QueryHandle
 pub fn craton_bolt::exec::engine::QueryHandle::into_record_batch(self) -> arrow_array::record_batch::RecordBatch
@@ -4040,6 +4084,10 @@ impl core::fmt::Debug for craton_bolt::exec::session::Session
 pub fn craton_bolt::exec::session::Session::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct craton_bolt::SessionSettings
 pub craton_bolt::SessionSettings::read_only: bool
+pub struct craton_bolt::StagedGpuTable
+impl craton_bolt::exec::gpu_table::StagedGpuTable
+pub fn craton_bolt::exec::gpu_table::StagedGpuTable::n_rows(&self) -> usize
+pub fn craton_bolt::exec::gpu_table::StagedGpuTable::num_columns(&self) -> usize
 #[non_exhaustive] pub struct craton_bolt::ViewStatus
 pub craton_bolt::ViewStatus::dependencies: alloc::vec::Vec<alloc::string::String>
 pub craton_bolt::ViewStatus::fresh: bool
