@@ -936,7 +936,9 @@ impl TransientPlanCache {
     ) -> Option<PreparedTransientPlan> {
         if let Some(bucket) = self.map.get(&key) {
             if let Some(p) = bucket.iter().find(|p| {
-                p.sql == sql && p.table_name == table_name && p.arrow_schema.as_ref() == schema
+                p.inner.sql == sql
+                    && p.inner.table_name == table_name
+                    && p.inner.arrow_schema.as_ref() == schema
             }) {
                 self.hits += 1;
                 return Some(p.clone());
@@ -949,9 +951,9 @@ impl TransientPlanCache {
     fn insert(&mut self, key: TransientPlanKey, plan: PreparedTransientPlan) {
         if let Some(bucket) = self.map.get_mut(&key) {
             if bucket.iter().any(|p| {
-                p.sql == plan.sql
-                    && p.table_name == plan.table_name
-                    && p.arrow_schema.as_ref() == plan.arrow_schema.as_ref()
+                p.inner.sql == plan.inner.sql
+                    && p.inner.table_name == plan.inner.table_name
+                    && p.inner.arrow_schema.as_ref() == plan.inner.arrow_schema.as_ref()
             }) {
                 return;
             }
@@ -979,16 +981,8 @@ pub(crate) struct PreparedOverflowCheck {
     pub(crate) operations: Vec<String>,
 }
 
-/// A SQL query compiled once against a transient table's Arrow schema, ready
-/// to execute repeatedly over incoming [`RecordBatch`]es without mutating the
-/// engine's table registry or invalidating `compiled_plans`.
-///
-/// Exposes [`Self::required_columns`] and [`Self::upload_batch`] so
-/// multi-threaded callers can perform projected, pinned, async H2D uploads
-/// *outside* [`crate::Database::with_engine`] in parallel before submitting the
-/// uploaded [`GpuTable`](crate::exec::gpu_table::GpuTable) for execution.
-#[derive(Debug, Clone)]
-pub struct PreparedTransientPlan {
+#[derive(Debug)]
+pub(crate) struct PreparedTransientPlanInner {
     pub(crate) table_name: String,
     pub(crate) arrow_schema: arrow_schema::SchemaRef,
     pub(crate) plan_schema: crate::plan::Schema,
@@ -1002,35 +996,58 @@ pub struct PreparedTransientPlan {
     pub(crate) phys_nullable: Option<PhysicalPlan>,
     pub(crate) required_columns: Vec<String>,
     /// Indices into `arrow_schema.fields()` for `required_columns` (for O(k)
-    /// per-batch `null_count()` checks).
+    /// direct-index upload and per-batch `null_count()` checks).
     pub(crate) required_column_indices: Vec<usize>,
     /// `SqlSemantics::Standard` overflow-check plans evaluated per batch.
     pub(crate) overflow_checks: Vec<PreparedOverflowCheck>,
+    /// `TableProvider::schema_version` at prepare time.
+    pub(crate) base_schema_version: u64,
+    /// `Engine::data_epoch` at prepare time.
+    pub(crate) data_epoch: u64,
+    /// True when the query reads any permanent table (join or subquery), so
+    /// reusing this plan after permanent tables mutate must be rejected.
+    pub(crate) uses_permanent_tables: bool,
+}
+
+/// A SQL query compiled once against a transient table's Arrow schema, ready
+/// to execute repeatedly over incoming [`RecordBatch`]es without mutating the
+/// engine's table registry or invalidating `compiled_plans`.
+///
+/// Cloning is `O(1)` (`Arc` refcount bump). Exposes [`Self::required_columns`]
+/// and [`Self::upload_batch`] / [`Self::upload_batch_async`] so multi-threaded
+/// callers can perform projected, pinned, async H2D uploads *outside*
+/// [`crate::Database::with_engine`] in parallel before submitting the uploaded
+/// [`GpuTable`](crate::exec::gpu_table::GpuTable) or [`StagedGpuTable`](crate::StagedGpuTable)
+/// for execution.
+#[derive(Debug, Clone)]
+pub struct PreparedTransientPlan {
+    pub(crate) inner: Arc<PreparedTransientPlanInner>,
 }
 
 impl PreparedTransientPlan {
     /// Transient table name this plan binds to.
     pub fn table_name(&self) -> &str {
-        &self.table_name
+        &self.inner.table_name
     }
 
     /// Original SQL text.
     pub fn sql(&self) -> &str {
-        &self.sql
+        &self.inner.sql
     }
 
     /// Base-table columns of [`Self::table_name`] referenced by this plan.
     pub fn required_columns(&self) -> &[String] {
-        &self.required_columns
+        &self.inner.required_columns
     }
 
     fn validate_batch_schema(&self, batch: &RecordBatch) -> BoltResult<()> {
-        if batch.schema().as_ref() != self.arrow_schema.as_ref() {
+        let batch_schema = batch.schema();
+        if !Arc::ptr_eq(&batch_schema, &self.inner.arrow_schema)
+            && batch_schema.as_ref() != self.inner.arrow_schema.as_ref()
+        {
             return Err(BoltError::Plan(format!(
                 "transient batch schema mismatch for table '{}': expected {:?}, got {:?}",
-                self.table_name,
-                self.arrow_schema,
-                batch.schema()
+                self.inner.table_name, self.inner.arrow_schema, batch_schema
             )));
         }
         Ok(())
@@ -1047,14 +1064,7 @@ impl PreparedTransientPlan {
         &self,
         batch: &RecordBatch,
     ) -> BoltResult<crate::exec::gpu_table::GpuTable> {
-        let crate::exec::gpu_table::StagedGpuTable {
-            table,
-            keepalive,
-            stream,
-        } = self.upload_batch_async(batch)?;
-        stream.synchronize()?;
-        keepalive.clear_and_drop();
-        Ok(table)
+        self.upload_batch_async(batch)?.into_table()
     }
 
     /// Enqueue projected, pinned, async H2D uploads onto a pooled CUDA stream
@@ -1071,14 +1081,10 @@ impl PreparedTransientPlan {
         batch: &RecordBatch,
     ) -> BoltResult<crate::exec::gpu_table::StagedGpuTable> {
         self.validate_batch_schema(batch)?;
-        let cols: Vec<&str> = self.required_columns.iter().map(String::as_str).collect();
-        let (table, stream, keepalive) =
-            crate::exec::gpu_table::GpuTable::from_record_batch_projected_async(batch, &cols)?;
-        Ok(crate::exec::gpu_table::StagedGpuTable {
-            table,
-            keepalive,
-            stream,
-        })
+        crate::exec::gpu_table::GpuTable::from_record_batch_indices_async(
+            batch,
+            self.inner.required_column_indices.iter().copied(),
+        )
     }
 }
 
@@ -1116,9 +1122,9 @@ impl crate::plan::TableProvider for TransientSchemaProvider<'_> {
 
 /// RAII guard that binds a transient `(batch, GpuTable, device_overlay)` into
 /// [`Engine`] for the duration of one execution and restores prior state on drop.
-struct TransientBindingGuard<'a> {
+struct TransientBindingGuard<'a, 'b> {
     engine: &'a mut Engine,
-    table_name: String,
+    table_name: &'b str,
     prev_table: Option<Vec<RecordBatch>>,
     prev_gpu: Option<Option<crate::exec::gpu_table::GpuTable>>,
     prev_overlay: Option<crate::plan::Schema>,
@@ -1127,24 +1133,24 @@ struct TransientBindingGuard<'a> {
         Option<std::collections::HashMap<String, crate::cuda::dictionary_any::DictionaryColumnAny>>,
 }
 
-impl Drop for TransientBindingGuard<'_> {
+impl Drop for TransientBindingGuard<'_, '_> {
     fn drop(&mut self) {
         self.engine
             .dict_registry
             .borrow_mut()
-            .restore_table(self.table_name.clone(), self.prev_dict.take());
+            .restore_table(self.table_name.to_owned(), self.prev_dict.take());
         match self.prev_streaming.take() {
             Some(s) => {
                 self.engine
                     .streaming_sources
                     .borrow_mut()
-                    .insert(self.table_name.clone(), s);
+                    .insert(self.table_name.to_owned(), s);
             }
             None => {
                 self.engine
                     .streaming_sources
                     .borrow_mut()
-                    .remove(&self.table_name);
+                    .remove(self.table_name);
             }
         }
         match self.prev_overlay.take() {
@@ -1152,13 +1158,13 @@ impl Drop for TransientBindingGuard<'_> {
                 self.engine
                     .device_overlays
                     .borrow_mut()
-                    .insert(self.table_name.clone(), s);
+                    .insert(self.table_name.to_owned(), s);
             }
             None => {
                 self.engine
                     .device_overlays
                     .borrow_mut()
-                    .remove(&self.table_name);
+                    .remove(self.table_name);
             }
         }
         match self.prev_gpu.take() {
@@ -1166,18 +1172,18 @@ impl Drop for TransientBindingGuard<'_> {
                 self.engine
                     .gpu_tables
                     .borrow_mut()
-                    .insert(self.table_name.clone(), g);
+                    .insert(self.table_name.to_owned(), g);
             }
             None => {
-                self.engine.gpu_tables.borrow_mut().remove(&self.table_name);
+                self.engine.gpu_tables.borrow_mut().remove(self.table_name);
             }
         }
         match self.prev_table.take() {
             Some(t) => {
-                self.engine.tables.insert(self.table_name.clone(), t);
+                self.engine.tables.insert(self.table_name.to_owned(), t);
             }
             None => {
-                self.engine.tables.remove(&self.table_name);
+                self.engine.tables.remove(self.table_name);
             }
         }
     }
@@ -1228,17 +1234,17 @@ impl Engine {
         );
         let cacheable = self.rewrites.is_empty();
         if cacheable {
-            if let Some(cached) = self.transient_plans.borrow_mut().get(
-                key,
-                &sql,
-                &table_name,
-                schema.as_ref(),
-            ) {
+            if let Some(cached) =
+                self.transient_plans
+                    .borrow_mut()
+                    .get(key, &sql, &table_name, schema.as_ref())
+            {
                 return Ok(cached);
             }
         }
 
-        let plan_schema = crate::exec::engine_support::arrow_schema_to_plan_schema(schema.as_ref())?;
+        let plan_schema =
+            crate::exec::engine_support::arrow_schema_to_plan_schema(schema.as_ref())?;
         let nullable_flags: Vec<bool> = schema.fields().iter().map(|f| f.is_nullable()).collect();
         let non_null_flags: Vec<bool> = vec![false; schema.fields().len()];
         let overlay_nullable = TransientSchemaProvider {
@@ -1287,6 +1293,7 @@ impl Engine {
 
         let plan_start = Instant::now();
         let self_subquery = std::cell::Cell::new(false);
+        let subqueries_resolved = std::cell::Cell::new(false);
         let mut resolve = |subplan: LogicalPlan| -> BoltResult<RecordBatch> {
             if crate::plan::logical_plan::collect_scan_tables(&subplan)
                 .iter()
@@ -1297,6 +1304,7 @@ impl Engine {
                     "transient plan preparation does not support subqueries referencing transient table '{table_name}'"
                 )));
             }
+            subqueries_resolved.set(true);
             self.execute_logical(&subplan, false, false)
                 .map(QueryHandle::into_record_batch)
         };
@@ -1383,19 +1391,30 @@ impl Engine {
         crate::metrics::metrics()
             .observe_duration(crate::metrics::Phase::Lower, lower_start.elapsed());
 
+        let uses_permanent_tables = subqueries_resolved.get()
+            || crate::plan::logical_plan::collect_scan_tables(&plan)
+                .iter()
+                .any(|t| t != &table_name);
         let prepared = PreparedTransientPlan {
-            table_name,
-            arrow_schema: schema,
-            plan_schema,
-            sql,
-            phys,
-            phys_nullable,
-            required_columns,
-            required_column_indices,
-            overflow_checks,
+            inner: Arc::new(PreparedTransientPlanInner {
+                table_name,
+                arrow_schema: schema,
+                plan_schema,
+                sql,
+                phys,
+                phys_nullable,
+                required_columns,
+                required_column_indices,
+                overflow_checks,
+                base_schema_version: base_ver,
+                data_epoch,
+                uses_permanent_tables,
+            }),
         };
         if cacheable {
-            self.transient_plans.borrow_mut().insert(key, prepared.clone());
+            self.transient_plans
+                .borrow_mut()
+                .insert(key, prepared.clone());
         }
         Ok(prepared)
     }
@@ -1409,6 +1428,17 @@ impl Engine {
         batch: RecordBatch,
         gpu_table: crate::exec::gpu_table::GpuTable,
     ) -> BoltResult<QueryHandle> {
+        let inner = &plan.inner;
+        if inner.uses_permanent_tables {
+            let cur_schema_ver = crate::plan::TableProvider::schema_version(&self.provider);
+            let cur_data_epoch = self.data_epoch.get();
+            if cur_schema_ver != inner.base_schema_version || cur_data_epoch != inner.data_epoch {
+                return Err(BoltError::Plan(format!(
+                    "prepared transient plan for '{}' is stale (permanent tables changed since prepare); call prepare_transient_sql again",
+                    inner.table_name
+                )));
+            }
+        }
         plan.validate_batch_schema(&batch)?;
         if batch.num_rows() != gpu_table.n_rows {
             return Err(BoltError::Plan(format!(
@@ -1417,19 +1447,31 @@ impl Engine {
                 gpu_table.n_rows
             )));
         }
-        let batch_has_nulls = plan
+        for &col_idx in &inner.required_column_indices {
+            let col_name = inner.arrow_schema.field(col_idx).name();
+            if gpu_table.column(col_name).is_none() {
+                return Err(BoltError::Plan(format!(
+                    "uploaded GpuTable for transient table '{}' is missing required column '{col_name}'",
+                    inner.table_name
+                )));
+            }
+        }
+        let batch_has_nulls = inner
             .required_column_indices
             .iter()
             .any(|&i| batch.column(i).null_count() > 0);
-        let name = plan.table_name.clone();
-        let prev_table = self.tables.insert(name.clone(), vec![batch]);
-        let prev_gpu = self.gpu_tables.borrow_mut().insert(name.clone(), Some(gpu_table));
+        let name = inner.table_name.as_str();
+        let prev_table = self.tables.insert(name.to_owned(), vec![batch]);
+        let prev_gpu = self
+            .gpu_tables
+            .borrow_mut()
+            .insert(name.to_owned(), Some(gpu_table));
         let prev_overlay = self
             .device_overlays
             .borrow_mut()
-            .insert(name.clone(), plan.plan_schema.clone());
-        let prev_streaming = self.streaming_sources.borrow_mut().remove(&name);
-        let prev_dict = self.dict_registry.borrow_mut().take_table(&name);
+            .insert(name.to_owned(), inner.plan_schema.clone());
+        let prev_streaming = self.streaming_sources.borrow_mut().remove(name);
+        let prev_dict = self.dict_registry.borrow_mut().take_table(name);
         let guard = TransientBindingGuard {
             engine: self,
             table_name: name,
@@ -1441,19 +1483,16 @@ impl Engine {
         };
         let engine_ref: &Engine = guard.engine;
         engine_ref.run_top_level(|| {
-            if !plan.overflow_checks.is_empty() && !engine_ref.overflow_checking.get() {
+            if !inner.overflow_checks.is_empty() && !engine_ref.overflow_checking.get() {
                 engine_ref.overflow_checking.set(true);
                 let chk_res = (|| {
-                    for chk in &plan.overflow_checks {
+                    for chk in &inner.overflow_checks {
                         let chk_phys = if batch_has_nulls {
                             chk.phys_nullable.as_ref().unwrap_or(&chk.phys)
                         } else {
                             &chk.phys
                         };
-                        let rows = engine_ref
-                            .execute(chk_phys)?
-                            .into_record_batch()
-                            .num_rows();
+                        let rows = engine_ref.execute(chk_phys)?.into_record_batch().num_rows();
                         if rows > 0 {
                             return Err(BoltError::Other(format!(
                                 "Out of Range Error: integer overflow (value out of range) in {}",
@@ -1467,9 +1506,9 @@ impl Engine {
                 chk_res?;
             }
             let phys = if batch_has_nulls {
-                plan.phys_nullable.as_ref().unwrap_or(&plan.phys)
+                inner.phys_nullable.as_ref().unwrap_or(&inner.phys)
             } else {
-                &plan.phys
+                &inner.phys
             };
             engine_ref.timed_execute(|| engine_ref.execute(phys))
         })
@@ -1484,11 +1523,11 @@ impl Engine {
         batch: RecordBatch,
         staged: crate::exec::gpu_table::StagedGpuTable,
     ) -> BoltResult<QueryHandle> {
-        let crate::exec::gpu_table::StagedGpuTable {
-            table: gpu_table,
-            keepalive,
-            stream,
-        } = staged;
+        // Bind `stream` first so reverse-declaration drop order always drops
+        // `gpu_table` and `keepalive` before returning `stream` to STREAM_POOL.
+        let stream = staged.stream;
+        let keepalive = staged.keepalive;
+        let gpu_table = staged.table;
         let _stream_guard = crate::exec::launch::StreamOverrideGuard::enter(stream.raw());
         let res = self.execute_prepared_transient(plan, batch, gpu_table);
         drop(_stream_guard);
@@ -1875,29 +1914,48 @@ mod tests {
         )
         .unwrap();
         let plan = PreparedTransientPlan {
-            table_name: "__input_0".into(),
-            arrow_schema: arrow_schema.clone(),
-            plan_schema: schema,
-            sql: "SELECT region_id FROM __input_0".into(),
-            phys,
-            phys_nullable: None,
-            required_columns: vec!["region_id".into()],
-            required_column_indices: vec![0],
-            overflow_checks: Vec::new(),
+            inner: Arc::new(PreparedTransientPlanInner {
+                table_name: "__input_0".into(),
+                arrow_schema: arrow_schema.clone(),
+                plan_schema: schema,
+                sql: "SELECT region_id FROM __input_0".into(),
+                phys,
+                phys_nullable: None,
+                required_columns: vec!["region_id".into()],
+                required_column_indices: vec![0],
+                overflow_checks: Vec::new(),
+                base_schema_version: ver_before,
+                data_epoch: 0,
+                uses_permanent_tables: false,
+            }),
         };
         let key: TransientPlanKey = (
-            transient_key_hash(&plan.sql, &plan.table_name, arrow_schema.as_ref()),
+            transient_key_hash(
+                &plan.inner.sql,
+                &plan.inner.table_name,
+                arrow_schema.as_ref(),
+            ),
             ver_before,
             0,
         );
         let mut cache = TransientPlanCache::default();
         assert!(cache
-            .get(key, &plan.sql, &plan.table_name, arrow_schema.as_ref())
+            .get(
+                key,
+                &plan.inner.sql,
+                &plan.inner.table_name,
+                arrow_schema.as_ref()
+            )
             .is_none());
         assert_eq!(cache.misses, 1);
         cache.insert(key, plan.clone());
         assert!(cache
-            .get(key, &plan.sql, &plan.table_name, arrow_schema.as_ref())
+            .get(
+                key,
+                &plan.inner.sql,
+                &plan.inner.table_name,
+                arrow_schema.as_ref()
+            )
             .is_some());
         assert_eq!(cache.hits, 1);
     }
