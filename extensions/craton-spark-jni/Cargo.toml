@@ -1,6 +1,6 @@
 [package]
 name = "craton-spark-jni"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -24,7 +24,7 @@ cuda = ["craton-bolt/cudarc", "craton-bolt/storage"]
 cuda-stub = ["craton-bolt/cuda-stub", "craton-bolt/storage"]
 
 [dependencies]
-craton-bolt = { path = "../..", version = "0.16.2", default-features = false }
+craton-bolt = { path = "../..", version = "0.17.0", default-features = false }
 arrow = { version = "53", features = ["ffi"] }
 arrow-array = "53"
 arrow-buffer = "53"

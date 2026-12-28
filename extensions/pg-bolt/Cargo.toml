@@ -1,6 +1,6 @@
 [package]
 name = "pg_bolt"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 rust-version = "1.85"
 description = "PostgreSQL extension for GPU-accelerated analytical SQL via craton-bolt"
@@ -37,7 +37,7 @@ pg18 = ["pgrx", "pgrx/pg18", "pgrx-tests?/pg18"]
 pg_test = ["pgrx", "dep:pgrx-tests"]
 
 [dependencies]
-craton-bolt = { path = "../..", version = "0.16.2", default-features = false }
+craton-bolt = { path = "../..", version = "0.17.0", default-features = false }
 arrow = "53"
 arrow-array = "53"
 arrow-buffer = "53"

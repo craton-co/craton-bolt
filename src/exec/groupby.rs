@@ -2573,7 +2573,7 @@ fn build_agg_array(
             for (_, slot) in groups {
                 let s = sum[*slot];
                 let c = count[*slot];
-                let v = (c != 0).then(|| s / (c as f64));
+                let v = (c != 0).then_some(s / (c as f64));
                 out.push(v);
             }
             Ok(Arc::new(Float64Array::from(out)) as ArrayRef)
