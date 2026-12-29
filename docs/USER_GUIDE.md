@@ -28,7 +28,7 @@ Add the crate:
 
 ```toml
 [dependencies]
-craton-bolt = "0.17"
+craton-bolt = "0.18"
 arrow-array  = "53"
 arrow-schema = "53"
 ```
@@ -698,7 +698,7 @@ lifetime; setting them mid-run has no effect.
 
 ```toml
 [dependencies]
-craton-bolt = { version = "0.17", features = ["pool-sharded"] }
+craton-bolt = { version = "0.18", features = ["pool-sharded"] }
 ```
 
 | Feature        | Default | What it does                                                            |

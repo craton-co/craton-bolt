@@ -4,6 +4,13 @@ All notable changes to this project will be documented here. The format follows 
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-29
+
+### Added
+
+- **Spark-JNI upstream APIs**: added `Engine::sql_on_stream`, `Session::sql_on_stream`, and `Database::sql_on_stream` (borrowing caller `CUstream` without retaining it in `StreamSet` and syncing on guard drop), exact PCIe H2D/D2H byte counters, and bounds-checked `QueryHandle::export_or_upload_device_column` returning `DeviceColumnBuffer` (`tests/upstream_spark_apis_test.rs`).
+- **Native streaming (`streaming` feature)**: added feature-gated `src/streaming` module with `RecordBatchBuffer` ingestion, Tumbling/Hopping/Session watermarked windows with `O(closed)` compaction, atomic checkpointing with pruning, and 2PC exactly-once recovery (`tests/enterprise_streaming_test.rs`).
+
 ## [0.17.0] - 2026-12-28
 
 ### Added
