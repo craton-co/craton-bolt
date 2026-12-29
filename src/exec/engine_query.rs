@@ -526,6 +526,24 @@ impl Engine {
         self.run_top_level(|| self.sql_inner(query))
     }
 
+    /// Execute [`Engine::sql`] with `stream` bound on this thread so
+    /// [`crate::exec::launch::CudaStream::null_or_default`] borrows `stream`
+    /// (without taking ownership or returning it to Bolt's stream pool).
+    ///
+    /// Passing a null stream behaves identically to [`Engine::sql`].
+    ///
+    /// # Safety
+    /// If `stream` is non-null, it must remain a valid CUDA stream handle in
+    /// the active context for the entire duration of this call.
+    pub unsafe fn sql_on_stream(
+        &self,
+        query: &str,
+        stream: crate::cuda::CUstream,
+    ) -> BoltResult<QueryHandle> {
+        let _guard = crate::exec::launch::push_caller_stream(stream);
+        self.sql(query)
+    }
+
     /// [`Engine::sql`] that stops early, with
     /// [`BoltError::Cancelled`](crate::BoltError::Cancelled), once `token`
     /// is cancelled or its deadline passes.

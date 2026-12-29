@@ -6195,6 +6195,79 @@ enum ProjectionOutput {
     Device(crate::exec::gpu_table::GpuTable),
 }
 
+/// Device-resident primitive column buffer retained on [`QueryHandle`] for
+/// zero-copy handover to external GPU consumers (e.g. `craton-spark-jni` / `gpu4j`).
+pub enum DeviceColumnBuffer {
+    Int32(crate::cuda::GpuBuffer<i32>),
+    Int64(crate::cuda::GpuBuffer<i64>),
+    Float32(crate::cuda::GpuBuffer<f32>),
+    Float64(crate::cuda::GpuBuffer<f64>),
+}
+
+impl std::fmt::Debug for DeviceColumnBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceColumnBuffer")
+            .field("dtype", &self.dtype_name())
+            .field("device_ptr", &self.device_ptr())
+            .field("byte_len", &self.byte_len())
+            .field("row_count", &self.row_count())
+            .finish()
+    }
+}
+
+impl DeviceColumnBuffer {
+    pub fn device_ptr(&self) -> CUdeviceptr {
+        match self {
+            Self::Int32(b) => b.device_ptr(),
+            Self::Int64(b) => b.device_ptr(),
+            Self::Float32(b) => b.device_ptr(),
+            Self::Float64(b) => b.device_ptr(),
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Int32(b) => b.byte_len(),
+            Self::Int64(b) => b.byte_len(),
+            Self::Float32(b) => b.byte_len(),
+            Self::Float64(b) => b.byte_len(),
+        }
+    }
+
+    pub fn row_count(&self) -> usize {
+        match self {
+            Self::Int32(b) => b.len(),
+            Self::Int64(b) => b.len(),
+            Self::Float32(b) => b.len(),
+            Self::Float64(b) => b.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.row_count() == 0
+    }
+
+    pub fn dtype_name(&self) -> &'static str {
+        match self {
+            Self::Int32(_) => "int32",
+            Self::Int64(_) => "int64",
+            Self::Float32(_) => "float32",
+            Self::Float64(_) => "float64",
+        }
+    }
+
+    /// Synchronize every stream recorded against the underlying `GpuBuffer`
+    /// before handing `device_ptr()` to an external consumer stream.
+    pub fn fence_recorded_streams(&self) {
+        match self {
+            Self::Int32(b) => b.fence_recorded_streams(),
+            Self::Int64(b) => b.fence_recorded_streams(),
+            Self::Float32(b) => b.fence_recorded_streams(),
+            Self::Float64(b) => b.fence_recorded_streams(),
+        }
+    }
+}
+
 /// Result of a query — wraps the output Arrow `RecordBatch`.
 #[derive(Debug)]
 pub struct QueryHandle {
@@ -6226,6 +6299,54 @@ impl QueryHandle {
     /// device boundary are classified as `Hybrid` up front.
     pub fn planned_execution_tier(&self) -> crate::plan::ExecutionTier {
         self.planned_execution_tier
+    }
+
+    /// Upload the non-null Arrow primitive column at `col_idx` into a
+    /// [`DeviceColumnBuffer`] for external GPU consumers (`gpu4j`, custom CUDA
+    /// kernels).
+    ///
+    /// Zero-row columns return an empty buffer (`device_ptr() == 0`,
+    /// `byte_len() == 0`) without allocating VRAM.
+    pub fn export_or_upload_device_column(&self, col_idx: usize) -> BoltResult<DeviceColumnBuffer> {
+        fn upload_primitive<T: bytemuck::Pod>(
+            values: &[T],
+        ) -> BoltResult<crate::cuda::GpuBuffer<T>> {
+            if values.is_empty() {
+                Ok(crate::cuda::GpuBuffer::empty())
+            } else {
+                crate::cuda::GpuBuffer::from_slice(values)
+            }
+        }
+
+        let col = self.batch.columns().get(col_idx).ok_or_else(|| {
+            BoltError::Plan(format!(
+                "column index {col_idx} out of bounds for batch with {} column(s)",
+                self.batch.num_columns()
+            ))
+        })?;
+        if col.null_count() > 0 {
+            return Err(BoltError::Plan(format!(
+                "column {col_idx} contains {} null(s); device handover requires non-null columns",
+                col.null_count()
+            )));
+        }
+        use arrow_array::{Float32Array, Float64Array, Int32Array};
+        if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
+            return Ok(DeviceColumnBuffer::Int32(upload_primitive(arr.values())?));
+        }
+        if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
+            return Ok(DeviceColumnBuffer::Int64(upload_primitive(arr.values())?));
+        }
+        if let Some(arr) = col.as_any().downcast_ref::<Float32Array>() {
+            return Ok(DeviceColumnBuffer::Float32(upload_primitive(arr.values())?));
+        }
+        if let Some(arr) = col.as_any().downcast_ref::<Float64Array>() {
+            return Ok(DeviceColumnBuffer::Float64(upload_primitive(arr.values())?));
+        }
+        Err(BoltError::Plan(format!(
+            "column {col_idx} has unsupported type {:?} for device handover",
+            col.data_type()
+        )))
     }
 
     /// Wrap a `RecordBatch` produced by an executor into a `QueryHandle`.

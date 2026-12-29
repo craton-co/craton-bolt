@@ -172,7 +172,7 @@ pub mod window;
 // both reach the `PatternMatcher` API through one source-of-truth module.
 pub mod like;
 
-pub use engine::{Engine, EngineBuilder, QueryHandle};
+pub use engine::{DeviceColumnBuffer, Engine, EngineBuilder, QueryHandle};
 pub use engine_query::PreparedTransientPlan;
 pub use gpu_table::StagedGpuTable;
 #[doc(hidden)]
