@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 
 //! Tests for the residual upstream Spark-JNI APIs:
 //! - W1-B-001: stream-aware `Engine::sql_on_stream` / `Database::sql_on_stream`

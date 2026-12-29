@@ -62,6 +62,9 @@ pub mod metrics;
 pub mod observability;
 pub mod plan;
 pub mod storage;
+/// Native streaming runtime (optional, `--features streaming`).
+#[cfg(feature = "streaming")]
+pub mod streaming;
 
 mod error;
 pub use error::{BoltError, BoltResult};

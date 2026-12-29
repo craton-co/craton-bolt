@@ -145,6 +145,10 @@ substrait = ["dep:substrait"]
 # catalog (manifests + snapshots), spill files, materialized views. On by
 # default; turn off with `--no-default-features` for a pure in-memory engine.
 storage = ["dep:parquet", "dep:serde", "dep:serde_json"]
+# Native streaming runtime (src/streaming/): pinned ring buffer, event-time
+# windows, Chandy-Lamport checkpoints, and two-phase sink coordination.
+# Off by default; reuses the existing optional serde/serde_json deps.
+streaming = ["dep:serde", "dep:serde_json"]
 reference-tests = ["dep:duckdb"]
 reference-benches = ["dep:duckdb", "dep:polars"]
 # Supported CUDA context/driver backend. Enabled by default; remaining raw
@@ -232,6 +236,10 @@ required-features = ["flight"]
 [[test]]
 name = "substrait_e2e"
 required-features = ["substrait"]
+
+[[test]]
+name = "enterprise_streaming_test"
+required-features = ["streaming"]
 
 # Stage-6 microbench: throughput of `ORDER BY <utf8>` across a sweep of
 # cardinality ratios, used to calibrate `HIGH_CARDINALITY_THRESHOLD`.
