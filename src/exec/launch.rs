@@ -62,6 +62,89 @@ pub(crate) fn reduction_grid_x(n_rows: u32, block: u32) -> u32 {
     grid_x_for(n_rows, block).min(MAX_REDUCTION_BLOCKS)
 }
 
+thread_local! {
+    static CALLER_STREAM: std::cell::Cell<Option<CUstream>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static CALLER_STREAM_SYNC_HOOK: std::cell::Cell<Option<fn(CUstream)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Synchronize a caller-supplied stream. Called on [`CallerStreamGuard::drop`]
+/// and by buffer drop/fence paths while a caller stream is active on this thread.
+pub(crate) fn sync_caller_stream(stream: CUstream) {
+    #[cfg(test)]
+    if let Some(hook) = CALLER_STREAM_SYNC_HOOK.with(|h| h.get()) {
+        hook(stream);
+        return;
+    }
+    #[cfg(not(feature = "cuda-stub"))]
+    {
+        // SAFETY: `sql_on_stream` requires `stream` to remain a valid CUDA
+        // stream handle in the active context until `CallerStreamGuard` drops.
+        let _ = unsafe { cuda_sys::cuStreamSynchronize(stream) };
+    }
+    #[cfg(feature = "cuda-stub")]
+    let _ = stream;
+}
+
+/// Test-only hook replacing `cuStreamSynchronize` inside [`sync_caller_stream`].
+#[cfg(test)]
+pub(crate) fn with_caller_stream_sync_hook<R>(hook: fn(CUstream), body: impl FnOnce() -> R) -> R {
+    let prev = CALLER_STREAM_SYNC_HOOK.with(|h| h.replace(Some(hook)));
+    struct Restore(Option<fn(CUstream)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALLER_STREAM_SYNC_HOOK.with(|h| h.set(self.0));
+        }
+    }
+    let _restore = Restore(prev);
+    body()
+}
+
+/// RAII guard synchronizing and restoring the previous caller-supplied stream
+/// on drop (including unwind).
+pub(crate) struct CallerStreamGuard {
+    current: Option<CUstream>,
+    prev: Option<CUstream>,
+}
+
+impl Drop for CallerStreamGuard {
+    fn drop(&mut self) {
+        if let Some(stream) = self.current {
+            // Drain all work launched on the borrowed caller stream before
+            // returning so no async work can outlive `sql_on_stream` and
+            // surviving buffers never need to retain the caller's stream handle.
+            sync_caller_stream(stream);
+        }
+        CALLER_STREAM.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Scope a caller-supplied `CUstream` to the current thread so
+/// [`CudaStream::null_or_default`] borrows it without returning it to the pool.
+pub(crate) fn push_caller_stream(stream: CUstream) -> CallerStreamGuard {
+    let next = (!stream.is_null()).then_some(stream);
+    let prev = CALLER_STREAM.with(|slot| slot.replace(next));
+    CallerStreamGuard {
+        current: next,
+        prev,
+    }
+}
+
+/// Currently scoped caller stream on this thread, if any (non-null).
+pub(crate) fn active_caller_stream() -> Option<CUstream> {
+    CALLER_STREAM.with(|slot| slot.get())
+}
+
+/// Returns `true` if `stream` is the non-owned caller stream currently scoped
+/// on this thread via [`push_caller_stream`].
+pub(crate) fn is_caller_stream(stream: CUstream) -> bool {
+    !stream.is_null() && CALLER_STREAM.with(|slot| slot.get() == Some(stream))
+}
+
 /// CUDA stream wrapper. NULL stream by default; create explicit ones for overlap.
 pub struct CudaStream {
     raw: CUstream,
@@ -116,6 +199,12 @@ impl CudaStream {
     /// host-visible code.
     pub fn null_or_default() -> Self {
         if let Some(raw) = STREAM_OVERRIDE.with(|c| c.get()) {
+            return Self { raw, owned: false };
+        }
+        // W1-B-001: when a caller explicitly binds a stream via
+        // `Engine::sql_on_stream` / `Database::sql_on_stream`, borrow it
+        // (`owned = false`) so drop neither returns it to the pool nor destroys it.
+        if let Some(raw) = CALLER_STREAM.with(|slot| slot.get()) {
             return Self { raw, owned: false };
         }
         // Reuse a pooled owned stream if one is free. Pooling (rather than a
@@ -496,5 +585,55 @@ mod tests {
         assert_eq!(reduction_grid_x(2560, 256), 10);
         assert_eq!(reduction_grid_x(1_000_000_000, 256), MAX_REDUCTION_BLOCKS);
         assert_eq!(reduction_grid_x(u32::MAX, 256), MAX_REDUCTION_BLOCKS);
+    }
+
+    #[test]
+    fn caller_stream_guard_borrows_and_restores_on_unwind() {
+        use super::{
+            active_caller_stream, push_caller_stream, with_caller_stream_sync_hook, CUstream,
+            CudaStream,
+        };
+        use std::cell::RefCell;
+
+        thread_local! {
+            static SYNCED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        }
+        fn record_sync(stream: CUstream) {
+            SYNCED.with(|s| s.borrow_mut().push(stream as usize));
+        }
+
+        SYNCED.with(|s| s.borrow_mut().clear());
+        assert!(active_caller_stream().is_none());
+        let fake_a = 0x1000usize as CUstream;
+        let fake_b = 0x2000usize as CUstream;
+        with_caller_stream_sync_hook(record_sync, || {
+            {
+                let _ga = push_caller_stream(fake_a);
+                assert_eq!(active_caller_stream(), Some(fake_a));
+                let s = CudaStream::null_or_default();
+                assert_eq!(s.raw(), fake_a);
+                assert!(!s.owned);
+                drop(s);
+
+                let panicked = std::panic::catch_unwind(|| {
+                    let _gb = push_caller_stream(fake_b);
+                    assert_eq!(active_caller_stream(), Some(fake_b));
+                    let inner = CudaStream::null_or_default();
+                    assert_eq!(inner.raw(), fake_b);
+                    assert!(!inner.owned);
+                    panic!("simulated unwind");
+                });
+                assert!(panicked.is_err());
+                assert_eq!(active_caller_stream(), Some(fake_a));
+            }
+            assert!(active_caller_stream().is_none());
+        });
+        SYNCED.with(|s| {
+            assert_eq!(
+                *s.borrow(),
+                vec![fake_b as usize, fake_a as usize],
+                "CallerStreamGuard::drop must synchronize the stream on unwind and normal exit"
+            );
+        });
     }
 }

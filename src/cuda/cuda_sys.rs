@@ -1125,7 +1125,9 @@ pub unsafe fn memcpy_h2d<T>(dst: CUdeviceptr, src: *const T, count: usize) -> Bo
     // raw `cuMemcpyHtoD_v2` (no-op on the default backend). See
     // `ensure_ctx_current`.
     ensure_ctx_current()?;
-    check(cuMemcpyHtoD_v2(dst, src as *const c_void, bytes))
+    check(cuMemcpyHtoD_v2(dst, src as *const c_void, bytes))?;
+    crate::metrics::metrics().add(crate::metrics::Counter::PcieH2dBytes, bytes as u64);
+    Ok(())
 }
 
 /// Copy `count` elements of `T` from device `src` to host `dst`.
@@ -1143,7 +1145,9 @@ pub unsafe fn memcpy_d2h<T>(dst: *mut T, src: CUdeviceptr, count: usize) -> Bolt
     })?;
     // cudarc: ensure the primary context is current before `cuMemcpyDtoH_v2`.
     ensure_ctx_current()?;
-    check(cuMemcpyDtoH_v2(dst as *mut c_void, src, bytes))
+    check(cuMemcpyDtoH_v2(dst as *mut c_void, src, bytes))?;
+    crate::metrics::metrics().add(crate::metrics::Counter::PcieD2hBytes, bytes as u64);
+    Ok(())
 }
 
 /// Synchronously device-to-device copy `count` elements of `T` from `src`
@@ -1677,21 +1681,25 @@ pub(crate) unsafe fn memcpy_h2d_async<T: Pod>(
     }
 
     #[cfg(feature = "cudarc")]
-    {
+    let res = {
         // Stage 2 (review C3): real async via cudarc's driver::sys raw
         // bindings. The cudarc backend retains stream-ordered semantics.
         crate::cuda::cudarc_backend::memcpy_h2d_async::<T>(dst, src, n, stream)
-    }
+    };
 
     #[cfg(not(feature = "cudarc"))]
-    {
+    let res = {
         check(cuMemcpyHtoDAsync_v2(
             dst,
             src as *const c_void,
             bytes,
             stream,
         ))
-    }
+    };
+
+    res?;
+    crate::metrics::metrics().add(crate::metrics::Counter::PcieH2dBytes, bytes as u64);
+    Ok(())
 }
 
 /// Asynchronously copy `n` elements of `T` from device `src` to host `dst`
@@ -1727,16 +1735,18 @@ pub(crate) unsafe fn memcpy_d2h_async<T: Pod>(
     }
 
     #[cfg(feature = "cudarc")]
-    {
+    let res = {
         // Stage 2 (review C3): real async via cudarc's driver::sys raw
         // bindings. See `cudarc_backend::memcpy_d2h_async`.
         crate::cuda::cudarc_backend::memcpy_d2h_async::<T>(dst, src, n, stream)
-    }
+    };
 
     #[cfg(not(feature = "cudarc"))]
-    {
-        check(cuMemcpyDtoHAsync_v2(dst as *mut c_void, src, bytes, stream))
-    }
+    let res = { check(cuMemcpyDtoHAsync_v2(dst as *mut c_void, src, bytes, stream)) };
+
+    res?;
+    crate::metrics::metrics().add(crate::metrics::Counter::PcieD2hBytes, bytes as u64);
+    Ok(())
 }
 
 /// Asynchronously fill `n_bytes` at device pointer `ptr` with the byte

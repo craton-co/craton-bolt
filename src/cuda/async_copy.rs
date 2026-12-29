@@ -596,6 +596,9 @@ impl<T: Pod> Drop for PinnedBuffer<T> {
             // `Drop` runs with exclusive ownership of `self`, so no `&self`
             // method (which is what takes `borrow_mut` in `mark_stream_use`)
             // can run concurrently.
+            if let Some(caller_stream) = crate::exec::launch::active_caller_stream() {
+                crate::exec::launch::sync_caller_stream(caller_stream);
+            }
             let streams = self.used_streams.borrow();
             if !streams.is_empty() {
                 fence_all_streams(&streams, current_drop_fence());

@@ -368,6 +368,20 @@ impl Database {
         res
     }
 
+    /// Execute `sql` on the runtime thread while binding caller-supplied `stream`
+    /// via [`Session::sql_on_stream`].
+    ///
+    /// # Safety
+    /// If `stream` is non-null, it must be a valid CUDA stream handle in the
+    /// engine's active context and remain live until this call returns.
+    pub unsafe fn sql_on_stream(
+        &self,
+        sql: &str,
+        stream: crate::cuda::CUstream,
+    ) -> BoltResult<RecordBatch> {
+        self.session().sql_on_stream(sql, stream)
+    }
+
     /// Counters since open.
     pub fn stats(&self) -> DatabaseStats {
         let c = &self.inner.counters;
@@ -710,17 +724,36 @@ impl Session {
         self.submit_with_cancel(sql, token).wait()
     }
 
+    /// Execute `sql` on the runtime thread while binding caller-supplied `stream`
+    /// (preserving session stats, `read_only`, and
+    /// [`IsolationLevel::Serializable`] semantics).
+    ///
+    /// Passing a null stream behaves identically to [`Session::sql`].
+    ///
+    /// # Safety
+    /// If `stream` is non-null, it must be a valid CUDA stream handle in the
+    /// engine's active context and remain live until this call returns.
+    pub unsafe fn sql_on_stream(
+        &self,
+        sql: &str,
+        stream: crate::cuda::CUstream,
+    ) -> BoltResult<RecordBatch> {
+        let stream_addr = (!stream.is_null()).then_some(stream as usize);
+        self.submit_job(self.make_job(sql, None, stream_addr))
+            .wait()
+    }
+
     /// Queue `sql`, blocking while the queue is full; returns immediately
     /// with a [`PendingResult`].
     pub fn submit(&self, sql: &str) -> PendingResult {
-        self.submit_job(self.make_job(sql, None))
+        self.submit_job(self.make_job(sql, None, None))
     }
 
     /// [`Session::submit`] whose statement stops early once `token` is
     /// cancelled or its deadline passes вЂ” whether it is still queued or
     /// already running (see [`Engine::execute_sql_with_cancel`]).
     pub fn submit_with_cancel(&self, sql: &str, token: &crate::CancellationToken) -> PendingResult {
-        self.submit_job(self.make_job(sql, Some(token.clone())))
+        self.submit_job(self.make_job(sql, Some(token.clone()), None))
     }
 
     fn submit_job(&self, job: BoltResult<(Job, PendingResult)>) -> PendingResult {
@@ -740,7 +773,7 @@ impl Session {
 
     /// [`Session::submit`] without blocking: fails when the queue is full.
     pub fn try_submit(&self, sql: &str) -> BoltResult<PendingResult> {
-        let (job, pending) = self.make_job(sql, None)?;
+        let (job, pending) = self.make_job(sql, None, None)?;
         match self.inner.sender()?.try_send(job) {
             Ok(()) => Ok(pending),
             Err(TrySendError::Full(_)) => {
@@ -756,6 +789,7 @@ impl Session {
         &self,
         sql: &str,
         token: Option<crate::CancellationToken>,
+        stream_addr: Option<usize>,
     ) -> BoltResult<(Job, PendingResult)> {
         self.statements.fetch_add(1, Ordering::Relaxed);
         let read_only = self.settings().read_only;
@@ -785,6 +819,9 @@ impl Session {
             c.max_wait_nanos.fetch_max(waited, Ordering::Relaxed);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _active = token.as_ref().map(crate::exec::cancel::scope);
+                let _stream_guard = stream_addr.map(|addr| {
+                    crate::exec::launch::push_caller_stream(addr as crate::cuda::CUstream)
+                });
                 if read_only {
                     engine.sql(&sql)
                 } else {

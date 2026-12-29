@@ -90,9 +90,9 @@ pub const HISTOGRAM_BUCKETS: usize = 24;
 /// **not** advertise a counter we never increment: a shipped, documented metric
 /// that is permanently zero is worse than absent, because an operator wiring a
 /// dashboard cannot tell "feature is idle" from "instrumentation is missing".
-/// The H2D/D2H PCIe byte totals once lived here but were never wired at any
-/// `cuda::GpuBuffer` copy site, so they were removed rather than ship a
-/// guaranteed-zero series; add them back only together with the call-site bumps.
+/// The H2D/D2H PCIe byte totals (`PcieH2dBytes`, `PcieD2hBytes`) are recorded
+/// centrally inside `cuda::cuda_sys::{memcpy_h2d, memcpy_h2d_async, memcpy_d2h,
+/// memcpy_d2h_async}` after each successful transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 #[non_exhaustive]
@@ -124,11 +124,15 @@ pub enum Counter {
     /// Joins whose inputs and output stayed on the device (see
     /// `exec::device_pipeline`).
     DevicePipelines = 12,
+    /// Bytes copied host-to-device (H2D) over PCIe / interconnect.
+    PcieH2dBytes = 13,
+    /// Bytes copied device-to-host (D2H) over PCIe / interconnect.
+    PcieD2hBytes = 14,
 }
 
 impl Counter {
     /// All counters in declaration / snapshot order.
-    pub const ALL: [Counter; 13] = [
+    pub const ALL: [Counter; 15] = [
         Counter::QueriesTotal,
         Counter::QueriesFailed,
         Counter::PtxCacheHits,
@@ -142,6 +146,8 @@ impl Counter {
         Counter::HostTierQueries,
         Counter::ViewRewrites,
         Counter::DevicePipelines,
+        Counter::PcieH2dBytes,
+        Counter::PcieD2hBytes,
     ];
 
     /// Stable snake_case name, suitable as a metric key (no `craton_` prefix —
@@ -161,6 +167,8 @@ impl Counter {
             Counter::HostTierQueries => "host_tier_queries",
             Counter::ViewRewrites => "view_rewrites",
             Counter::DevicePipelines => "device_pipelines",
+            Counter::PcieH2dBytes => "pcie_h2d_bytes_total",
+            Counter::PcieD2hBytes => "pcie_d2h_bytes_total",
         }
     }
 
@@ -185,6 +193,8 @@ impl Counter {
             Counter::HostTierQueries => "Statements the cost model ran on the host tier.",
             Counter::ViewRewrites => "Queries answered from a materialized view.",
             Counter::DevicePipelines => "Joins kept on the device between operators.",
+            Counter::PcieH2dBytes => "Bytes copied from host memory to device memory.",
+            Counter::PcieD2hBytes => "Bytes copied from device memory to host memory.",
         }
     }
 }
@@ -707,7 +717,9 @@ mod tests {
     #[test]
     fn counter_names_match_variants() {
         // Spot-check a couple and the full count.
-        assert_eq!(Counter::ALL.len(), 13);
+        assert_eq!(Counter::ALL.len(), 15);
+        assert_eq!(Counter::PcieH2dBytes.as_str(), "pcie_h2d_bytes_total");
+        assert_eq!(Counter::PcieD2hBytes.as_str(), "pcie_d2h_bytes_total");
         assert_eq!(Counter::QueriesTotal.as_str(), "queries_total");
         assert_eq!(Counter::HostTierQueries.as_str(), "host_tier_queries");
         assert_eq!(Counter::SpillBytesWritten.as_str(), "spill_bytes_written");

@@ -71,6 +71,14 @@ impl StreamSet {
     /// change.
     #[inline]
     pub(crate) fn insert(&mut self, stream: CUstream) {
+        // Non-owned caller streams (bound via `sql_on_stream`) are synchronized
+        // in `CallerStreamGuard::drop` before return and may be destroyed by
+        // the caller immediately afterwards. Never retain them in `StreamSet`,
+        // preventing both unbounded growth on cached buffers and dangling
+        // `CUstream` handles at later `Drop` / `fence_recorded_streams`.
+        if crate::exec::launch::is_caller_stream(stream) {
+            return;
+        }
         if !self.streams.contains(&stream) {
             self.streams.push(stream);
         }
@@ -507,6 +515,12 @@ impl<T: Pod> GpuBuffer<T> {
     /// defense-in-depth fallback). A no-op for a buffer never touched by any
     /// stream (the common synchronous case).
     pub fn fence_recorded_streams(&self) {
+        // If a caller stream is currently scoped on this thread, it was not
+        // inserted into `used_streams` (see `StreamSet::insert`), so sync it
+        // here to keep mid-query synchronous reads ordered after it.
+        if let Some(caller_stream) = crate::exec::launch::active_caller_stream() {
+            crate::exec::launch::sync_caller_stream(caller_stream);
+        }
         // Hold the lock across the fence loop. `fence_all_streams` only reads
         // the set and forwards each handle to `cuStreamSynchronize`; it never
         // re-enters this lock (nor does any `&self` path it can reach), so
@@ -1296,6 +1310,13 @@ impl<T: Pod> Drop for GpuBuffer<T> {
             return;
         }
         crate::exec::groupby_common::invalidate_device_bounds(self.ptr);
+        // If this buffer drops mid-query while a caller stream is active,
+        // synchronize that stream before returning the block to the pool
+        // (caller streams are excluded from `used_streams` so surviving
+        // buffers never retain handles that the caller may destroy).
+        if let Some(caller_stream) = crate::exec::launch::active_caller_stream() {
+            crate::exec::launch::sync_caller_stream(caller_stream);
+        }
         // `Drop` runs with exclusive ownership of `self`, so no other
         // `&self` method (which is what locks the set in `mark_stream_use`)
         // can be executing concurrently — the lock is therefore uncontended
@@ -1785,6 +1806,9 @@ impl<T: Pod> Drop for PinnedHostBuffer<T> {
         // The `is_empty()` guard below mirrors `GpuBuffer::Drop`: a pinned
         // buffer only ever touched synchronously (never `mark_stream_use`d)
         // records no streams and skips the fence loop entirely.
+        if let Some(caller_stream) = crate::exec::launch::active_caller_stream() {
+            crate::exec::launch::sync_caller_stream(caller_stream);
+        }
         let streams = self.used_streams.lock();
         if streams.is_empty() {
             drop(streams);
@@ -2203,6 +2227,33 @@ mod stream_set_tests {
             2,
             "C-2: every distinct stream must be remembered, not just the last"
         );
+    }
+
+    #[test]
+    fn caller_stream_is_not_retained_in_used_streams() {
+        let buf: GpuBuffer<u32> = GpuBuffer::empty();
+        let caller = fake_stream(0xC0);
+        let pooled = fake_stream(0xD0);
+
+        crate::exec::launch::with_caller_stream_sync_hook(
+            |_| {},
+            || {
+                let _guard = crate::exec::launch::push_caller_stream(caller);
+                buf.mark_stream_use(caller);
+                assert_eq!(
+                    buf.recorded_stream_count(),
+                    0,
+                    "caller stream must not be retained in used_streams"
+                );
+                buf.mark_stream_use(pooled);
+                assert_eq!(
+                    buf.recorded_stream_count(),
+                    1,
+                    "owned/pooled streams must still be recorded while caller stream is scoped"
+                );
+            },
+        );
+        assert_eq!(buf.recorded_stream_count(), 1);
     }
 
     // ---- Drop fences ALL recorded streams (C-2), via the mock seam -------
