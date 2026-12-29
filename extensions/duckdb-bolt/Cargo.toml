@@ -6,7 +6,7 @@ default-members = ["crates/core"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -21,7 +21,7 @@ categories = ["database"]
 [workspace.dependencies]
 duckdb-neo = { version = "0.20000.0", default-features = false }
 duckdb-loadable-macros = { version = "1.20000.0", features = ["neo"] }
-duckdb_bolt_core = { package = "duckdb-bolt-core", version = "0.2.2", path = "crates/core", default-features = false }
+duckdb_bolt_core = { package = "duckdb-bolt-core", version = "0.2.3", path = "crates/core", default-features = false }
 arrow = { version = "53", default-features = false, features = ["ffi"] }
 arrow-array = "53"
 arrow-buffer = "53"
@@ -35,7 +35,7 @@ arrow-ipc = { version = "53", features = ["lz4", "zstd"] }
 # with `cc` (no bindgen); `lz4` (lz4_flex), `brotli`, `snap` and `flate2` (rust_backend) are pure Rust.
 parquet = { version = "53", default-features = false, features = ["arrow", "snap", "flate2", "zstd", "lz4", "brotli"] }
 # Backend features (`cuda` default, `hip` for AMD ROCm) are chosen by the member crates.
-craton-bolt = { version = "0.17.0", default-features = false, features = ["storage"] }
+craton-bolt = { version = "0.18.0", default-features = false, features = ["storage"] }
 
 [patch.crates-io]
 craton-bolt = { path = "../.." }

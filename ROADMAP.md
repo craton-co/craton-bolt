@@ -5,7 +5,15 @@ planned beyond it. For day-to-day progress, see `CHANGELOG.md`. For supported
 SQL today, see `docs/SQL_REFERENCE.md`. For the full 1.0 plan, see
 `docs/PATH_TO_1.0.md`. To install and build, see `docs/INSTALL.md`.
 
-## 0.17.0 (current — pre-production, API stabilising)
+## 0.18.0 (current — pre-production, API stabilising)
+
+0.18 adds Spark-JNI upstream APIs (`sql_on_stream` across `Engine`/`Session`/
+`Database`, exact PCIe H2D/D2H byte counters, and `DeviceColumnBuffer` export)
+and the feature-gated native `streaming` module (ingestion buffering,
+watermarked Tumbling/Hopping/Session windows, atomic checkpointing, and 2PC
+recovery).
+
+## 0.17.0
 
 0.17 adds the transient streaming execution path (`PreparedTransientPlan`,
 `StagedGpuTable`, `Engine::sql_on_batch`, and `Database::prepare_transient_sql` /

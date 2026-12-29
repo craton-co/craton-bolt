@@ -601,6 +601,20 @@ pub fn craton_bolt::exec::dict_registry::DictRegistry::unregister_table(&mut sel
 impl core::default::Default for craton_bolt::exec::dict_registry::DictRegistry
 pub fn craton_bolt::exec::dict_registry::DictRegistry::default() -> Self
 pub mod craton_bolt::exec::engine
+pub enum craton_bolt::exec::engine::DeviceColumnBuffer
+pub craton_bolt::exec::engine::DeviceColumnBuffer::Float32(craton_bolt::cuda::buffer::GpuBuffer<f32>)
+pub craton_bolt::exec::engine::DeviceColumnBuffer::Float64(craton_bolt::cuda::buffer::GpuBuffer<f64>)
+pub craton_bolt::exec::engine::DeviceColumnBuffer::Int32(craton_bolt::cuda::buffer::GpuBuffer<i32>)
+pub craton_bolt::exec::engine::DeviceColumnBuffer::Int64(craton_bolt::cuda::buffer::GpuBuffer<i64>)
+impl craton_bolt::exec::engine::DeviceColumnBuffer
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::byte_len(&self) -> usize
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::device_ptr(&self) -> craton_bolt::cuda::cuda_sys::CUdeviceptr
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::dtype_name(&self) -> &'static str
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::fence_recorded_streams(&self)
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::is_empty(&self) -> bool
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::row_count(&self) -> usize
+impl core::fmt::Debug for craton_bolt::exec::engine::DeviceColumnBuffer
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct craton_bolt::exec::engine::Engine
 impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::analyze_table(&mut self, &str) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
@@ -675,6 +689,7 @@ impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::explain_sql(&self, &str) -> craton_bolt::BoltResult<alloc::string::String>
 pub fn craton_bolt::exec::engine::Engine::run_logical_plan(&mut self, &craton_bolt::plan::logical_plan::LogicalPlan) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::sql(&self, &str) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub unsafe fn craton_bolt::exec::engine::Engine::sql_on_stream(&self, &str, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::sql_with_cancel(&self, &str, &craton_bolt::exec::cancel::CancellationToken) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::sql_stream(&self, &str) -> craton_bolt::BoltResult<craton_bolt::ResultStream<'_>>
@@ -700,6 +715,7 @@ pub fn craton_bolt::exec::engine::EngineBuilder::tier_policy(self, craton_bolt::
 pub fn craton_bolt::exec::engine::EngineBuilder::view_rewrite(self, bool) -> Self
 pub struct craton_bolt::exec::engine::QueryHandle
 impl craton_bolt::exec::engine::QueryHandle
+pub fn craton_bolt::exec::engine::QueryHandle::export_or_upload_device_column(&self, usize) -> craton_bolt::BoltResult<craton_bolt::exec::engine::DeviceColumnBuffer>
 pub fn craton_bolt::exec::engine::QueryHandle::into_record_batch(self) -> arrow_array::record_batch::RecordBatch
 pub fn craton_bolt::exec::engine::QueryHandle::num_rows(&self) -> usize
 pub fn craton_bolt::exec::engine::QueryHandle::planned_execution_tier(&self) -> craton_bolt::plan::physical_plan::ExecutionTier
@@ -1046,6 +1062,7 @@ pub fn craton_bolt::exec::session::Database::prepare_transient_sql(&self, impl c
 pub fn craton_bolt::exec::session::Database::session(&self) -> craton_bolt::exec::session::Session
 pub fn craton_bolt::exec::session::Database::set_isolation(&self, craton_bolt::exec::session::IsolationLevel)
 pub fn craton_bolt::exec::session::Database::set_transaction_wait(&self, core::time::Duration)
+pub unsafe fn craton_bolt::exec::session::Database::sql_on_stream(&self, &str, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>
 pub fn craton_bolt::exec::session::Database::stats(&self) -> craton_bolt::exec::session::DatabaseStats
 pub fn craton_bolt::exec::session::Database::with_engine<R, F>(&self, F) -> craton_bolt::BoltResult<R> where R: core::marker::Send + 'static, F: core::ops::function::FnOnce(&mut craton_bolt::exec::engine::Engine) -> R + core::marker::Send + 'static
 impl core::fmt::Debug for craton_bolt::exec::session::Database
@@ -1072,6 +1089,7 @@ pub fn craton_bolt::exec::session::Session::id(&self) -> u64
 pub fn craton_bolt::exec::session::Session::set_read_only(&self, bool)
 pub fn craton_bolt::exec::session::Session::settings(&self) -> craton_bolt::exec::session::SessionSettings
 pub fn craton_bolt::exec::session::Session::sql(&self, &str) -> craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>
+pub unsafe fn craton_bolt::exec::session::Session::sql_on_stream(&self, &str, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>
 pub fn craton_bolt::exec::session::Session::sql_with_cancel(&self, &str, &craton_bolt::exec::cancel::CancellationToken) -> craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>
 pub fn craton_bolt::exec::session::Session::statement_count(&self) -> u64
 pub fn craton_bolt::exec::session::Session::submit(&self, &str) -> craton_bolt::exec::session::PendingResult
@@ -1312,6 +1330,20 @@ pub fn craton_bolt::exec::welford::reduce_i32_slice(&[i32]) -> craton_bolt::exec
 pub fn craton_bolt::exec::welford::reduce_i64_slice(&[i64]) -> craton_bolt::exec::welford::WelfordState
 pub fn craton_bolt::exec::welford::var_pop_f64(&[f64]) -> core::option::Option<f64>
 pub fn craton_bolt::exec::welford::var_samp_f64(&[f64]) -> core::option::Option<f64>
+pub enum craton_bolt::exec::DeviceColumnBuffer
+pub craton_bolt::exec::DeviceColumnBuffer::Float32(craton_bolt::cuda::buffer::GpuBuffer<f32>)
+pub craton_bolt::exec::DeviceColumnBuffer::Float64(craton_bolt::cuda::buffer::GpuBuffer<f64>)
+pub craton_bolt::exec::DeviceColumnBuffer::Int32(craton_bolt::cuda::buffer::GpuBuffer<i32>)
+pub craton_bolt::exec::DeviceColumnBuffer::Int64(craton_bolt::cuda::buffer::GpuBuffer<i64>)
+impl craton_bolt::exec::engine::DeviceColumnBuffer
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::byte_len(&self) -> usize
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::device_ptr(&self) -> craton_bolt::cuda::cuda_sys::CUdeviceptr
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::dtype_name(&self) -> &'static str
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::fence_recorded_streams(&self)
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::is_empty(&self) -> bool
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::row_count(&self) -> usize
+impl core::fmt::Debug for craton_bolt::exec::engine::DeviceColumnBuffer
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum craton_bolt::exec::MorselPlan
 pub craton_bolt::exec::MorselPlan::Morsels
 pub craton_bolt::exec::MorselPlan::Morsels::morsel_rows: usize
@@ -1407,6 +1439,7 @@ impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::explain_sql(&self, &str) -> craton_bolt::BoltResult<alloc::string::String>
 pub fn craton_bolt::exec::engine::Engine::run_logical_plan(&mut self, &craton_bolt::plan::logical_plan::LogicalPlan) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::sql(&self, &str) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub unsafe fn craton_bolt::exec::engine::Engine::sql_on_stream(&self, &str, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::sql_with_cancel(&self, &str, &craton_bolt::exec::cancel::CancellationToken) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::sql_stream(&self, &str) -> craton_bolt::BoltResult<craton_bolt::ResultStream<'_>>
@@ -1446,6 +1479,7 @@ pub fn craton_bolt::PreparedTransientPlan::upload_batch(&self, &arrow_array::rec
 pub fn craton_bolt::PreparedTransientPlan::upload_batch_async(&self, &arrow_array::record_batch::RecordBatch) -> craton_bolt::BoltResult<craton_bolt::exec::gpu_table::StagedGpuTable>
 pub struct craton_bolt::exec::QueryHandle
 impl craton_bolt::exec::engine::QueryHandle
+pub fn craton_bolt::exec::engine::QueryHandle::export_or_upload_device_column(&self, usize) -> craton_bolt::BoltResult<craton_bolt::exec::engine::DeviceColumnBuffer>
 pub fn craton_bolt::exec::engine::QueryHandle::into_record_batch(self) -> arrow_array::record_batch::RecordBatch
 pub fn craton_bolt::exec::engine::QueryHandle::num_rows(&self) -> usize
 pub fn craton_bolt::exec::engine::QueryHandle::planned_execution_tier(&self) -> craton_bolt::plan::physical_plan::ExecutionTier
@@ -1908,6 +1942,8 @@ pub craton_bolt::metrics::Counter::DevicePipelines = 12
 pub craton_bolt::metrics::Counter::GpuLaunchesTotal = 4
 pub craton_bolt::metrics::Counter::HostFallbacksTotal = 5
 pub craton_bolt::metrics::Counter::HostTierQueries = 10
+pub craton_bolt::metrics::Counter::PcieD2hBytes = 14
+pub craton_bolt::metrics::Counter::PcieH2dBytes = 13
 pub craton_bolt::metrics::Counter::PtxCacheHits = 2
 pub craton_bolt::metrics::Counter::PtxCacheMisses = 3
 pub craton_bolt::metrics::Counter::QueriesFailed = 1
@@ -1918,7 +1954,7 @@ pub craton_bolt::metrics::Counter::StorageChunksPruned = 7
 pub craton_bolt::metrics::Counter::StorageChunksRead = 6
 pub craton_bolt::metrics::Counter::ViewRewrites = 11
 impl craton_bolt::metrics::Counter
-pub const craton_bolt::metrics::Counter::ALL: [craton_bolt::metrics::Counter; 13]
+pub const craton_bolt::metrics::Counter::ALL: [craton_bolt::metrics::Counter; 15]
 pub const fn craton_bolt::metrics::Counter::as_str(self) -> &'static str
 pub const fn craton_bolt::metrics::Counter::help(self) -> &'static str
 #[non_exhaustive] #[repr(usize)] pub enum craton_bolt::metrics::Phase
@@ -3553,6 +3589,8 @@ pub craton_bolt::Counter::DevicePipelines = 12
 pub craton_bolt::Counter::GpuLaunchesTotal = 4
 pub craton_bolt::Counter::HostFallbacksTotal = 5
 pub craton_bolt::Counter::HostTierQueries = 10
+pub craton_bolt::Counter::PcieD2hBytes = 14
+pub craton_bolt::Counter::PcieH2dBytes = 13
 pub craton_bolt::Counter::PtxCacheHits = 2
 pub craton_bolt::Counter::PtxCacheMisses = 3
 pub craton_bolt::Counter::QueriesFailed = 1
@@ -3563,9 +3601,23 @@ pub craton_bolt::Counter::StorageChunksPruned = 7
 pub craton_bolt::Counter::StorageChunksRead = 6
 pub craton_bolt::Counter::ViewRewrites = 11
 impl craton_bolt::metrics::Counter
-pub const craton_bolt::metrics::Counter::ALL: [craton_bolt::metrics::Counter; 13]
+pub const craton_bolt::metrics::Counter::ALL: [craton_bolt::metrics::Counter; 15]
 pub const fn craton_bolt::metrics::Counter::as_str(self) -> &'static str
 pub const fn craton_bolt::metrics::Counter::help(self) -> &'static str
+pub enum craton_bolt::DeviceColumnBuffer
+pub craton_bolt::DeviceColumnBuffer::Float32(craton_bolt::cuda::buffer::GpuBuffer<f32>)
+pub craton_bolt::DeviceColumnBuffer::Float64(craton_bolt::cuda::buffer::GpuBuffer<f64>)
+pub craton_bolt::DeviceColumnBuffer::Int32(craton_bolt::cuda::buffer::GpuBuffer<i32>)
+pub craton_bolt::DeviceColumnBuffer::Int64(craton_bolt::cuda::buffer::GpuBuffer<i64>)
+impl craton_bolt::exec::engine::DeviceColumnBuffer
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::byte_len(&self) -> usize
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::device_ptr(&self) -> craton_bolt::cuda::cuda_sys::CUdeviceptr
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::dtype_name(&self) -> &'static str
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::fence_recorded_streams(&self)
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::is_empty(&self) -> bool
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::row_count(&self) -> usize
+impl core::fmt::Debug for craton_bolt::exec::engine::DeviceColumnBuffer
+pub fn craton_bolt::exec::engine::DeviceColumnBuffer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum craton_bolt::ExecutionTier
 pub craton_bolt::ExecutionTier::Gpu
 pub craton_bolt::ExecutionTier::Host
@@ -3801,6 +3853,7 @@ pub fn craton_bolt::exec::session::Database::prepare_transient_sql(&self, impl c
 pub fn craton_bolt::exec::session::Database::session(&self) -> craton_bolt::exec::session::Session
 pub fn craton_bolt::exec::session::Database::set_isolation(&self, craton_bolt::exec::session::IsolationLevel)
 pub fn craton_bolt::exec::session::Database::set_transaction_wait(&self, core::time::Duration)
+pub unsafe fn craton_bolt::exec::session::Database::sql_on_stream(&self, &str, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>
 pub fn craton_bolt::exec::session::Database::stats(&self) -> craton_bolt::exec::session::DatabaseStats
 pub fn craton_bolt::exec::session::Database::with_engine<R, F>(&self, F) -> craton_bolt::BoltResult<R> where R: core::marker::Send + 'static, F: core::ops::function::FnOnce(&mut craton_bolt::exec::engine::Engine) -> R + core::marker::Send + 'static
 impl core::fmt::Debug for craton_bolt::exec::session::Database
@@ -3897,6 +3950,7 @@ impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::explain_sql(&self, &str) -> craton_bolt::BoltResult<alloc::string::String>
 pub fn craton_bolt::exec::engine::Engine::run_logical_plan(&mut self, &craton_bolt::plan::logical_plan::LogicalPlan) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::sql(&self, &str) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
+pub unsafe fn craton_bolt::exec::engine::Engine::sql_on_stream(&self, &str, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 pub fn craton_bolt::exec::engine::Engine::sql_with_cancel(&self, &str, &craton_bolt::exec::cancel::CancellationToken) -> craton_bolt::BoltResult<craton_bolt::exec::engine::QueryHandle>
 impl craton_bolt::exec::engine::Engine
 pub fn craton_bolt::exec::engine::Engine::sql_stream(&self, &str) -> craton_bolt::BoltResult<craton_bolt::ResultStream<'_>>
@@ -4056,6 +4110,7 @@ pub fn craton_bolt::PreparedTransientPlan::upload_batch(&self, &arrow_array::rec
 pub fn craton_bolt::PreparedTransientPlan::upload_batch_async(&self, &arrow_array::record_batch::RecordBatch) -> craton_bolt::BoltResult<craton_bolt::exec::gpu_table::StagedGpuTable>
 pub struct craton_bolt::QueryHandle
 impl craton_bolt::exec::engine::QueryHandle
+pub fn craton_bolt::exec::engine::QueryHandle::export_or_upload_device_column(&self, usize) -> craton_bolt::BoltResult<craton_bolt::exec::engine::DeviceColumnBuffer>
 pub fn craton_bolt::exec::engine::QueryHandle::into_record_batch(self) -> arrow_array::record_batch::RecordBatch
 pub fn craton_bolt::exec::engine::QueryHandle::num_rows(&self) -> usize
 pub fn craton_bolt::exec::engine::QueryHandle::planned_execution_tier(&self) -> craton_bolt::plan::physical_plan::ExecutionTier
@@ -4075,6 +4130,7 @@ pub fn craton_bolt::exec::session::Session::id(&self) -> u64
 pub fn craton_bolt::exec::session::Session::set_read_only(&self, bool)
 pub fn craton_bolt::exec::session::Session::settings(&self) -> craton_bolt::exec::session::SessionSettings
 pub fn craton_bolt::exec::session::Session::sql(&self, &str) -> craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>
+pub unsafe fn craton_bolt::exec::session::Session::sql_on_stream(&self, &str, craton_bolt::cuda::cuda_sys::CUstream) -> craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>
 pub fn craton_bolt::exec::session::Session::sql_with_cancel(&self, &str, &craton_bolt::exec::cancel::CancellationToken) -> craton_bolt::BoltResult<arrow_array::record_batch::RecordBatch>
 pub fn craton_bolt::exec::session::Session::statement_count(&self) -> u64
 pub fn craton_bolt::exec::session::Session::submit(&self, &str) -> craton_bolt::exec::session::PendingResult

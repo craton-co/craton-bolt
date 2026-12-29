@@ -429,4 +429,9 @@ Generated from each file's `//!` summary line by `tests/doc_consistency_test.rs`
 | `src/storage/scan.rs` | Scan requests and zone-map pruning. |
 | `src/storage/stats.rs` | Table and column statistics. |
 | `src/storage/table.rs` | The storage-table contract and the in-memory implementation. |
+| `src/streaming/checkpoint.rs` | Chandy-Lamport epoch barriers and atomic durable checkpoint storage. |
+| `src/streaming/exactly_once.rs` | Two-phase sink coordination and crash-recoverable streaming pipeline. |
+| `src/streaming/ingestion.rs` | Streaming ingestion primitives and bounded record-batch buffering. |
+| `src/streaming/mod.rs` | Native streaming runtime (`--features streaming`). |
+| `src/streaming/window.rs` | Stateful event-time window engine (`Tumbling`, `Hopping`, `Session`) with watermark advancement, late-record dropping, and in-place compaction. |
 <!-- module-inventory:end -->
